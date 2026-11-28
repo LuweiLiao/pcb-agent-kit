@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "project": null,
+  "stages": [
+    {"id": 1, "name": "需求与约束", "gate": "confirm", "status": "todo", "inputs": [], "outputs": [],
+     "exit_checks": [
+       {"item": "每个接口有型号或协议、电平和方向", "result": null, "value": null, "evidence": null},
+       {"item": "每路供电有电压、电流、来源和保护要求", "result": null, "value": null, "evidence": null},
+       {"item": "板框、安装孔、限高、连接器朝向有尺寸来源", "result": null, "value": null, "evidence": null},
+       {"item": "阶段目标写明", "result": null, "value": null, "evidence": null}],
+     "confirmed": {"by": null, "at": null, "revision": null}},
+    {"id": 2, "name": "叠层与规则", "gate": "confirm", "status": "todo", "inputs": [], "outputs": [],
+     "exit_checks": [
+       {"item": "层名、层数、铜厚、介质厚度和介电常数定下，有板厂依据", "result": null, "value": null, "evidence": null},
+       {"item": "受控阻抗网络类有目标值、计算线宽和方法", "result": null, "value": null, "evidence": null},
+       {"item": "每个信号层有用途和主走方向，平面层有网络", "result": null, "value": null, "evidence": null},
+       {"item": "线宽线距、孔盘、孔距（含元件钻孔）、盘中孔有依据", "result": null, "value": null, "evidence": null},
+       {"item": "规则已写入 EDA 并回读", "result": null, "value": null, "evidence": null}],
+     "confirmed": {"by": null, "at": null, "revision": null}},
+    {"id": 3, "name": "原理图与选型", "gate": "confirm", "status": "todo", "inputs": [], "outputs": [],
+     "exit_checks": [
+       {"item": "ERC 无未解释条目", "result": null, "value": null, "evidence": null},
+       {"item": "关键芯片逐脚核对完成", "result": null, "value": null, "evidence": null},
+       {"item": "选型表有型号、封装、来源和库存核查日期", "result": null, "value": null, "evidence": null},
+       {"item": "网表基线已导出存档", "result": null, "value": null, "evidence": null}],
+     "confirmed": {"by": null, "at": null, "revision": null}},
+    {"id": 4, "name": "封装与 3D", "gate": "self", "status": "todo", "inputs": [], "outputs": [],
+     "exit_checks": [
+       {"item": "符号引脚和焊盘逐一对应", "result": null, "value": null, "evidence": null},
+       {"item": "焊盘对照手册推荐焊盘", "result": null, "value": null, "evidence": null},
+       {"item": "每个封装有真实 3D 模型，侧视和斜视检查过", "result": null, "value": null, "evidence": null},
+       {"item": "封装高度已填", "result": null, "value": null, "evidence": null}],
+     "confirmed": {"by": null, "at": null, "revision": null}},
+    {"id": 5, "name": "分区与关键路径", "gate": "confirm", "status": "todo", "inputs": [], "outputs": [],
+     "exit_checks": [
+       {"item": "每个模块有区域、锚定器件和所在面", "result": null, "value": null, "evidence": null},
+       {"item": "区间通道有宽度和计算依据", "result": null, "value": null, "evidence": null},
+       {"item": "关键路径有走向和回流说明", "result": null, "value": null, "evidence": null}],
+     "confirmed": {"by": null, "at": null, "revision": null}},
+    {"id": 6, "name": "逐模块布局", "gate": "per_item", "status": "todo", "inputs": [], "outputs": [],
+     "exit_checks": [
+       {"item": "每完成一个模块跑一次整板回归，变差有说明", "result": null, "value": null, "evidence": null}],
+     "items": [],
+     "confirmed": {"by": null, "at": null, "revision": null}},
+    {"id": 7, "name": "布线", "gate": "per_item", "status": "todo", "inputs": [], "outputs": [],
+     "exit_checks": [
+       {"item": "非平面网络全部接通，飞线为零或逐条说明", "result": null, "value": null, "evidence": null},
+       {"item": "明显绕行逐处有原因", "result": null, "value": null, "evidence": null},
+       {"item": "各层横竖线长统计，逆向占比高的层有说明", "result": null, "value": null, "evidence": null},
+       {"item": "DRC 硬性违规为零，新增条目逐条解释", "result": null, "value": null, "evidence": null}],
+     "items": [],
+     "confirmed": {"by": null, "at": null, "revision": null}},
+    {"id": 8, "name": "覆铜与回流", "gate": "confirm", "status": "todo", "inputs": [], "outputs": [],
+     "exit_checks": [
+       {"item": "同层铜皮优先级已定，灌铜前后各网面积对比", "result": null, "value": null, "evidence": null},
+       {"item": "碎铜和孤立铜皮为零或逐处说明", "result": null, "value": null, "evidence": null},
+       {"item": "关键信号参考平面完整，跨分割有说明", "result": null, "value": null, "evidence": null},
+       {"item": "新增孔的孔距检查覆盖元件钻孔", "result": null, "value": null, "evidence": null}],
+     "confirmed": {"by": null, "at": null, "revision": null}},
+    {"id": 9, "name": "整板验证与制造文件", "gate": "release", "status": "todo", "inputs": [], "outputs": [],
+     "exit_checks": [
+       {"item": "DRC 和 ERC 无未解释条目", "result": null, "value": null, "evidence": null},
+       {"item": "网表与基线比对，差异都对应已记录的修改", "result": null, "value": null, "evidence": null},
+       {"item": "BOM 定稿，位号与板上一一对应（含正反面），库存复核", "result": null, "value": null, "evidence": null},
+       {"item": "Gerber、钻孔、坐标、装配图逐层看过", "result": null, "value": null, "evidence": null},
+       {"item": "制板说明随包", "result": null, "value": null, "evidence": null}],
+     "confirmed": {"by": null, "at": null, "revision": null}},
+    {"id": 10, "name": "回板实测与 ECO", "gate": "confirm", "status": "todo", "inputs": [], "outputs": [],
+     "exit_checks": [
+       {"item": "实测记录写明样板、仪器和条件", "result": null, "value": null, "evidence": null},
+       {"item": "每个问题有处理结论，教训写回规则", "result": null, "value": null, "evidence": null},
+       {"item": "当前版本标为回滚点", "result": null, "value": null, "evidence": null}],
+     "confirmed": {"by": null, "at": null, "revision": null}}
+  ],
+  "revisions": [],
+  "changes": [],
+  "rollback_points": []
+}

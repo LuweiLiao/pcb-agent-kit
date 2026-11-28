@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "identity": {"project": null, "document": null, "revision": null},
+  "task": {"stage": null, "module_order": [], "editable_objects": [], "deferred_nets": {}},
+  "electrical": {"power_rails": [], "signal_groups": [], "special_requirements": []},
+  "manufacturing": {"source": null, "checked_at": null, "stackup": [], "net_classes": [], "via_in_pad": null, "assembly_method": null},
+  "mechanical": {"outline_source": null, "fixed_components": [], "keepouts": []},
+  "layout": {"alignment_preferences": [], "repeated_modules": [], "silkscreen_preferences": []},
+  "validation": {"required_stages": [], "evidence_directory": null}
+}
