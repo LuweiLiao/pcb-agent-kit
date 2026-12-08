@@ -106,7 +106,8 @@ python -I tools/twin_ctl.py start <board_dir>
 
 | 子命令 | 功能 |
 |---|---|
-| `pcbtwin parse <board.PcbDoc> <board.json>` | 离线 OLE 二进制解析（含 `Pads/Tracks/Vias/Arcs/Regions/Cutouts` 与叠层链） |
+| `pcbtwin parse <board.PcbDoc\|project.eprj3\|board.epro2> <board.json>` | 离线解析 Altium `.PcbDoc` 或嘉立创 `.eprj3`/`.epro2`/`.epcb2`（含焊盘/走线/圆弧/铜区/板内铣槽与叠层） |
+| `pcbtwin parse-easyeda <source> <board.json>` | 显式解析嘉立创 `.eprj3`/`.epro2`/`.epcb2`/实时快照 JSON 为标准 `board.json` |
 | `pcbtwin serve <board_dir> [--port 8796]` | 启动深色交互网页数字孪生审签台 |
 | `pcbtwin check <board.json> <scenario.json>` | 连通性与飞线核对（动态叠加器件移位 `placements`） |
 | `pcbtwin padfix / arcify / finalize` | 垂直出盘 → 同心递增原生圆弧 → BGA 微区边界切段扩宽三件套 |
@@ -114,4 +115,5 @@ python -I tools/twin_ctl.py start <board_dir>
 | `pcbtwin audit <board.json> <scenario.json> [--montage-dir DIR]` | 全板 45° Y/T 酸阱、V 顶/Z 折、啃边过孔、鼓包扫描 + 逐网独立高亮拼图 |
 | `pcbtwin hv-check` / `pcbtwin body-check` | IEC 60664-1 绕槽高压爬电校验 / 真实 3D 器件本体防撞校验 |
 | `pcbtwin gnd-solve [--sim-only \| --authorize-gnd]` | 多层 GND 铺铜孤岛仿真与细网格缝合求解（默认锁定，须显式 `--authorize-gnd` 解锁） |
-| `pcbtwin sync detect-overrides / plan / verify` | 冻结用户 AD 手改 → 生成原子写回清单（mil）→ 回读 `diff = (0, 0)` 签核 |
+| `pcbtwin sync detect-overrides / plan / verify` | Altium 双向同步：冻结用户 AD 手改 → 生成原子写回清单（mil）→ 回读 `diff = (0, 0)` 签核 |
+| `pcbtwin sync-easyeda dump-js / plan / patch-epcb / verify` | 嘉立创双向同步：直改 `.epcb2` 并跑官方 `format validate` 热重载，或生成云端 `invoke` 批写入脚本 + `diff = (0, 0)` 核验 |

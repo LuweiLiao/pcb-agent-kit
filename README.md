@@ -13,7 +13,7 @@
 | Priority | EDA Platform | Included in `pcb-agent-kit` | Best For |
 |---|---|---|---|
 | **#1 Primary（首选）** | **Altium Designer 26** | Complete patched `eda-agent` v0.7.1 MCP (`mcps/altium/`) + AD26 crash/API hotfixes + background no-focus capture + multi-instance PID guard + `pcbtwin` offline `.PcbDoc` digital twin & incremental sync | 6–10 layer high-density BGA flight controllers, high-voltage power boards, production multi-board systems |
-| **#2 Secondary（次选）** | **EasyEDA Pro（嘉立创 EDA 专业版）** | **Zero-MCP native built-in CLI** (`lceda-pro` / `easyeda-pro`, v4.1.70+, recommended v4.1.118+): cross-platform detector (`mcps/easyeda/`) + Source API wait barriers & PowerShell pitfall rules in `skills/pcb-design` | 2–6 layer boards, rapid prototyping, JLCPCB/LCSC native workflows |
+| **#2 Secondary（次选）** | **EasyEDA Pro（嘉立创 EDA 专业版）** | **Zero-MCP native built-in CLI** (`lceda-pro` / `easyeda-pro`, v4.1.70+, recommended v4.1.118+) + **full `pcbtwin` offline digital twin & bidirectional sync** (`parse-easyeda` for `.eprj3`/`.epro2`/`.epcb2`/live snapshot + `sync-easyeda patch-epcb --validate` / `invoke` batch JS) | 2–8 layer boards, rapid prototyping, JLCPCB/LCSC native workflows, and multi-layer BGA hand-craftsmanship via `pcbtwin` |
 | **#3 Tertiary（备选）** | **KiCad 10.99** | Self-contained 41-tool 10-stage gated MCP (`mcps/kicad/kicad_mcp/`) + 7 C++ source patches (`RouteTracks` PNS & diff-pair API, `MoveFootprints`, Agent Flow panel) | Open-source cross-platform PCB workflows and strict stage-gated engineering verification |
 | **Universal 3D** | **LCSC / STEP 3D** | `mcps/lcsc-3d/` — queries LCSC 3D STEP models and mathematically aligns them to your footprint pads (`z = 0`, `residual_mm` verification) | Any EDA (Altium / KiCad / EasyEDA) |
 
@@ -78,8 +78,9 @@ The installer:
 ## `pcbtwin` Unified CLI Reference
 
 ```bash
-# 1. Offline .PcbDoc -> board.json (reads Pads/Tracks/Vias/Arcs/Regions/Cutouts & stackup without touching Altium)
+# 1. Offline parse -> board.json (auto-detects Altium .PcbDoc OR EasyEDA Pro .eprj3/.epro2/.epcb2/snapshot .json)
 pcbtwin parse path/to/board.PcbDoc board.json
+pcbtwin parse-easyeda path/to/project.eprj3 board.json
 
 # 2. Launch interactive dark-theme Web digital twin review server
 pcbtwin serve path/to/board_dir --port 8796
@@ -107,10 +108,15 @@ pcbtwin body-check board.json --bodies-dir ./fp_bodies --clearance 0.254
 pcbtwin gnd-solve board.json scenario_final.json --sim-only
 pcbtwin gnd-solve board.json scenario_final.json --authorize-gnd -o scenario_gnd.json
 
-# 9. Bidirectional Altium sync (freeze manual user AD edits, plan atomic writeback, verify diff=(0,0) readback)
+# 9a. Bidirectional Altium sync (freeze manual user AD edits, plan atomic writeback, verify diff=(0,0) readback)
 pcbtwin sync detect-overrides baseline_board.json live_board.json -o overrides.json
 pcbtwin sync plan             live_board.json scenario_final.json --overrides overrides.json -o writeback_plan.json
 pcbtwin sync verify           scenario_final.json readback_board.json
+
+# 9b. Bidirectional EasyEDA Pro sync (.epcb2 direct patch + official `lceda-pro format validate`, or live `invoke` JS)
+pcbtwin sync-easyeda patch-epcb main.epcb2 live_board.json scenario_final.json -o main_out.epcb2 --validate
+pcbtwin sync-easyeda plan       live_board.json scenario_final.json --js-out writeback.js
+pcbtwin sync-easyeda verify     scenario_final.json readback_board.json
 ```
 
 ---

@@ -1,4 +1,4 @@
-"""Altium Designer bidirectional incremental synchronization primitives."""
+"""Bidirectional incremental synchronization primitives for Altium Designer and EasyEDA Pro."""
 from pcbtwin.sync.adsync import (
     AltiumSyncAdapter,
     MCPToolCaller,
@@ -11,6 +11,16 @@ from pcbtwin.sync.adsync import (
     plan_writeback,
     save_override_manifest,
     verify_readback,
+)
+from pcbtwin.sync.easyeda_sync import (
+    build_invoke_writeback_js,
+    build_readback_js,
+    center_arc_to_endpoints,
+    find_easyeda_executable,
+    patch_epcb_file,
+    plan_easyeda_writeback,
+    validate_epcb_file,
+    verify_easyeda_readback,
 )
 
 __all__ = [
@@ -25,4 +35,12 @@ __all__ = [
     "verify_readback",
     "AltiumSyncAdapter",
     "MCPToolCaller",
+    "build_invoke_writeback_js",
+    "build_readback_js",
+    "center_arc_to_endpoints",
+    "find_easyeda_executable",
+    "patch_epcb_file",
+    "plan_easyeda_writeback",
+    "validate_epcb_file",
+    "verify_easyeda_readback",
 ]

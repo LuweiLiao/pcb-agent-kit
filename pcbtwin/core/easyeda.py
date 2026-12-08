@@ -1,0 +1,910 @@
+"""Offline EasyEDA Pro / JLCEDA Pro PCB parser -> canonical pcbtwin `board.json`.
+
+Supports all 4 EasyEDA Pro input formats transparently:
+  1. `.eprj3` folder project (`.epcb2`/`.epcb` + `.efoo2`/`.efoo` footprints)
+  2. `.epro2` ZIP archive (multi-document `.epru` stream with embedded FOOTPRINT + PCB docs)
+  3. Standalone `.epcb` / `.epcb2` JSON-lines file (with optional `--footprints-dir`)
+  4. Live editor snapshot JSON exported via `lceda-pro invoke` (works for cloud projects too)
+
+Coordinate & unit conventions (verified against JLCEDA Pro 4.1.126 `doc format` & real boards):
+  - EasyEDA PCB domain stores coordinates & widths in `1 mil = 0.0254 mm`, angles in CCW degrees.
+  - TOP component (`layerId == 1`): abs = (cx, cy) + R(+angle) * (+lx, +ly), arot = (angle + padAngle) % 360.
+  - BOT component (`layerId == 2`): abs = (cx, cy) + R(+angle) * (+lx, -ly), arot = (angle - padAngle) % 360.
+  - Output `board.json` uses the exact pcbtwin canonical contract: board outline bbox center as (0, 0),
+    units mm, Y-up, with component-local `(lx, ly, lrot)` normalized to pcbtwin's universal `vrot / mirror`
+    transform so `route_check`, `padfix`, `arcify`, `finalize`, `region_taper`, `audit`, `hv_creepage`,
+    `body_3d`, and `gnd_solve` work identically across Altium and EasyEDA Pro.
+"""
+from __future__ import annotations
+
+import collections
+import json
+import math
+import os
+import zipfile
+from pathlib import Path
+from typing import Any
+
+MIL = 0.0254  # 1 mil -> mm
+
+# EasyEDA Pro ELayerCode constants
+LAYER_TOP = 1
+LAYER_BOT = 2
+LAYER_TOP_SILK = 3
+LAYER_BOT_SILK = 4
+LAYER_OUTLINE = 11
+LAYER_MULTI = 12
+LAYER_INNER_START = 15
+LAYER_INNER_END = 46
+
+
+def _r4(v: float) -> float:
+    return round(float(v), 4)
+
+
+def parse_json_lines_records(text: str) -> list[tuple[dict, dict]]:
+    """Parse EasyEDA Pro `{"type":...}||{...}` lines into `(header, body)` pairs."""
+    out: list[tuple[dict, dict]] = []
+    for raw_line in text.splitlines():
+        if "||" not in raw_line:
+            continue
+        h_str, b_str = raw_line.split("||", 1)
+        idx = b_str.rfind("}")
+        if idx == -1:
+            continue
+        try:
+            h = json.loads(h_str)
+            b = json.loads(b_str[: idx + 1])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(h, dict) and isinstance(b, dict):
+            out.append((h, b))
+    return out
+
+
+def split_multi_doc_stream(text: str) -> list[dict]:
+    """Split a `.epru` multi-document stream into `[{"head": ..., "records": [(h, b), ...]}]`."""
+    docs: list[dict] = []
+    cur: dict | None = None
+    for h, b in parse_json_lines_records(text):
+        if h.get("type") == "DOCHEAD":
+            cur = {"head": b, "records": []}
+            docs.append(cur)
+        elif cur is not None:
+            cur["records"].append((h, b))
+    return docs
+
+
+def arc_endpoints_to_center(
+    sx: float, sy: float, ex: float, ey: float, angle_deg: float
+) -> tuple[float, float, float, float, float] | None:
+    """Convert EasyEDA two-point arc `(sx, sy, ex, ey, angle_deg)` to `(cx, cy, r, sa_ccw, ea_ccw)`.
+
+    `angle_deg` is CCW positive, CW negative, `0 < |angle_deg| < 360`.
+    Returns CCW start/end angles in `[0, 360)` matching `pcbtwin`'s canonical arc convention.
+    """
+    if not angle_deg or abs(angle_deg) >= 360.0 - 1e-6:
+        return None
+    dx, dy = ex - sx, ey - sy
+    chord = math.hypot(dx, dy)
+    if chord < 1e-9:
+        return None
+    half = math.radians(angle_deg) / 2.0
+    sin_h = math.sin(half)
+    if abs(sin_h) < 1e-9:
+        return None
+    rad = chord / (2.0 * abs(sin_h))
+    mx, my = (sx + ex) / 2.0, (sy + ey) / 2.0
+    # Left unit normal to chord vector (dx, dy)
+    nx, ny = -dy / chord, dx / chord
+    h = (chord / 2.0) / math.tan(half)
+    cx = mx + nx * h
+    cy = my + ny * h
+    a0 = math.degrees(math.atan2(sy - cy, sx - cx)) % 360.0
+    a1 = math.degrees(math.atan2(ey - cy, ex - cx)) % 360.0
+    if angle_deg > 0:
+        return (cx, cy, rad, a0, a1)
+    return (cx, cy, rad, a1, a0)
+
+
+def _sample_arc_points(
+    sx: float, sy: float, ex: float, ey: float, angle_deg: float, step_deg: float = 12.0
+) -> list[tuple[float, float]]:
+    """Return intermediate points (excluding start, including end) along a two-point arc."""
+    info = arc_endpoints_to_center(sx, sy, ex, ey, angle_deg)
+    if info is None:
+        return [(ex, ey)]
+    cx, cy, rad, _, _ = info
+    a0 = math.atan2(sy - cy, sx - cx)
+    sw = math.radians(angle_deg)
+    n = max(2, int(math.ceil(abs(angle_deg) / step_deg)))
+    pts = [
+        (cx + rad * math.cos(a0 + sw * k / n), cy + rad * math.sin(a0 + sw * k / n))
+        for k in range(1, n)
+    ]
+    pts.append((ex, ey))
+    return pts
+
+
+def decode_single_polygon(poly: list) -> list[tuple[float, float]]:
+    """Decode an EasyEDA `TPcbSinglePolygon` flat array (mil) into a list of `(x, y)` points (mil)."""
+    if not isinstance(poly, list) or not poly:
+        return []
+    head = poly[0]
+    if head == "R" and len(poly) >= 5:
+        # ["R", x, y, width, height, rot?, cornerRadius?] (x, y is top-left in EasyEDA)
+        x, y, w, h = float(poly[1]), float(poly[2]), float(poly[3]), float(poly[4])
+        rot = float(poly[5]) if len(poly) >= 6 and poly[5] is not None else 0.0
+        # Local corners relative to top-left (y goes downward by h in EasyEDA R spec)
+        raw = [(0.0, 0.0), (w, 0.0), (w, -h), (0.0, -h)]
+        if abs(rot) < 1e-6:
+            return [(x + px, y + py) for px, py in raw]
+        rad = math.radians(rot)
+        c, s = math.cos(rad), math.sin(rad)
+        return [(x + px * c - py * s, y + px * s + py * c) for px, py in raw]
+    if head == "CIRCLE" and len(poly) >= 4:
+        cx, cy, r = float(poly[1]), float(poly[2]), float(poly[3])
+        n = 24
+        return [
+            (cx + r * math.cos(2.0 * math.pi * k / n), cy + r * math.sin(2.0 * math.pi * k / n))
+            for k in range(n)
+        ]
+
+    # Standard flat sequence: [x0, y0, "L"|"ARC"|"CARC", ...]
+    if len(poly) < 2 or not isinstance(poly[0], (int, float)):
+        return []
+    pts: list[tuple[float, float]] = [(float(poly[0]), float(poly[1]))]
+    i = 2
+    mode = "L"
+    while i < len(poly):
+        tok = poly[i]
+        if isinstance(tok, str):
+            mode = tok.upper()
+            i += 1
+            continue
+        if mode == "L":
+            if i + 1 >= len(poly):
+                break
+            pts.append((float(poly[i]), float(poly[i + 1])))
+            i += 2
+        elif mode in ("ARC", "CARC"):
+            if i + 2 >= len(poly):
+                break
+            ang = float(poly[i])
+            ex, ey = float(poly[i + 1]), float(poly[i + 2])
+            sx, sy = pts[-1]
+            pts.extend(_sample_arc_points(sx, sy, ex, ey, ang))
+            i += 3
+        elif mode == "C":
+            # Cubic bezier: x2, y2, x3, y3, x4, y4
+            if i + 5 >= len(poly):
+                break
+            x1, y1 = pts[-1]
+            x2, y2, x3, y3, x4, y4 = (float(poly[i + k]) for k in range(6))
+            for step in range(1, 9):
+                t = step / 8.0
+                mt = 1.0 - t
+                bx = mt**3 * x1 + 3 * mt**2 * t * x2 + 3 * mt * t**2 * x3 + t**3 * x4
+                by = mt**3 * y1 + 3 * mt**2 * t * y2 + 3 * mt * t**2 * y3 + t**3 * y4
+                pts.append((bx, by))
+            i += 6
+        else:
+            i += 1
+    if len(pts) > 1 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-4:
+        pts.pop()
+    return pts
+
+
+def _extract_pad_dims(fb: dict) -> tuple[str, float, float, float, bool]:
+    """Return `(shape, w_mm, h_mm, hole_mm, is_th)` from a `TPcbPad` dict."""
+    dp = fb.get("defaultPad") or {}
+    ptype = str(dp.get("padType", "RECT")).upper()
+    w_mil = float(dp.get("width", 0.0) or 0.0)
+    h_mil = float(dp.get("height", 0.0) or 0.0)
+    if ptype == "POLYGON" and dp.get("path"):
+        poly = decode_single_polygon(dp["path"])
+        if poly:
+            xs = [p[0] for p in poly]
+            ys = [p[1] for p in poly]
+            w_mil = max(xs) - min(xs)
+            h_mil = max(ys) - min(ys)
+    w_mm = w_mil * MIL
+    h_mm = h_mil * MIL
+    if ptype == "ELLIPSE":
+        shp = "circle" if abs(w_mm - h_mm) < 1e-3 else "oval"
+    elif ptype == "OVAL":
+        shp = "oval"
+    else:
+        shp = "rect"
+    hole = fb.get("hole") or {}
+    hw = float(hole.get("width", 0.0) or 0.0)
+    hh = float(hole.get("height", 0.0) or 0.0)
+    hole_mm = max(hw, hh) * MIL
+    is_th = hole_mm > 1e-6 or fb.get("layerId") == LAYER_MULTI
+    return shp, w_mm, h_mm, hole_mm, is_th
+
+
+def _layer_stack_from_records(records: list[tuple[dict, dict]]) -> list[tuple[int, str, str]]:
+    """Return `[(easyeda_layer_id, easyeda_layer_name, twin_layer_name)]` in top-to-bottom order."""
+    used_layers: dict[int, str] = {}
+    for h, b in records:
+        if h.get("type") != "LAYER":
+            continue
+        lid = b.get("layerId")
+        if lid is None:
+            try:
+                lid = int(json.loads(h.get("id", "[]"))[1])
+            except Exception:
+                continue
+        lid = int(lid)
+        if not b.get("use", True):
+            continue
+        if lid in (LAYER_TOP, LAYER_BOT) or (LAYER_INNER_START <= lid <= LAYER_INNER_END):
+            used_layers[lid] = str(b.get("layerName") or b.get("layerType") or f"Layer{lid}")
+
+    # Fallback: scan copper primitives if LAYER records are absent
+    if LAYER_TOP not in used_layers:
+        used_layers[LAYER_TOP] = "Top Layer"
+    if LAYER_BOT not in used_layers:
+        used_layers[LAYER_BOT] = "Bottom Layer"
+    for h, b in records:
+        if h.get("type") in ("LINE", "ARC", "FILL", "POUR"):
+            lid = int(b.get("layerId", 0) or 0)
+            if LAYER_INNER_START <= lid <= LAYER_INNER_END and lid not in used_layers:
+                used_layers[lid] = f"Inner{lid - LAYER_INNER_START + 1}"
+
+    inners = sorted(lid for lid in used_layers if LAYER_INNER_START <= lid <= LAYER_INNER_END)
+    ordered = [LAYER_TOP] + inners + [LAYER_BOT]
+    stack: list[tuple[int, str, str]] = []
+    for idx, lid in enumerate(ordered):
+        if lid == LAYER_TOP:
+            tname = "TOP"
+        elif lid == LAYER_BOT:
+            tname = "BOT"
+        else:
+            tname = f"L{idx + 1}"
+        stack.append((lid, used_layers[lid], tname))
+    return stack
+
+
+def _poly_area_abs(pts: list[tuple[float, float]]) -> float:
+    if len(pts) < 3:
+        return 0.0
+    acc = 0.0
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:] + [pts[0]]):
+        acc += x1 * y2 - x2 * y1
+    return abs(acc) * 0.5
+
+
+def _extract_outline_and_cutouts(
+    records: list[tuple[dict, dict]]
+) -> tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]:
+    """Extract board outline (mm) and interior milled slots/cutouts (mm) from layer 11."""
+    polys: list[tuple[bool, list[tuple[float, float]]]] = []
+    segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+
+    for h, b in records:
+        t = h.get("type")
+        lid = int(b.get("layerId", 0) or 0)
+        if lid != LAYER_OUTLINE:
+            continue
+        if t == "POLY" and b.get("path"):
+            pts_mil = decode_single_polygon(b["path"])
+            if len(pts_mil) >= 3:
+                pts_mm = [(x * MIL, y * MIL) for x, y in pts_mil]
+                is_bo = str(b.get("polyType", "")).upper() == "BOARD_OUTLINE"
+                polys.append((is_bo, pts_mm))
+        elif t == "LINE":
+            segs.append(((b["startX"] * MIL, b["startY"] * MIL), (b["endX"] * MIL, b["endY"] * MIL)))
+        elif t == "ARC":
+            spts = _sample_arc_points(b["startX"], b["startY"], b["endX"], b["endY"], b.get("angle", 0.0))
+            prev = (b["startX"] * MIL, b["startY"] * MIL)
+            for px, py in spts:
+                cur = (px * MIL, py * MIL)
+                segs.append((prev, cur))
+                prev = cur
+
+    if polys:
+        # Largest BOARD_OUTLINE (or largest polygon on layer 11) is the outer board outline
+        bo_polys = [p for is_bo, p in polys if is_bo]
+        pool = bo_polys if bo_polys else [p for _, p in polys]
+        outer = max(pool, key=_poly_area_abs)
+        cutouts = [p for _, p in polys if p is not outer and _poly_area_abs(p) > 1e-4]
+        return outer, cutouts
+
+    if segs:
+        # Stitch layer-11 segments into a bounding polygon if no POLY exists
+        all_pts = [p for seg in segs for p in seg]
+        xs = [p[0] for p in all_pts]
+        ys = [p[1] for p in all_pts]
+        return [(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))], []
+
+    return [], []
+
+
+def build_from_records(
+    pcb_records: list[tuple[dict, dict]],
+    footprints: dict[str, dict],
+    *,
+    source: str = "",
+) -> dict:
+    """Build canonical pcbtwin `board.json` from parsed EasyEDA PCB records & footprint map."""
+    stack = _layer_stack_from_records(pcb_records)
+    cu_map = {lid: tname for lid, _, tname in stack}
+    layers = [tname for _, _, tname in stack]
+
+    outline_abs, cutouts_abs = _extract_outline_and_cutouts(pcb_records)
+
+    # Index ATTR & PAD_NET & COMPONENT
+    attrs_by_comp: dict[str, dict[str, str]] = {}
+    pad_nets: dict[tuple[str, str], str] = {}
+    raw_comps: list[tuple[str, dict]] = []
+    for h, b in pcb_records:
+        t = h.get("type")
+        if t == "ATTR":
+            pid = b.get("parentId")
+            if pid:
+                attrs_by_comp.setdefault(str(pid), {})[str(b.get("key", ""))] = str(b.get("value", ""))
+        elif t == "PAD_NET":
+            try:
+                parts = json.loads(str(h.get("id", "[]")))
+                if len(parts) >= 3:
+                    pad_nets[(str(parts[1]), str(parts[2]))] = str(b.get("padNet") or "")
+            except Exception:
+                pass
+        elif t == "COMPONENT":
+            raw_comps.append((str(h.get("id", "")), b))
+
+    # Determine origin (board outline bbox center; fallback to component bbox center)
+    if outline_abs:
+        xs = [p[0] for p in outline_abs]
+        ys = [p[1] for p in outline_abs]
+        ox, oy = (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+    elif raw_comps:
+        xs = [float(b.get("x", 0.0)) * MIL for _, b in raw_comps]
+        ys = [float(b.get("y", 0.0)) * MIL for _, b in raw_comps]
+        ox, oy = (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+        outline_abs = [
+            (min(xs) - 2.0, min(ys) - 2.0),
+            (max(xs) + 2.0, min(ys) - 2.0),
+            (max(xs) + 2.0, max(ys) + 2.0),
+            (min(xs) - 2.0, max(ys) + 2.0),
+        ]
+    else:
+        ox, oy = 0.0, 0.0
+
+    # Build components and expand footprint pads using empirically verified TOP/BOT transforms
+    comps: dict[str, dict] = {}
+    used_refs: set[str] = set()
+    missing_fps = 0
+    for idx, (cid, cb) in enumerate(raw_comps):
+        ca = attrs_by_comp.get(cid, {})
+        ref = ca.get("Designator") or ca.get("Name") or f"COMP_{idx + 1}"
+        if ref in used_refs:
+            k = 2
+            while f"{ref}_{k}" in used_refs:
+                k += 1
+            ref = f"{ref}_{k}"
+        used_refs.add(ref)
+
+        mir = int(cb.get("layerId", LAYER_TOP)) == LAYER_BOT
+        ang = float(cb.get("angle", 0.0)) % 360.0
+        cx_mm = float(cb.get("x", 0.0)) * MIL - ox
+        cy_mm = float(cb.get("y", 0.0)) * MIL - oy
+
+        # Map EasyEDA rotation into pcbtwin canonical (rot, vrot, mirror)
+        vrot = (-ang if mir else ang) % 360.0
+        fpu = ca.get("Footprint") or ""
+        fp_doc = footprints.get(fpu)
+        pkg = ca.get("FootprintName") or (fp_doc.get("title") if fp_doc else fpu) or ""
+
+        comp_entry = {
+            "pkg": pkg,
+            "comment": ca.get("Value") or ca.get("Name") or "",
+            "side": "BOT" if mir else "TOP",
+            "x": _r4(cx_mm),
+            "y": _r4(cy_mm),
+            "rot": _r4(ang),
+            "mirror": mir,
+            "vrot": _r4(vrot),
+            "easyeda_id": cid,
+            "easyeda_angle": _r4(ang),
+            "locked": bool(cb.get("locked", False)),
+            "pads": [],
+            "outline": [],
+            "aoutline": [],
+        }
+
+        if fp_doc is None:
+            if fpu:
+                missing_fps += 1
+            comps[ref] = comp_entry
+            continue
+
+        # Empirically verified EasyEDA transform:
+        # TOP: (+lx, +ly) rotated by +ang; BOT: (+lx, -ly) rotated by +ang
+        rad_e = math.radians(ang)
+        ce, se = math.cos(rad_e), math.sin(rad_e)
+        sy = -1.0 if mir else 1.0
+
+        # Inverse transform to pcbtwin canonical local coords: abs = pos + R(vrot) * (sx_twin * lx, ly)
+        vr = math.radians(vrot)
+        cv, sv = math.cos(vr), math.sin(vr)
+        sx_twin = -1.0 if mir else 1.0
+
+        silk_abs: list[tuple[float, float]] = []
+        pad_corners_abs: list[tuple[float, float]] = []
+
+        for fh, fb in fp_doc["records"]:
+            ft = fh.get("type")
+            if ft == "PAD":
+                pin = str(fb.get("num", ""))
+                lx_mm = float(fb.get("centerX", 0.0)) * MIL
+                ly_mm = float(fb.get("centerY", 0.0)) * MIL
+                ax = cx_mm + lx_mm * ce - (sy * ly_mm) * se
+                ay = cy_mm + lx_mm * se + (sy * ly_mm) * ce
+                p_ang = float(fb.get("padAngle", 0.0))
+                arot = ((ang - p_ang) if mir else (ang + p_ang)) % 360.0
+
+                shp, w_mm, h_mm, hole_mm, is_th = _extract_pad_dims(fb)
+                plid = int(fb.get("layerId", LAYER_TOP))
+                if is_th or plid == LAYER_MULTI:
+                    p_layers = list(layers)
+                elif plid == LAYER_BOT:
+                    p_layers = ["TOP" if mir else "BOT"]
+                else:
+                    p_layers = ["BOT" if mir else "TOP"]
+
+                net = pad_nets.get((cid, pin), "") or str(fb.get("netName") or "")
+
+                # Canonical pcbtwin local coordinates (so route_check.effective_pads moves pads accurately)
+                dx, dy = ax - cx_mm, ay - cy_mm
+                lx0 = dx * cv + dy * sv
+                ly0 = -dx * sv + dy * cv
+                lrot = ((ang - arot) if mir else (arot - ang)) % 360.0
+
+                comp_entry["pads"].append(
+                    {
+                        "pin": pin,
+                        "net": net,
+                        "layers": p_layers,
+                        "th": is_th,
+                        "hole": _r4(hole_mm) if is_th else 0.0,
+                        "ax": _r4(ax),
+                        "ay": _r4(ay),
+                        "arot": _r4(arot),
+                        "shape": shp,
+                        "w": _r4(w_mm),
+                        "h": _r4(h_mm),
+                        "lx": _r4(sx_twin * lx0),
+                        "ly": _r4(ly0),
+                        "lrot": _r4(lrot),
+                    }
+                )
+                ar = math.radians(arot)
+                ca_r, sa_r = math.cos(ar), math.sin(ar)
+                for kx, ky in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+                    u, v = kx * w_mm / 2.0, ky * h_mm / 2.0
+                    pad_corners_abs.append((ax + u * ca_r - v * sa_r, ay + u * sa_r + v * ca_r))
+            elif ft == "LINE" and int(fb.get("layerId", 0)) in (LAYER_TOP_SILK, LAYER_BOT_SILK):
+                for px_k, py_k in (("startX", "startY"), ("endX", "endY")):
+                    lx_mm = float(fb.get(px_k, 0.0)) * MIL
+                    ly_mm = float(fb.get(py_k, 0.0)) * MIL
+                    silk_abs.append(
+                        (cx_mm + lx_mm * ce - (sy * ly_mm) * se, cy_mm + lx_mm * se + (sy * ly_mm) * ce)
+                    )
+
+        allp = silk_abs + pad_corners_abs
+        if len(allp) >= 3:
+            from shapely.geometry import MultiPoint
+
+            hull = MultiPoint(allp).convex_hull.buffer(0.05, 1)
+            loc, ab = [], []
+            for x, y in list(hull.exterior.coords)[:-1]:
+                dx, dy = x - cx_mm, y - cy_mm
+                loc.append([_r4(sx_twin * (dx * cv + dy * sv)), _r4(-dx * sv + dy * cv)])
+                ab.append([_r4(x), _r4(y)])
+            comp_entry["outline"] = loc
+            comp_entry["aoutline"] = ab
+
+        comps[ref] = comp_entry
+
+    # Free board pads (e.g. mounting holes)
+    stray_pads = 0
+    free_pads = []
+    for h, b in pcb_records:
+        if h.get("type") == "PAD":
+            stray_pads += 1
+            shp, w_mm, h_mm, hole_mm, is_th = _extract_pad_dims(b)
+            plid = int(b.get("layerId", LAYER_MULTI))
+            p_layers = list(layers) if (is_th or plid == LAYER_MULTI) else [cu_map.get(plid, "TOP")]
+            free_pads.append(
+                {
+                    "pin": str(b.get("num", str(stray_pads))),
+                    "net": str(b.get("netName") or ""),
+                    "layers": p_layers,
+                    "th": is_th,
+                    "hole": _r4(hole_mm) if is_th else 0.0,
+                    "ax": _r4(float(b.get("centerX", 0.0)) * MIL - ox),
+                    "ay": _r4(float(b.get("centerY", 0.0)) * MIL - oy),
+                    "arot": _r4(float(b.get("padAngle", 0.0)) % 360.0),
+                    "shape": shp,
+                    "w": _r4(w_mm),
+                    "h": _r4(h_mm),
+                    "lx": 0.0,
+                    "ly": 0.0,
+                    "lrot": 0.0,
+                }
+            )
+    if free_pads:
+        comps["_FREE_PADS"] = {
+            "pkg": "FREE_PADS",
+            "comment": "",
+            "side": "TOP",
+            "x": 0.0,
+            "y": 0.0,
+            "rot": 0.0,
+            "mirror": False,
+            "vrot": 0.0,
+            "locked": True,
+            "pads": free_pads,
+            "outline": [],
+            "aoutline": [],
+        }
+
+    # Copper primitives: LINE, ARC, VIA, FILL (solid regions)
+    tracks = []
+    arcs = []
+    vias = []
+    regions = []
+    for h, b in pcb_records:
+        t = h.get("type")
+        if t == "LINE":
+            lid = int(b.get("layerId", 0) or 0)
+            if lid not in cu_map:
+                continue
+            tracks.append(
+                [
+                    cu_map[lid],
+                    str(b.get("netName") or ""),
+                    _r4(float(b["startX"]) * MIL - ox),
+                    _r4(float(b["startY"]) * MIL - oy),
+                    _r4(float(b["endX"]) * MIL - ox),
+                    _r4(float(b["endY"]) * MIL - oy),
+                    _r4(float(b.get("width", 10.0)) * MIL),
+                ]
+            )
+        elif t == "ARC":
+            lid = int(b.get("layerId", 0) or 0)
+            if lid not in cu_map:
+                continue
+            sx = float(b["startX"]) * MIL - ox
+            sy = float(b["startY"]) * MIL - oy
+            ex = float(b["endX"]) * MIL - ox
+            ey = float(b["endY"]) * MIL - oy
+            info = arc_endpoints_to_center(sx, sy, ex, ey, float(b.get("angle", 0.0)))
+            if info is not None:
+                cx, cy, rad, sa, ea = info
+                arcs.append(
+                    [
+                        cu_map[lid],
+                        str(b.get("netName") or ""),
+                        _r4(cx),
+                        _r4(cy),
+                        _r4(rad),
+                        _r4(sa),
+                        _r4(ea),
+                        _r4(float(b.get("width", 10.0)) * MIL),
+                    ]
+                )
+        elif t == "VIA":
+            vias.append(
+                [
+                    _r4(float(b["centerX"]) * MIL - ox),
+                    _r4(float(b["centerY"]) * MIL - oy),
+                    _r4(float(b.get("viaDiameter", 24.0)) * MIL),
+                    _r4(float(b.get("holeDiameter", 12.0)) * MIL),
+                    str(b.get("netName") or ""),
+                    "TOP",
+                    "BOT",
+                ]
+            )
+        elif t == "FILL":
+            lid = int(b.get("layerId", 0) or 0)
+            if lid not in cu_map:
+                continue
+            if str(b.get("fillStyle", "SOLID")).upper() != "SOLID":
+                continue
+            net = str(b.get("netName") or "")
+            for sub in b.get("path") or []:
+                pts_mil = decode_single_polygon(sub)
+                if len(pts_mil) >= 3:
+                    pts_mm = [[_r4(x * MIL - ox), _r4(y * MIL - oy)] for x, y in pts_mil]
+                    regions.append([cu_map[lid], net, pts_mm, []])
+
+    nets: dict[str, list] = {}
+    for ref, c in comps.items():
+        for i, p in enumerate(c["pads"]):
+            if p["net"]:
+                nets.setdefault(p["net"], []).append([ref, p["pin"], i])
+
+    stats = {
+        "tracks_by_layer": dict(collections.Counter(t[0] for t in tracks)),
+        "arcs_by_layer": dict(collections.Counter(a[0] for a in arcs)),
+        "regions_by_layer": dict(collections.Counter(g[0] for g in regions)),
+        "cutouts": len(cutouts_abs),
+        "stray_pads": stray_pads,
+        "missing_footprints": missing_fps,
+    }
+
+    return {
+        "source": os.path.abspath(source).replace("\\", "/") if source else "",
+        "eda": "easyeda-pro",
+        "units": "mm",
+        "origin_note": "board centre = outline bbox centre (EasyEDA mil origin in origin_mil)",
+        "origin_mil": [_r4(ox / MIL), _r4(oy / MIL)],
+        "outline": [[_r4(x - ox), _r4(y - oy)] for x, y in outline_abs],
+        "cutouts": [[[_r4(x - ox), _r4(y - oy)] for x, y in cut] for cut in cutouts_abs],
+        "layers": layers,
+        "layer_info": [
+            {"name": tname, "easyeda_id": lid, "easyeda_name": ename}
+            for lid, ename, tname in stack
+        ],
+        "comps": comps,
+        "nets": nets,
+        "tracks": tracks,
+        "arcs": arcs,
+        "vias": vias,
+        "regions": regions,
+        "compregions": [],
+        "stats": stats,
+    }
+
+
+def build_from_live_snapshot(snap: dict, *, source: str = "easyeda-live") -> dict:
+    """Convert a live snapshot JSON produced by `easyeda_sync.build_readback_js()` into `board.json`."""
+    # Map live layers
+    raw_layers = snap.get("layers") or []
+    used: dict[int, str] = {}
+    for L in raw_layers:
+        lid = int(L.get("id", 0) or 0)
+        if not L.get("layerStatus", 1):
+            continue
+        if lid in (LAYER_TOP, LAYER_BOT) or (LAYER_INNER_START <= lid <= LAYER_INNER_END):
+            used[lid] = str(L.get("name") or f"Layer{lid}")
+    used.setdefault(LAYER_TOP, "Top Layer")
+    used.setdefault(LAYER_BOT, "Bottom Layer")
+    inners = sorted(lid for lid in used if LAYER_INNER_START <= lid <= LAYER_INNER_END)
+    ordered = [LAYER_TOP] + inners + [LAYER_BOT]
+    stack = [
+        (lid, used[lid], "TOP" if lid == LAYER_TOP else ("BOT" if lid == LAYER_BOT else f"L{i + 1}"))
+        for i, lid in enumerate(ordered)
+    ]
+    cu_map = {lid: tname for lid, _, tname in stack}
+    layers = [tname for _, _, tname in stack]
+
+    outline_abs = [(float(p[0]) * MIL, float(p[1]) * MIL) for p in snap.get("outline", [])]
+    cutouts_abs = [
+        [(float(p[0]) * MIL, float(p[1]) * MIL) for p in cut] for cut in snap.get("cutouts", [])
+    ]
+    if outline_abs:
+        xs = [p[0] for p in outline_abs]
+        ys = [p[1] for p in outline_abs]
+        ox, oy = (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+    else:
+        ox, oy = 0.0, 0.0
+
+    comps: dict[str, dict] = {}
+    for c in snap.get("components", []):
+        ref = str(c.get("designator") or c.get("id") or "")
+        mir = int(c.get("layer", LAYER_TOP)) == LAYER_BOT
+        ang = float(c.get("rotation", 0.0)) % 360.0
+        vrot = (-ang if mir else ang) % 360.0
+        cx_mm = float(c.get("x", 0.0)) * MIL - ox
+        cy_mm = float(c.get("y", 0.0)) * MIL - oy
+        vr = math.radians(vrot)
+        cv, sv = math.cos(vr), math.sin(vr)
+        sx_twin = -1.0 if mir else 1.0
+        pads = []
+        for p in c.get("pads", []):
+            ax = float(p["x"]) * MIL - ox
+            ay = float(p["y"]) * MIL - oy
+            arot = float(p.get("rotation", 0.0)) % 360.0
+            dx, dy = ax - cx_mm, ay - cy_mm
+            lx0 = dx * cv + dy * sv
+            ly0 = -dx * sv + dy * cv
+            plid = int(p.get("layer", LAYER_TOP))
+            hole_mm = float(p.get("hole", 0.0)) * MIL
+            is_th = hole_mm > 1e-6 or plid == LAYER_MULTI
+            p_layers = list(layers) if is_th else [cu_map.get(plid, "BOT" if mir else "TOP")]
+            pads.append(
+                {
+                    "pin": str(p.get("pin", "")),
+                    "net": str(p.get("net", "")),
+                    "layers": p_layers,
+                    "th": is_th,
+                    "hole": _r4(hole_mm) if is_th else 0.0,
+                    "ax": _r4(ax),
+                    "ay": _r4(ay),
+                    "arot": _r4(arot),
+                    "shape": str(p.get("shape", "rect")),
+                    "w": _r4(float(p.get("w", 0.0)) * MIL),
+                    "h": _r4(float(p.get("h", 0.0)) * MIL),
+                    "lx": _r4(sx_twin * lx0),
+                    "ly": _r4(ly0),
+                    "lrot": _r4(((ang - arot) if mir else (arot - ang)) % 360.0),
+                }
+            )
+        comps[ref] = {
+            "pkg": str(c.get("footprint", "")),
+            "comment": str(c.get("comment", "")),
+            "side": "BOT" if mir else "TOP",
+            "x": _r4(cx_mm),
+            "y": _r4(cy_mm),
+            "rot": _r4(ang),
+            "mirror": mir,
+            "vrot": _r4(vrot),
+            "easyeda_id": str(c.get("id", "")),
+            "locked": bool(c.get("locked", False)),
+            "pads": pads,
+            "outline": [],
+            "aoutline": [],
+        }
+
+    tracks = [
+        [
+            cu_map[int(t["layer"])],
+            str(t.get("net", "")),
+            _r4(float(t["x1"]) * MIL - ox),
+            _r4(float(t["y1"]) * MIL - oy),
+            _r4(float(t["x2"]) * MIL - ox),
+            _r4(float(t["y2"]) * MIL - oy),
+            _r4(float(t["w"]) * MIL),
+        ]
+        for t in snap.get("lines", [])
+        if int(t.get("layer", 0)) in cu_map
+    ]
+    arcs = []
+    for a in snap.get("arcs", []):
+        lid = int(a.get("layer", 0))
+        if lid not in cu_map:
+            continue
+        info = arc_endpoints_to_center(
+            float(a["x1"]) * MIL - ox,
+            float(a["y1"]) * MIL - oy,
+            float(a["x2"]) * MIL - ox,
+            float(a["y2"]) * MIL - oy,
+            float(a["angle"]),
+        )
+        if info:
+            cx, cy, rad, sa, ea = info
+            arcs.append([cu_map[lid], str(a.get("net", "")), _r4(cx), _r4(cy), _r4(rad), _r4(sa), _r4(ea), _r4(float(a["w"]) * MIL)])
+    vias = [
+        [
+            _r4(float(v["x"]) * MIL - ox),
+            _r4(float(v["y"]) * MIL - oy),
+            _r4(float(v["d"]) * MIL),
+            _r4(float(v["h"]) * MIL),
+            str(v.get("net", "")),
+            "TOP",
+            "BOT",
+        ]
+        for v in snap.get("vias", [])
+    ]
+    regions = []
+    for r in snap.get("fills", []):
+        lid = int(r.get("layer", 0))
+        if lid not in cu_map:
+            continue
+        pts = [[_r4(float(p[0]) * MIL - ox), _r4(float(p[1]) * MIL - oy)] for p in r.get("pts", [])]
+        if len(pts) >= 3:
+            regions.append([cu_map[lid], str(r.get("net", "")), pts, []])
+
+    nets: dict[str, list] = {}
+    for ref, c in comps.items():
+        for i, p in enumerate(c["pads"]):
+            if p["net"]:
+                nets.setdefault(p["net"], []).append([ref, p["pin"], i])
+
+    return {
+        "source": source,
+        "eda": "easyeda-pro",
+        "units": "mm",
+        "origin_note": "board centre = outline bbox centre (EasyEDA mil origin in origin_mil)",
+        "origin_mil": [_r4(ox / MIL), _r4(oy / MIL)],
+        "outline": [[_r4(x - ox), _r4(y - oy)] for x, y in outline_abs],
+        "cutouts": [[[_r4(x - ox), _r4(y - oy)] for x, y in cut] for cut in cutouts_abs],
+        "layers": layers,
+        "layer_info": [{"name": tn, "easyeda_id": lid, "easyeda_name": en} for lid, en, tn in stack],
+        "comps": comps,
+        "nets": nets,
+        "tracks": tracks,
+        "arcs": arcs,
+        "vias": vias,
+        "regions": regions,
+        "compregions": [],
+        "stats": {
+            "tracks_by_layer": dict(collections.Counter(t[0] for t in tracks)),
+            "arcs_by_layer": dict(collections.Counter(a[0] for a in arcs)),
+            "regions_by_layer": dict(collections.Counter(g[0] for g in regions)),
+            "cutouts": len(cutouts_abs),
+            "stray_pads": 0,
+            "missing_footprints": 0,
+        },
+    }
+
+
+def build(src: str | Path, *, footprints_dir: str | Path | None = None, pcb_index: int = 0) -> dict:
+    """Parse `.eprj3` folder, `.epro2` zip, `.epcb`/`.epcb2` file, or live snapshot `.json` -> `board.json`."""
+    p = Path(src)
+    if not p.exists():
+        raise FileNotFoundError(f"EasyEDA Pro source not found: {src}")
+
+    if p.is_file() and p.suffix.lower() == ".json":
+        snap = json.loads(p.read_text(encoding="utf-8"))
+        return build_from_live_snapshot(snap, source=str(p))
+
+    if p.is_file() and p.suffix.lower() == ".epro2":
+        with zipfile.ZipFile(p) as zf:
+            epru_entries = [n for n in zf.namelist() if n.lower().endswith(".epru")]
+            if not epru_entries:
+                raise ValueError(f"No .epru stream found inside {p}")
+            text = zf.read(epru_entries[0]).decode("utf-8", errors="replace")
+        docs = split_multi_doc_stream(text)
+        fps: dict[str, dict] = {}
+        pcbs: list[dict] = []
+        for d in docs:
+            dt = d["head"].get("docType")
+            if dt == "FOOTPRINT":
+                uuid = str(d["head"].get("uuid") or "")
+                title = ""
+                for h, b in d["records"]:
+                    if h.get("type") == "META":
+                        title = str(b.get("title") or "")
+                        break
+                if uuid:
+                    fps[uuid] = {"title": title, "records": d["records"]}
+            elif dt == "PCB":
+                pcbs.append(d)
+        if not pcbs:
+            raise ValueError(f"No PCB document found inside {p}")
+        return build_from_records(pcbs[pcb_index]["records"], fps, source=str(p))
+
+    if p.is_dir():
+        # .eprj3 folder project
+        pcb_files = sorted(list(p.rglob("*.epcb2")) + list(p.rglob("*.epcb")))
+        if not pcb_files:
+            raise ValueError(f"No .epcb2/.epcb file found inside folder project {p}")
+        fp_files = sorted(list(p.rglob("*.efoo2")) + list(p.rglob("*.efoo")))
+        fps = {}
+        for fpf in fp_files:
+            recs = parse_json_lines_records(fpf.read_text(encoding="utf-8", errors="replace"))
+            uuid = fpf.stem
+            title = fpf.stem
+            for h, b in recs:
+                if h.get("type") == "DOCHEAD" and b.get("uuid"):
+                    uuid = str(b["uuid"])
+                elif h.get("type") == "META" and b.get("title"):
+                    title = str(b["title"])
+            fps[uuid] = {"title": title, "records": recs}
+            fps[fpf.stem] = fps[uuid]
+        pcb_recs = parse_json_lines_records(pcb_files[pcb_index].read_text(encoding="utf-8", errors="replace"))
+        return build_from_records(pcb_recs, fps, source=str(pcb_files[pcb_index]))
+
+    # Standalone .epcb / .epcb2 file
+    fps = {}
+    if footprints_dir:
+        fdir = Path(footprints_dir)
+        for fpf in sorted(list(fdir.rglob("*.efoo2")) + list(fdir.rglob("*.efoo"))):
+            recs = parse_json_lines_records(fpf.read_text(encoding="utf-8", errors="replace"))
+            uuid = fpf.stem
+            title = fpf.stem
+            for h, b in recs:
+                if h.get("type") == "DOCHEAD" and b.get("uuid"):
+                    uuid = str(b["uuid"])
+                elif h.get("type") == "META" and b.get("title"):
+                    title = str(b["title"])
+            fps[uuid] = {"title": title, "records": recs}
+            fps[fpf.stem] = fps[uuid]
+    pcb_recs = parse_json_lines_records(p.read_text(encoding="utf-8", errors="replace"))
+    return build_from_records(pcb_recs, fps, source=str(p))

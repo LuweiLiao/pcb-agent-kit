@@ -49,15 +49,23 @@ def _rewrap_scenario(orig: dict, new_route: dict, was_wrapped: bool) -> dict:
 
 
 def _cmd_parse(args: argparse.Namespace) -> int:
-    from pcbtwin.core import build_board
+    src_p = Path(args.pcbdoc)
+    ext = src_p.suffix.lower()
+    if src_p.is_dir() or ext in {".epro2", ".eprj3", ".epcb", ".epcb2", ".json"}:
+        from pcbtwin.core import easyeda
 
-    out = build_board.build(args.pcbdoc)
+        out = easyeda.build(src_p)
+    else:
+        from pcbtwin.core import build_board
+
+        out = build_board.build(args.pcbdoc)
     _save_json(args.output, out, compact=True)
     s = out["stats"]
     print(
         json.dumps(
             {
                 "output": str(Path(args.output).resolve()),
+                "eda": out.get("eda", "altium"),
                 "comps": len(out["comps"]),
                 "pads": sum(len(c["pads"]) for c in out["comps"].values()),
                 "nets": len(out["nets"]),
@@ -69,6 +77,39 @@ def _cmd_parse(args: argparse.Namespace) -> int:
                 "layers": out["layers"],
                 "origin_mil": out["origin_mil"],
                 "stray_pads": s.get("stray_pads", 0),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _cmd_parse_easyeda(args: argparse.Namespace) -> int:
+    from pcbtwin.core import easyeda
+
+    out = easyeda.build(
+        args.source,
+        footprints_dir=args.footprints_dir or None,
+        pcb_index=args.pcb_index,
+    )
+    _save_json(args.output, out, compact=True)
+    s = out["stats"]
+    print(
+        json.dumps(
+            {
+                "output": str(Path(args.output).resolve()),
+                "eda": "easyeda-pro",
+                "comps": len(out["comps"]),
+                "pads": sum(len(c["pads"]) for c in out["comps"].values()),
+                "nets": len(out["nets"]),
+                "tracks": len(out["tracks"]),
+                "arcs": len(out.get("arcs", [])),
+                "vias": len(out["vias"]),
+                "regions": len(out["regions"]),
+                "cutouts": len(out.get("cutouts", [])),
+                "layers": out["layers"],
+                "origin_mil": out["origin_mil"],
+                "missing_footprints": s.get("missing_footprints", 0),
             },
             ensure_ascii=False,
         )
@@ -448,6 +489,104 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     raise SystemExit(f"Unknown sync command: {args.sync_cmd}")
 
 
+def _cmd_sync_easyeda(args: argparse.Namespace) -> int:
+    from pcbtwin.sync import (
+        build_invoke_writeback_js,
+        build_readback_js,
+        patch_epcb_file,
+        plan_easyeda_writeback,
+        verify_easyeda_readback,
+    )
+
+    if args.ee_sync_cmd == "dump-js":
+        js = build_readback_js()
+        if args.output:
+            Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.output).write_text(js, encoding="utf-8")
+            print(json.dumps({"output": str(Path(args.output).resolve()), "bytes": len(js)}, ensure_ascii=False))
+        else:
+            print(js)
+        return 0
+
+    if args.ee_sync_cmd == "plan":
+        live = _load_json(args.live)
+        scen = _load_json(args.scenario)
+        route, _, _ = _unwrap_scenario(scen)
+        overrides = _load_json(args.overrides) if args.overrides else None
+        plan = plan_easyeda_writeback(
+            live,
+            route,
+            overrides=overrides,
+            protect_gnd=not args.no_protect_gnd,
+            authorize_gnd=args.authorize_gnd,
+            tol_mm=args.tol,
+        )
+        if args.output:
+            _save_json(args.output, plan)
+        if args.js_out:
+            Path(args.js_out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.js_out).write_text(build_invoke_writeback_js(plan), encoding="utf-8")
+        print(
+            json.dumps(
+                {
+                    "add_lines": len(plan["add_lines"]),
+                    "del_tracks": len(plan["del_tracks"]),
+                    "add_arcs": len(plan["add_arcs"]),
+                    "del_arcs": len(plan["del_arcs"]),
+                    "add_vias": len(plan["add_vias"]),
+                    "del_vias": len(plan["del_vias"]),
+                    "add_fills": len(plan["add_fills"]),
+                    "del_regions": len(plan["del_regions"]),
+                    "skipped_frozen_nets": plan["skipped_frozen_nets"],
+                    "js_out": str(Path(args.js_out).resolve()) if args.js_out else "",
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if args.ee_sync_cmd == "patch-epcb":
+        live = _load_json(args.live)
+        scen = _load_json(args.scenario)
+        route, _, _ = _unwrap_scenario(scen)
+        overrides = _load_json(args.overrides) if args.overrides else None
+        res = patch_epcb_file(
+            args.src_epcb,
+            args.output,
+            live,
+            route,
+            overrides=overrides,
+            protect_gnd=not args.no_protect_gnd,
+            authorize_gnd=args.authorize_gnd,
+            tol_mm=args.tol,
+            validate=args.validate,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if args.ee_sync_cmd == "verify":
+        scen = _load_json(args.scenario)
+        route, _, _ = _unwrap_scenario(scen)
+        rb = _load_json(args.readback)
+        nets = set(args.nets) if args.nets else None
+        res = verify_easyeda_readback(route, rb, nets=nets, tol_mm=args.tol)
+        if args.output:
+            _save_json(args.output, res)
+        print(
+            json.dumps(
+                {
+                    "ok": res["ok"],
+                    "diff": list(res["diff"]),
+                    "reconciled_split_tracks": res.get("reconciled_split_tracks", 0),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0 if res["ok"] else 2
+
+    raise SystemExit(f"Unknown sync-easyeda command: {args.ee_sync_cmd}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="pcbtwin",
@@ -455,11 +594,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = ap.add_subparsers(dest="command", required=True)
 
-    # parse
-    p_parse = sub.add_parser("parse", help="Offline parse Altium .PcbDoc into board.json")
-    p_parse.add_argument("pcbdoc", help="Input .PcbDoc file")
+    # parse (auto-detects Altium .PcbDoc or EasyEDA Pro .eprj3/.epro2/.epcb/.epcb2/.json)
+    p_parse = sub.add_parser("parse", help="Offline parse Altium .PcbDoc or EasyEDA Pro .eprj3/.epro2/.epcb2 into board.json")
+    p_parse.add_argument("pcbdoc", help="Input .PcbDoc, .eprj3 folder, .epro2, .epcb2, or live snapshot .json")
     p_parse.add_argument("output", help="Output board.json path")
     p_parse.set_defaults(func=_cmd_parse)
+
+    # parse-easyeda
+    p_pee = sub.add_parser("parse-easyeda", help="Offline parse EasyEDA Pro (.eprj3/.epro2/.epcb/.epcb2/snapshot .json) into board.json")
+    p_pee.add_argument("source", help="Input .eprj3 folder, .epro2 zip, .epcb/.epcb2 file, or live snapshot .json")
+    p_pee.add_argument("output", help="Output board.json path")
+    p_pee.add_argument("--footprints-dir", default="", help="Optional folder containing .efoo2/.efoo footprints")
+    p_pee.add_argument("--pcb-index", type=int, default=0, help="PCB document index when project has multiple boards")
+    p_pee.set_defaults(func=_cmd_parse_easyeda)
 
     # serve
     p_serve = sub.add_parser("serve", help="Start interactive dark-theme Web digital twin workbench")
@@ -616,6 +763,45 @@ def build_parser() -> argparse.ArgumentParser:
     s_ver.add_argument("--tol", type=float, default=0.01)
     s_ver.add_argument("-o", "--output", default="")
     s_ver.set_defaults(func=_cmd_sync)
+
+    # sync-easyeda
+    p_see = sub.add_parser("sync-easyeda", help="Bidirectional EasyEDA Pro sync: dump-js / plan / patch-epcb / verify")
+    ee_sub = p_see.add_subparsers(dest="ee_sync_cmd", required=True)
+
+    ee_dump = ee_sub.add_parser("dump-js", help="Emit async JS for `lceda-pro invoke` live/cloud PCB snapshot")
+    ee_dump.add_argument("-o", "--output", default="")
+    ee_dump.set_defaults(func=_cmd_sync_easyeda)
+
+    ee_plan = ee_sub.add_parser("plan", help="Plan minimal EasyEDA Pro writeback & optionally emit `lceda-pro invoke` JS")
+    ee_plan.add_argument("live", help="Live board.json")
+    ee_plan.add_argument("scenario", help="Target scenario.json / route.json")
+    ee_plan.add_argument("--overrides", default="", help="Optional overrides.json manifest")
+    ee_plan.add_argument("--authorize-gnd", action="store_true")
+    ee_plan.add_argument("--no-protect-gnd", action="store_true")
+    ee_plan.add_argument("--tol", type=float, default=0.005)
+    ee_plan.add_argument("-o", "--output", default="")
+    ee_plan.add_argument("--js-out", default="", help="Optional path to write `lceda-pro invoke` batch JS")
+    ee_plan.set_defaults(func=_cmd_sync_easyeda)
+
+    ee_patch = ee_sub.add_parser("patch-epcb", help="Patch .epcb2/.epcb directly with delta copper & optionally run `lceda-pro format validate`")
+    ee_patch.add_argument("src_epcb", help="Input .epcb2 / .epcb file")
+    ee_patch.add_argument("live", help="Live board.json parsed from src_epcb")
+    ee_patch.add_argument("scenario", help="Target scenario.json / route.json")
+    ee_patch.add_argument("-o", "--output", required=True, help="Output patched .epcb2 file")
+    ee_patch.add_argument("--overrides", default="")
+    ee_patch.add_argument("--authorize-gnd", action="store_true")
+    ee_patch.add_argument("--no-protect-gnd", action="store_true")
+    ee_patch.add_argument("--tol", type=float, default=0.005)
+    ee_patch.add_argument("--validate", action="store_true", help="Run official `lceda-pro format validate` on output")
+    ee_patch.set_defaults(func=_cmd_sync_easyeda)
+
+    ee_ver = ee_sub.add_parser("verify", help="Verify EasyEDA post-writeback readback diff == (0, 0) (reconciling split segments)")
+    ee_ver.add_argument("scenario", help="Expected scenario.json / route.json")
+    ee_ver.add_argument("readback", help="Post-writeback board.json")
+    ee_ver.add_argument("--nets", nargs="*", default=[])
+    ee_ver.add_argument("--tol", type=float, default=0.01)
+    ee_ver.add_argument("-o", "--output", default="")
+    ee_ver.set_defaults(func=_cmd_sync_easyeda)
 
     return ap
 

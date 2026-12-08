@@ -51,7 +51,35 @@ No `mcpServers` entry is needed — AI agents with shell access invoke `lceda-pr
 4. **Windows PowerShell stdout caveat**: Never capture output with `$x = & lceda-pro ...` or `> out.txt` (returns empty on GUI-subsystem binaries). Use Git Bash, Python `subprocess`, PowerShell `| Out-String`, or `Start-Process -RedirectStandardOutput`.
 5. **Clean session hygiene**: Always close CLI-created sessions via `session close --session <id> --destroy`; never kill `origin:user` windows or call `stop` / `session abort` / `activate` without explicit user permission.
 
-## 3. Optional Built-In MCP & Legacy V4.1.60 Fallback
+## 3. High-Density 6–8 Layer Mode: Pairing EasyEDA Pro with `pcbtwin`
+
+`pcbtwin` natively supports EasyEDA Pro (`.eprj3` folders, `.epro2` archives, standalone `.epcb2`/`.epcb` files, and live cloud snapshots from `lceda-pro invoke`), unlocking the exact same offline digital twin and hand-craftsmanship pipeline used on Altium Designer:
+
+```bash
+# 1. Offline parse EasyEDA Pro project -> standard pcbtwin board.json (TOP/BOT pads, stackup, outline, milled slots)
+pcbtwin parse-easyeda MyBoard.eprj3 boards/myboard/board.json
+pcbtwin serve boards/myboard --port 8796
+
+# 2. Run the full pcbtwin craft, audit, HV creepage & opt-in GND pipeline
+pcbtwin padfix   boards/myboard/board.json work.json -o work_pf.json
+pcbtwin arcify   boards/myboard/board.json work_pf.json -o work_arc.json
+pcbtwin finalize boards/myboard/board.json work_arc.json --zones bga_zones.json -o work_final.json
+pcbtwin audit    boards/myboard/board.json work_final.json --montage-dir ./audit_nets
+pcbtwin hv-check boards/myboard/board.json work_final.json --hv-config hv_nets.json
+
+# 3a. Local .eprj3 writeback (direct delta patch + official `lceda-pro format validate` gate -> two-way hot reload!)
+pcbtwin sync-easyeda patch-epcb MyBoard.eprj3/PCB/main.epcb2 boards/myboard/board.json work_final.json \
+  -o MyBoard.eprj3/PCB/main.epcb2 --validate
+
+# 3b. Cloud / open-window writeback (emit async `lceda-pro invoke` batch JS for LINE / ARC / VIA / SOLID FILL)
+pcbtwin sync-easyeda plan boards/myboard/board.json work_final.json --js-out writeback.js
+
+# 4. Read back and verify diff == (0, 0) (reconciling native EasyEDA line-splitting on intersections)
+pcbtwin parse-easyeda MyBoard.eprj3 boards/myboard/readback.json
+pcbtwin sync-easyeda verify work_final.json boards/myboard/readback.json
+```
+
+## 4. Optional Built-In MCP & Legacy V4.1.60 Fallback
 
 - **Built-in MCP (if a client cannot run shell commands)**: Modern desktop clients expose `lceda-pro --mcp stdio` (or `--mcp http --port 3030`) directly; confirm syntax with `lceda-pro --mcp --help`.
 - **Legacy V4.1.60 / browser clients (pre-CLI)**: Use [`zhoushoujianwork/easyeda-agent`](https://github.com/zhoushoujianwork/easyeda-agent) or the timeout/headless fork [`LuweiLiao/easyeda-agent`](https://github.com/LuweiLiao/easyeda-agent).

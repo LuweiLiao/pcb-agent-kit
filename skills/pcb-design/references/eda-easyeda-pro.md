@@ -98,9 +98,10 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
   3. 文本对齐枚举若上下文未注入，按 `doc api` 查实对应数值后再传；
   4. 大 JSON 参数写临时文件传输，避免命令行转义截断。
 
-### 2.3 PCB 布局、铺铜与离线校验
+### 2.3 PCB 布局、铺铜与 `pcbtwin` 多层数字孪生闭环
+- **复杂多层板（6~8 层 BGA / 高压板）直接接入 `pcbtwin`**：`pcbtwin` 已原生支持嘉立创 `.eprj3` 文件夹、`.epro2` 工程包、`.epcb2`/`.epcb` 与 `lceda-pro invoke` 实时快照——可先用 `pcbtwin parse-easyeda` 建同构 `board.json`（含经实板验证的 `TOP` 与 `BOT` 镜像焊盘变换、真实叠层与板内铣槽），在离线孪生里跑完逐束手画、`padfix → arcify → finalize` 同心原生圆弧、实心 `Region`/`C1` 渐变、逐网高亮审计与绕槽高压检查，再用 `pcbtwin sync-easyeda patch-epcb --validate`（经官方 `lceda-pro format validate` 校验 0 错后触发 `.eprj3` 双向热重载）或 `sync-easyeda plan --js-out`（云端工程批写入 `PCB_PrimitiveLine/Arc/Via/Fill`）写回并做 `diff = (0, 0)` 回读核验（兼容嘉立创原生交点自动拆线）。
 - **复杂板先关 GND 铺铜逐组布线**：布线与返工阶段先隐藏/暂停 GND 铺铜、保留电源骨架，按信号功能组逐组走通并视觉看图自检；默认 GND 留给用户或按明确授权执行。
-- **弃用自动排版/自动布线出交付板**：自动排版/自动布线在多页高密板上容易产生交叉乱线和低并排率；复杂主控板仍坚持分区手工布局与逐束参数化布线（超过 6 层 BGA 飞控强烈建议走 Altium + `pcbtwin`）。
+- **弃用自动排版/自动布线出交付板**：自动排版/自动布线在多页高密板上容易产生交叉乱线和低并排率；复杂主控板仍坚持分区手工布局与逐束参数化布线。
 - **离线格式校验与直读**：可用 `lceda-pro format validate --file <path>` 校验 `.esch2` / `.epcb2` / `.epan2`；也可离线解压 `.epro2` / 直读 `.eprj3` 核查真实焊盘网络与引脚映射。
 
 ---
