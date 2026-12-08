@@ -1,0 +1,77 @@
+/* pcbtwin 扩展样式：只管新加的左侧网络树（#xtree）、右侧对话（#xchat）、顶栏状态（.xag 等），配色跟 twin-core 的 style.css 一致 */
+#xtree { width: 300px; display: flex; flex-direction: column; background: #252526; border-right: 1px solid #3f3f46; min-height: 0; }
+#xchat { width: 340px; display: flex; flex-direction: column; background: #252526; border-left: 1px solid #3f3f46; min-height: 0; }
+#side_panel.xhide { display: none; }
+.xhd { padding: 4px 10px; font-weight: 600; color: #fff; background: #333337; border-bottom: 1px solid #3f3f46; }
+.xbar { padding: 4px 6px; margin: 0; border-bottom: 1px solid #3f3f46; }
+.xbar input { flex: 1; }
+.xbar button, #xcomposer button, #xchat button, #xdlg button { background: #3c3c3c; color: #e0e0e0; border: 1px solid #555; border-radius: 2px; padding: 2px 8px; font: inherit; cursor: pointer; }
+.xbar button:hover, #xchat button:hover, #xdlg button:hover { background: #4a4a4f; }
+button.xpri { background: #0e639c !important; border-color: #1177bb !important; color: #fff !important; }
+
+/* 网络树 */
+#xtreeBody { flex: 1; overflow: auto; padding-bottom: 20px; font-size: 12px; }
+#xtreeBody input[type=checkbox] { margin: 0 4px 0 0; vertical-align: middle; }
+.xc, .xg { display: flex; align-items: center; cursor: pointer; user-select: none; }
+.xc { padding: 3px 6px; font-weight: 600; color: #fff; background: #2d2d30; border-top: 1px solid #333; }
+.xg { padding: 2px 6px 2px 20px; color: #9cdcfe; }
+.xc:hover, .xg:hover { background: #3e3e42; }
+.xtw { width: 12px; color: #888; font-size: 10px; }
+.xcnt { margin-left: auto; color: #888; font-size: 11px; font-weight: normal; }
+.xl { padding: 2px 6px 3px 38px; cursor: pointer; border-left: 3px solid transparent; }
+.xl:hover { background: #094771; }
+.xl.hi { background: #0e639c; border-left-color: #fff; color: #fff; }
+.xl.user .xnn { color: #ffd76a; }
+.xnn { font-family: Consolas, monospace; }
+.xwhy { color: #8a8a8a; font-size: 11px; line-height: 1.35; margin: 1px 0 0 16px; }
+.xl.hi .xwhy { color: #cfe3f5; }
+.xed { float: right; color: #888; padding: 0 3px; visibility: hidden; }
+.xl:hover .xed { visibility: visible; }
+.xed:hover { color: #fff; }
+.xconf { float: right; font-size: 10px; padding: 0 5px; border-radius: 8px; margin-left: 3px; }
+.xconf.c-高 { background: #1f3d1f; color: #8f8; }
+.xconf.c-中 { background: #3d3a1f; color: #ee8; }
+.xconf.c-低 { background: #3d1f1f; color: #f99; }
+.xst { display: inline-block; width: 13px; font-weight: normal; }
+.xst.done { color: #89d185; } .xst.part { color: #cca700; } .xst.none { color: #999; } .xst.single { color: #555; }
+
+/* 对话 */
+#xchatBody { flex: 1; overflow: auto; padding: 6px; display: flex; flex-direction: column; gap: 5px; }
+.xmsg { padding: 5px 7px; border-radius: 3px; line-height: 1.45; word-break: break-word; }
+.xmsg.user { background: #263b52; align-self: flex-end; max-width: 94%; }
+.xmsg.agent { background: #2f2f33; border-left: 3px solid #89d185; }
+.xmsg.sys { padding: 0 4px; font-size: 11px; }
+.xmsg.prop { background: #2b2b1f; border: 1px solid #6a6a2a; }
+.xmh { font-size: 11px; color: #aaa; margin-bottom: 2px; }
+.xtm { color: #777; font-size: 11px; margin-left: 4px; }
+.xsay, .xptx { white-space: pre-wrap; }
+.xrst { color: #cca700; font-size: 11px; }
+.xchips { margin-top: 3px; display: flex; flex-wrap: wrap; gap: 3px; }
+.xchips span { font: 11px Consolas, monospace; background: #3a3a3d; padding: 0 5px; border-radius: 2px; cursor: pointer; }
+.xchips span:hover { background: #0e639c; }
+.xpst { font-size: 11px; padding: 0 6px; border-radius: 8px; margin-left: 4px; }
+.xpst.s-open { background: #4a3d10; color: #ffd76a; } .xpst.s-accept { background: #1f3d1f; color: #8f8; } .xpst.s-reject { background: #4a2020; color: #f99; }
+.xmet { width: auto; }
+.xshot { max-width: 100%; border: 1px solid #555; margin-top: 4px; display: block; }
+.xrv textarea, #xcomposer textarea, #xdlg textarea { width: 100%; resize: vertical; background: #1e1e1e; color: #ddd; border: 1px solid #3f3f46; font: inherit; padding: 3px 5px; }
+.xbtns { display: flex; gap: 6px; justify-content: flex-end; margin-top: 4px; }
+#xcomposer { border-top: 1px solid #3f3f46; padding: 6px; }
+#xsendNets { font-size: 11px; margin-bottom: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dim { color: #888; }
+
+/* 顶栏 */
+.xbadge { padding: 1px 8px; border-radius: 9px; background: #3e3e42; color: #fff; font-weight: 600; }
+.xag { padding: 1px 9px; border-radius: 9px; font-weight: 600; }
+.xag.off { background: #4a2020; color: #ff9a9a; }
+.xag.on { background: #203a20; color: #9aff9a; }
+.xag.wait { background: #1b4d1b; color: #b8ffb8; box-shadow: 0 0 0 1px #3c3; }
+.xag.work { background: #4a3d10; color: #ffd76a; }
+.xsse { font-size: 11px; }
+.xsse.on { color: #7c7; } .xsse.off { color: #f77; }
+#xstopWait:disabled { opacity: 0.4; cursor: default; }
+
+/* 改分类对话框 */
+#xdlg { position: fixed; display: none; top: 80px; left: 320px; width: 360px; background: #2d2d30; border: 1px solid #666; padding: 10px 12px; z-index: 20; box-shadow: 0 6px 24px #0009; }
+#xdlg label { display: block; margin: 6px 0; }
+#xdlg select, #xdlg input { width: 100%; margin-top: 2px; background: #1e1e1e; color: #ddd; border: 1px solid #3f3f46; padding: 2px 4px; font: inherit; }
+.xdh { margin-bottom: 4px; }

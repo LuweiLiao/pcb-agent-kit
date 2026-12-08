@@ -1,0 +1,50 @@
+From fd1869eea80aeb64e90256b469d505e37a76e018 Mon Sep 17 00:00:00 2001
+From: LuweiLiao <LuweiLiao@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 16:09:33 +0800
+Subject: [PATCH 2/7] =?UTF-8?q?=E4=BF=AE=E5=A4=8D:=20RouteTracks=20?=
+ =?UTF-8?q?=E6=8D=A2=E5=B1=82=E5=AD=94=E6=94=BE=E4=B8=8D=E4=B8=8B=E6=97=B6?=
+ =?UTF-8?q?=E7=BB=99=E5=87=BA=E6=98=8E=E7=A1=AE=E5=8E=9F=E5=9B=A0?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+绕行模式下布线器放不下孔会直接丢掉孔，后面换层就失败，原来报的是
+"could not continue on layer"，看不出原因。现在在固定线段之前检查
+线头有没有孔，没有就报 "no room for a via at ..." 和线停下的位置。
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ pcbnew/api/api_handler_pcb_route.cpp | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/pcbnew/api/api_handler_pcb_route.cpp b/pcbnew/api/api_handler_pcb_route.cpp
+index 6148ae27c3..ad69a14f69 100644
+--- a/pcbnew/api/api_handler_pcb_route.cpp
++++ b/pcbnew/api/api_handler_pcb_route.cpp
+@@ -763,6 +763,23 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+ 
+         VECTOR2I end = m_router.Placer()->CurrentEnd();
+ 
++        if( target >= 0 )
++        {
++            const PNS::ITEM_SET traces = m_router.Placer()->Traces();
++            const bool          hasVia = traces.Size() > 0 && traces[0]->OfKind( PNS::ITEM::LINE_T )
++                                         && static_cast<PNS::LINE*>( traces[0] )->EndsWithVia();
++
++            // In walkaround mode the router silently drops a via it cannot fit, and the layer
++            // switch below would then fail with a misleading message
++            if( !hasVia )
++            {
++                return fail( aResult, fmt::format( "waypoint {}: no room for a via at {}; the "
++                                                   "track stops at {}",
++                                                   reached + 1, fmtPoint( pos ),
++                                                   fmtPoint( end ) ) );
++            }
++        }
++
+         // The walkaround and shove modes may push a via off its spot; a track must still arrive
+         if( end != pos && ( markObstacles || target < 0 ) )
+         {
+-- 
+2.51.0.windows.1
+

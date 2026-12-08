@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>PCBTwin · Interactive PCB Digital Twin</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="twin-ext.css"><!-- pcbtwin：网络树、对话面板 -->
+<script type="importmap">
+{ "imports": { "three": "./vendor/node_modules/three/build/three.module.js",
+               "three/addons/": "./vendor/node_modules/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<div id="bar">
+  <b>核心板孪生</b>
+  <label>方案 <select id="scA"></select></label>
+  <button id="btnCopy" title="把当前方案复制成新方案">另存为…</button>
+  <label>对比 <select id="scB"><option value="">（不对比）</option></select></label>
+  <span class="sep"></span>
+  <label><input type="radio" name="view" value="2d" checked> 2D</label>
+  <label><input type="radio" name="view" value="3d"> 3D</label>
+  <span class="sep"></span>
+  <label>看 <select id="side"><option value="top">顶面视角</option><option value="bot">底面视角（镜像）</option></select></label>
+  <label><input type="checkbox" id="showTop" checked>顶面件</label>
+  <label><input type="checkbox" id="showBot" checked>底面件</label>
+  <label><input type="checkbox" id="showRat" checked>飞线</label>
+  <label><input type="checkbox" id="showBund">模块束</label>
+  <label title="器件框按模块着色（摆件时用）"><input type="checkbox" id="showMod">模块着色</label>
+  <label><input type="checkbox" id="showRef" checked>位号</label>
+  <label title="放大后在焊盘和当前层走线上标网名"><input type="checkbox" id="showNetName" checked>网名</label>
+  <label><input type="checkbox" id="showCu">现有铜</label>
+  <span id="cuLayers"></span>
+  <span class="sep"></span>
+  <button id="btnRoute" title="用 Freerouting 1.9 后台多轮试布线（约 20 分钟，不弹窗）">试布线</button>
+  <label><input type="checkbox" id="showRoute" checked>试布结果</label>
+  <span class="sep"></span>
+  <label><input type="checkbox" id="showDes" checked>设计线</label>
+  <span id="desLayers"></span>
+  <label><input type="checkbox" id="showPour" checked>铺铜</label>
+  <label>高亮网 <input id="hiNet" list="netlist" size="14" placeholder="如 +3V3-FCU"></label><datalist id="netlist"></datalist>
+  <label><input type="checkbox" id="showChk" checked>检查标记</label>
+  <label><input type="checkbox" id="showSk" checked>骨架</label>
+  <span class="sep"></span>
+  <button id="btnFlip" title="选中器件后点：选中的件各自换到另一面（位置不变，绕件自己的中心镜像，不是绕模块中心）；再点一次换回。快捷键 F">换面</button>
+  <button id="btnUndo" title="撤销上一步（Ctrl+Z）">撤销</button>
+  <button id="btnExport">导出挪件清单</button>
+</div>
+<div id="main">
+  <div id="views">
+    <div class="pane" id="paneA"><canvas id="cvA"></canvas><div class="tag" id="tagA"></div></div>
+    <div class="pane hidden" id="paneB"><canvas id="cvB"></canvas><div class="tag" id="tagB"></div></div>
+    <div class="pane hidden" id="pane3d"></div>
+  </div>
+  <div id="side_panel">
+    <div id="sel"></div>
+    <h3>网络（一根一根看）</h3>
+    <div class="nbar"><input id="nfilter" placeholder="筛选网名" size="12">
+      <select id="nsort"><option value="detour">按绕远</option><option value="issues">按问题</option><option value="vias">按孔数</option><option value="len">按长度</option><option value="name">按名字</option></select>
+      <label title="快捷键 I"><input type="checkbox" id="iso">只看这一网</label></div>
+    <div id="nlist" class="dlist nl"></div>
+    <div id="ninfo"></div>
+    <div id="tlist" class="dlist"></div>
+    <h3>走线设计 <small id="dname"></small></h3>
+    <div id="dsum">（无）</div>
+    <div id="dlist" class="dlist"></div>
+    <h3>评价 <small id="mname"></small></h3>
+    <table id="mt"></table>
+    <h3>试布线（走线可行性）</h3>
+    <div id="rt">未试布</div>
+    <h3>模块束交叉 Top</h3>
+    <div id="bx"></div>
+    <h3>碰撞 / 禁放</h3>
+    <div id="coll"></div>
+    <h3>操作</h3>
+    <div class="help">点件 = 选中整个模块；Alt+点 = 只选这个件；拖动 = 挪；R = 逆时针转 90°；Shift+R 顺时针；F = 选中的件换面（Alt+点选单个件再按 F）；
+      滚轮缩放；右键拖 = 平移；灰色锁 = 接口固定不能动。</div>
+  </div>
+</div>
+<div id="status"><span id="ltabs"></span><span class="grow"></span><span id="sync" style="margin-right:14px"></span><span id="xy"></span><span class="keys">双击铜 = 高亮网和这一段 · [ ] 换网 · , . 换段 · I 只看这一网 · Esc 取消 · +/- 换层 · Shift+S 单层</span></div>
+<div id="tip"></div>
+<script type="module" src="twin-ext.js"></script><!-- pcbtwin：先定义 window.twinExt，app.js main() 末尾调 init() -->
+<script type="module" src="app.js"></script>
+</body>
+</html>

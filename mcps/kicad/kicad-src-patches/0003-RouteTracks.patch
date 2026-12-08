@@ -1,0 +1,89 @@
+From b4f221d821a6cb2d130f8382d62755dbf4a26064 Mon Sep 17 00:00:00 2001
+From: LuweiLiao <LuweiLiao@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 16:50:01 +0800
+Subject: [PATCH 3/7] =?UTF-8?q?=E5=8A=9F=E8=83=BD:=20RouteTracks=20?=
+ =?UTF-8?q?=E6=94=AF=E6=8C=81=E5=8F=AA=E6=89=93=E4=B8=80=E4=B8=AA=E7=9B=98?=
+ =?UTF-8?q?=E4=B8=AD=E5=AD=94?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+一条路由只有一个途经点、打孔位置就是起点、又没给终点时，直接在起点放孔
+结束，用来把焊盘接到另一层正好经过的同网铜上，不用再画一小段线连到孔上
+（那样会留下碎段）。原来这种情况直接报错。
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ pcbnew/api/api_handler_pcb_route.cpp | 34 +++++++++++++++++++++++++---
+ 1 file changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/pcbnew/api/api_handler_pcb_route.cpp b/pcbnew/api/api_handler_pcb_route.cpp
+index ad69a14f69..0e448e15d6 100644
+--- a/pcbnew/api/api_handler_pcb_route.cpp
++++ b/pcbnew/api/api_handler_pcb_route.cpp
+@@ -711,12 +711,18 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+     const bool markObstacles = m_settings.Mode() == PNS::RM_MarkObstacles;
+     VECTOR2I   current = start.pos;
+     int        reached = 0;
++    const int  waypointCount = aSpec.waypoints_size();
+ 
+     for( const RouteWaypoint& wp : aSpec.waypoints() )
+     {
+         VECTOR2I pos = UnpackVector2( wp.position() );
+         int      target = -1;
+ 
++        // A via right at the start, as the whole route: a via in pad joining the start pad to
++        // copper on another layer.  The router places it and ends the route, as in the editor.
++        const bool viaOnly = wp.has_via_to_layer() && pos == current && reached == 0
++                             && waypointCount == 1 && !aSpec.has_end();
++
+         if( wp.has_via_to_layer() )
+         {
+             target = pnsLayer( wp.via_to_layer() );
+@@ -734,11 +740,12 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+             }
+ 
+             // The router takes a via with no track leading to it as the end of the route
+-            if( pos == current )
++            if( pos == current && !viaOnly )
+             {
+                 return fail( aResult, fmt::format( "waypoint {}: a via needs a track leading to "
+-                                                   "it; put it away from the previous point",
+-                                                   reached + 1 ) );
++                                                   "it; put it away from the previous point, or "
++                                                   "make it the only waypoint and leave out the "
++                                                   "end for a via in pad", reached + 1 ) );
+             }
+ 
+             PNS::SIZES_SETTINGS viaSizes( m_router.Sizes() );
+@@ -755,6 +762,27 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+             continue;
+         }
+ 
++        if( viaOnly )
++        {
++            m_router.Move( pos, nullptr );
++
++            const PNS::ITEM_SET traces = m_router.Placer()->Traces();
++
++            if( traces.Size() == 0 || !traces[0]->OfKind( PNS::ITEM::LINE_T )
++                || !static_cast<PNS::LINE*>( traces[0] )->EndsWithVia() )
++            {
++                return fail( aResult, fmt::format( "no room for a via at {}", fmtPoint( pos ) ) );
++            }
++
++            if( !m_router.FixRoute( pos, nullptr, false, false ) )
++                return fail( aResult, fmt::format( "router could not place a via at {}",
++                                                   fmtPoint( pos ) ) );
++
++            reached++;
++            aResult.set_waypoints_reached( reached );
++            break;
++        }
++
+         if( !moveTo( pos, nullptr, wp.posture() ) )
+         {
+             return fail( aResult, fmt::format( "waypoint {}: router could not lay the requested "
+-- 
+2.51.0.windows.1
+

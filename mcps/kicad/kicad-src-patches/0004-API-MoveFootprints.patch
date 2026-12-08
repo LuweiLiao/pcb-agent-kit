@@ -1,0 +1,656 @@
+From 20409a94ed7711d71e9549a54400f585e3e6d5b5 Mon Sep 17 00:00:00 2001
+From: LuweiLiao <LuweiLiao@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 22:21:47 +0800
+Subject: [PATCH 4/7] =?UTF-8?q?=E5=8A=9F=E8=83=BD:=20API=20=E6=8C=AA?=
+ =?UTF-8?q?=E5=99=A8=E4=BB=B6=20MoveFootprints?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+按位号挪动和旋转器件，可以只试不落。返回每个器件挪完后的位置、和别的网的铜
+（焊盘、线、孔）的间距冲突、和同面器件占位的重叠，以及挪开后脱开的线和孔。
+冲突分成新出现的和挪之前就有的，只有新出现的才算失败。没有外框的封装用焊盘
+外接矩形外扩 0.1 mm 当占位。
+
+Assisted-by: Claude Code
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ api/proto/board/board_commands.proto | 110 +++++++
+ pcbnew/CMakeLists.txt                |   1 +
+ pcbnew/api/api_handler_pcb.cpp       |   1 +
+ pcbnew/api/api_handler_pcb.h         |   4 +
+ pcbnew/api/api_handler_pcb_place.cpp | 462 +++++++++++++++++++++++++++
+ 5 files changed, 578 insertions(+)
+ create mode 100644 pcbnew/api/api_handler_pcb_place.cpp
+
+diff --git a/api/proto/board/board_commands.proto b/api/proto/board/board_commands.proto
+index e7de35e726..642ebaf252 100644
+--- a/api/proto/board/board_commands.proto
++++ b/api/proto/board/board_commands.proto
+@@ -898,6 +898,116 @@ message RouteTracksResponse
+ }
+ 
+ 
++// Moves and/or rotates footprints, and reports what the new placement collides with: copper of
++// other nets near the moved pads, other footprints' courtyards, and the tracks that were attached
++// to the moved pads.  The moves are applied together, so footprints moved in the same request do
++// not collide with each other's old positions.  All moves go into a single undo step, or into the
++// client's open commit if there is one.
++// Returns MoveFootprintsResponse
++message MoveFootprints
++{
++  kiapi.common.types.DocumentSpecifier board = 1;
++
++  repeated FootprintMove moves = 2;
++
++  // Apply the moves, report, and put everything back
++  bool dry_run = 3;
++
++  // Keep the moves even if some of them collide.  Without this, nothing is changed when any
++  // move collides.
++  bool allow_collisions = 4;
++}
++
++message FootprintMove
++{
++  // Reference designator of the footprint to move
++  string reference = 1;
++
++  // New position of the footprint anchor.  When unset, the footprint stays where it is, plus delta.
++  optional kiapi.common.types.Vector2 position = 2;
++
++  // Offset added to the position
++  optional kiapi.common.types.Vector2 delta = 3;
++
++  // New orientation.  When unset, the orientation is kept, plus rotation.
++  optional kiapi.common.types.Angle orientation = 4;
++
++  // Rotation about the footprint anchor, counter-clockwise as seen from the top
++  optional kiapi.common.types.Angle rotation = 5;
++}
++
++enum FootprintMoveStatus
++{
++  FMS_UNKNOWN = 0;
++
++  // Moved without collisions
++  FMS_OK = 1;
++
++  // Moved, but collides with something it did not collide with before; see collisions.  Kept
++  // on the board only with allow_collisions.
++  FMS_COLLISIONS = 2;
++
++  // Could not be moved; see failure_reason
++  FMS_FAILED = 3;
++}
++
++message PlacementCollision
++{
++  // "pad", "track", "arc", "via" or "courtyard".  For footprints without a courtyard, "courtyard"
++  // means the bounding box of the pads grown by 0.1 mm.
++  string item_kind = 1;
++
++  kiapi.common.types.KIID item = 2;
++
++  string item_net = 3;
++
++  // Reference designator of the footprint the item belongs to, if any
++  string footprint = 4;
++
++  // Pad of the moved footprint that collides; empty for courtyard collisions
++  string pad = 5;
++
++  kiapi.board.types.BoardLayer layer = 6;
++
++  // A point where the two items come closest or overlap
++  kiapi.common.types.Vector2 position = 7;
++
++  // Distance found and the distance the rules ask for (both zero for courtyard overlaps)
++  kiapi.common.types.Distance actual = 8;
++  kiapi.common.types.Distance required = 9;
++
++  // The collision was there before the move as well.  Such collisions do not make a move fail.
++  bool already_there = 10;
++}
++
++message FootprintMoveResult
++{
++  string reference = 1;
++
++  FootprintMoveStatus status = 2;
++
++  string failure_reason = 3;
++
++  // Placement after the move
++  kiapi.common.types.Vector2 position = 4;
++  kiapi.common.types.Angle orientation = 5;
++
++  repeated PlacementCollision collisions = 6;
++
++  // Tracks and vias that touched a pad of this footprint before the move and no longer touch it
++  repeated kiapi.common.types.KIID detached_items = 7;
++}
++
++message MoveFootprintsResponse
++{
++  // One result per requested move, in the same order
++  repeated FootprintMoveResult results = 1;
++
++  // True if the moves are on the board after this request
++  bool applied = 2;
++}
++
++
+ //// Interactive commands ////
+ // These commands begin an interactive operation in the editor.
+ // They return a response immediately, but the editor will become busy
+diff --git a/pcbnew/CMakeLists.txt b/pcbnew/CMakeLists.txt
+index 820a6fa477..c9c32a0ea6 100644
+--- a/pcbnew/CMakeLists.txt
++++ b/pcbnew/CMakeLists.txt
+@@ -505,6 +505,7 @@ set( PCBNEW_CLASS_SRCS
+     api/api_handler_pcb.cpp
+     api/api_handler_pcb_tasks.cpp
+     api/api_handler_pcb_route.cpp
++    api/api_handler_pcb_place.cpp
+     api/footprint_context.cpp
+     api/headless_pcb_context.cpp
+     api/headless_footprint_context.cpp
+diff --git a/pcbnew/api/api_handler_pcb.cpp b/pcbnew/api/api_handler_pcb.cpp
+index c1e406b1b7..a418d8d8d2 100644
+--- a/pcbnew/api/api_handler_pcb.cpp
++++ b/pcbnew/api/api_handler_pcb.cpp
+@@ -167,6 +167,7 @@ API_HANDLER_PCB::API_HANDLER_PCB( std::shared_ptr<PCB_CONTEXT> aContext, PCB_EDI
+             &API_HANDLER_PCB::handleGetDrcTaskResult, true );
+ 
+     registerHandler<RouteTracks, RouteTracksResponse>( &API_HANDLER_PCB::handleRouteTracks );
++    registerHandler<MoveFootprints, MoveFootprintsResponse>( &API_HANDLER_PCB::handleMoveFootprints );
+ 
+     registerHandler<GetBoardEditorAppearanceSettings, BoardEditorAppearanceSettings>(
+             &API_HANDLER_PCB::handleGetBoardEditorAppearanceSettings );
+diff --git a/pcbnew/api/api_handler_pcb.h b/pcbnew/api/api_handler_pcb.h
+index 099bb4fb07..9bcb2d5e23 100644
+--- a/pcbnew/api/api_handler_pcb.h
++++ b/pcbnew/api/api_handler_pcb.h
+@@ -142,6 +142,10 @@ private:
+     HANDLER_RESULT<RouteTracksResponse> handleRouteTracks(
+             const HANDLER_CONTEXT<RouteTracks>& aCtx );
+ 
++    // Implemented in api_handler_pcb_place.cpp
++    HANDLER_RESULT<MoveFootprintsResponse> handleMoveFootprints(
++            const HANDLER_CONTEXT<MoveFootprints>& aCtx );
++
+     class REFILL_ZONES_TASK;
+     class DRC_TASK;
+ 
+diff --git a/pcbnew/api/api_handler_pcb_place.cpp b/pcbnew/api/api_handler_pcb_place.cpp
+new file mode 100644
+index 0000000000..23431492c1
+--- /dev/null
++++ b/pcbnew/api/api_handler_pcb_place.cpp
+@@ -0,0 +1,462 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#include <api/api_handler_pcb.h>
++
++#include <board.h>
++#include <board_commit.h>
++#include <board_design_settings.h>
++#include <drc/drc_engine.h>
++#include <footprint.h>
++#include <fmt.h>
++#include <ki_exception.h>
++#include <pad.h>
++#include <pcb_track.h>
++
++#include <geometry/shape.h>
++#include <geometry/shape_poly_set.h>
++
++#include <api/api_enums.h>
++#include <api/api_utils.h>
++
++#include <map>
++#include <set>
++#include <vector>
++
++
++namespace
++{
++
++/// A track end or via that touches a pad
++struct PAD_CONTACT
++{
++    BOARD_CONNECTED_ITEM* item;
++    const PAD*            pad;
++};
++
++
++/// True if the track (one of its ends) or via touches the pad on a shared copper layer
++bool touches( const PAD* aPad, const BOARD_CONNECTED_ITEM* aItem )
++{
++    if( aItem->GetNetCode() != aPad->GetNetCode() )
++        return false;
++
++    if( aItem->Type() == PCB_VIA_T )
++    {
++        const PCB_VIA* via = static_cast<const PCB_VIA*>( aItem );
++
++        for( PCB_LAYER_ID layer : LSET( aPad->GetLayerSet() & via->GetLayerSet() ).CuStack() )
++        {
++            if( aPad->FlashLayer( layer ) && aPad->HitTest( via->GetPosition(), 0, layer ) )
++                return true;
++        }
++
++        return false;
++    }
++
++    const PCB_TRACK* track = static_cast<const PCB_TRACK*>( aItem );
++    PCB_LAYER_ID     layer = track->GetLayer();
++
++    if( !aPad->IsOnLayer( layer ) || !aPad->FlashLayer( layer ) )
++        return false;
++
++    return aPad->HitTest( track->GetStart(), 0, layer ) || aPad->HitTest( track->GetEnd(), 0, layer );
++}
++
++
++/// Tracks and vias that touch any pad of the footprint
++std::vector<PAD_CONTACT> contacts( BOARD* aBoard, const FOOTPRINT* aFootprint )
++{
++    std::vector<PAD_CONTACT> out;
++    BOX2I                    bbox = aFootprint->GetBoundingBox( false );
++
++    for( PCB_TRACK* track : aBoard->Tracks() )
++    {
++        if( !track->GetBoundingBox().Intersects( bbox ) )
++            continue;
++
++        for( const PAD* pad : aFootprint->Pads() )
++        {
++            if( touches( pad, track ) )
++            {
++                out.push_back( { track, pad } );
++                break;
++            }
++        }
++    }
++
++    return out;
++}
++
++
++/// Required copper clearance between two items on a layer
++int clearanceBetween( BOARD* aBoard, const BOARD_ITEM* aA, const BOARD_ITEM* aB, PCB_LAYER_ID aLayer )
++{
++    if( std::shared_ptr<DRC_ENGINE> drc = aBoard->GetDesignSettings().m_DRCEngine )
++    {
++        DRC_CONSTRAINT c = drc->EvalRules( CLEARANCE_CONSTRAINT, aA, aB, aLayer );
++
++        if( c.GetValue().HasMin() )
++            return c.GetValue().Min();
++    }
++
++    return aBoard->GetDesignSettings().m_MinClearance;
++}
++
++
++std::string kindOf( const BOARD_ITEM* aItem )
++{
++    switch( aItem->Type() )
++    {
++    case PCB_PAD_T:   return "pad";
++    case PCB_TRACE_T: return "track";
++    case PCB_ARC_T:   return "arc";
++    case PCB_VIA_T:   return "via";
++    default:          return "other";
++    }
++}
++
++
++/**
++ * Copper of other nets that comes closer to the footprint's pads than the rules allow.  Pads of
++ * the same footprint are skipped; zones are skipped because they are refilled.
++ */
++void copperCollisions( BOARD* aBoard, const FOOTPRINT* aFootprint, FootprintMoveResult& aResult )
++{
++    BOX2I area = aFootprint->GetBoundingBox( false );
++    area.Inflate( aBoard->GetDesignSettings().GetBiggestClearanceValue() );
++
++    std::vector<BOARD_CONNECTED_ITEM*> others;
++
++    for( PCB_TRACK* track : aBoard->Tracks() )
++    {
++        if( track->GetBoundingBox().Intersects( area ) )
++            others.push_back( track );
++    }
++
++    for( FOOTPRINT* fp : aBoard->Footprints() )
++    {
++        if( fp == aFootprint || !fp->GetBoundingBox( false ).Intersects( area ) )
++            continue;
++
++        for( PAD* pad : fp->Pads() )
++            others.push_back( pad );
++    }
++
++    for( const PAD* pad : aFootprint->Pads() )
++    {
++        for( PCB_LAYER_ID layer : LSET( pad->GetLayerSet() & aBoard->GetEnabledLayers() ).CuStack() )
++        {
++            if( !pad->FlashLayer( layer ) )
++                continue;
++
++            std::shared_ptr<SHAPE> padShape = pad->GetEffectiveShape( layer );
++            BOX2I                  padBox = pad->GetBoundingBox();
++
++            for( BOARD_CONNECTED_ITEM* other : others )
++            {
++                if( !other->IsOnLayer( layer ) )
++                    continue;
++
++                if( other->GetNetCode() > 0 && other->GetNetCode() == pad->GetNetCode() )
++                    continue;
++
++                if( other->Type() == PCB_PAD_T && !static_cast<PAD*>( other )->FlashLayer( layer ) )
++                    continue;
++
++                if( other->Type() == PCB_VIA_T && !static_cast<PCB_VIA*>( other )->FlashLayer( layer ) )
++                    continue;
++
++                int   clearance = clearanceBetween( aBoard, pad, other, layer );
++                BOX2I otherBox = other->GetBoundingBox();
++                otherBox.Inflate( clearance );
++
++                if( !otherBox.Intersects( padBox ) )
++                    continue;
++
++                int      actual = 0;
++                VECTOR2I where;
++
++                if( !padShape->Collide( other->GetEffectiveShape( layer ).get(), clearance, &actual,
++                                        &where ) )
++                {
++                    continue;
++                }
++
++                PlacementCollision* c = aResult.add_collisions();
++                c->set_item_kind( kindOf( other ) );
++                c->mutable_item()->set_value( other->m_Uuid.AsStdString() );
++                c->set_item_net( other->GetNetname().ToStdString() );
++
++                if( const FOOTPRINT* parent = other->GetParentFootprint() )
++                    c->set_footprint( parent->GetReference().ToStdString() );
++
++                c->set_pad( pad->GetNumber().ToStdString() );
++                c->set_layer( ToProtoEnum<PCB_LAYER_ID, kiapi::board::types::BoardLayer>( layer ) );
++                PackVector2( *c->mutable_position(), where );
++                PackDistance( *c->mutable_actual(), actual );
++                PackDistance( *c->mutable_required(), clearance );
++            }
++        }
++    }
++}
++
++
++/**
++ * The area a footprint claims on its side of the board: its courtyard if it has one, otherwise
++ * the bounding box of its pads grown by aMargin (footprints imported from other tools often come
++ * without courtyards).
++ */
++SHAPE_POLY_SET footprintBody( FOOTPRINT* aFootprint, PCB_LAYER_ID& aSide, int aMargin )
++{
++    aFootprint->BuildCourtyardCaches();
++
++    for( PCB_LAYER_ID side : { F_CrtYd, B_CrtYd } )
++    {
++        const SHAPE_POLY_SET& courtyard = aFootprint->GetCourtyard( side );
++
++        if( courtyard.OutlineCount() > 0 )
++        {
++            aSide = side;
++            return courtyard.CloneDropTriangulation();
++        }
++    }
++
++    aSide = aFootprint->IsFlipped() ? B_CrtYd : F_CrtYd;
++    SHAPE_POLY_SET body;
++    BOX2I          box;
++
++    for( const PAD* pad : aFootprint->Pads() )
++        box.Merge( pad->GetBoundingBox() );
++
++    if( aFootprint->Pads().empty() )
++        return body;
++
++    box.Inflate( aMargin );
++    body.NewOutline();
++    body.Append( box.GetLeft(), box.GetTop() );
++    body.Append( box.GetRight(), box.GetTop() );
++    body.Append( box.GetRight(), box.GetBottom() );
++    body.Append( box.GetLeft(), box.GetBottom() );
++    return body;
++}
++
++
++/// Other footprints on the same side whose body (see footprintBody) overlaps this one's
++void courtyardCollisions( BOARD* aBoard, FOOTPRINT* aFootprint, FootprintMoveResult& aResult )
++{
++    const int      margin = pcbIUScale.mmToIU( 0.1 );
++    PCB_LAYER_ID   side = F_CrtYd;
++    SHAPE_POLY_SET mine = footprintBody( aFootprint, side, margin );
++
++    if( mine.OutlineCount() == 0 )
++        return;
++
++    BOX2I myBox = mine.BBox();
++
++    for( FOOTPRINT* fp : aBoard->Footprints() )
++    {
++        if( fp == aFootprint || !fp->GetBoundingBox( false ).Intersects( myBox ) )
++            continue;
++
++        PCB_LAYER_ID   theirSide = F_CrtYd;
++        SHAPE_POLY_SET theirs = footprintBody( fp, theirSide, margin );
++
++        if( theirSide != side || theirs.OutlineCount() == 0 || !theirs.BBox().Intersects( myBox ) )
++            continue;
++
++        SHAPE_POLY_SET overlap = mine.CloneDropTriangulation();
++        overlap.BooleanIntersection( theirs );
++
++        if( overlap.OutlineCount() == 0 || overlap.Area() <= 0.0 )
++            continue;
++
++        PlacementCollision* c = aResult.add_collisions();
++        c->set_item_kind( "courtyard" );
++        c->mutable_item()->set_value( fp->m_Uuid.AsStdString() );
++        c->set_footprint( fp->GetReference().ToStdString() );
++        c->set_layer( ToProtoEnum<PCB_LAYER_ID, kiapi::board::types::BoardLayer>( side ) );
++        PackVector2( *c->mutable_position(), overlap.BBox().Centre() );
++        PackDistance( *c->mutable_actual(), 0 );
++        PackDistance( *c->mutable_required(), 0 );
++    }
++}
++
++} // namespace
++
++
++HANDLER_RESULT<MoveFootprintsResponse> API_HANDLER_PCB::handleMoveFootprints(
++        const HANDLER_CONTEXT<MoveFootprints>& aCtx )
++{
++    if( HANDLER_RESULT<bool> documentValidation = validateDocument( aCtx.Request.board() );
++        !documentValidation )
++    {
++        return tl::unexpected( documentValidation.error() );
++    }
++
++    if( std::optional<ApiResponseStatus> busy = checkForBusy() )
++        return tl::unexpected( *busy );
++
++    BOARD*                 brd = board();
++    MoveFootprintsResponse response;
++
++    struct MOVE
++    {
++        FOOTPRINT*               fp = nullptr;
++        FootprintMoveResult*     result = nullptr;
++        std::vector<PAD_CONTACT> before;
++        std::set<std::string>    collisionsBefore;
++    };
++
++    // A collision is identified by the other item and the pad of the moved footprint
++    auto collisionKey = []( const PlacementCollision& c )
++    {
++        return c.item_kind() + "|" + c.item().value() + "|" + c.pad() + "|"
++               + std::to_string( static_cast<int>( c.layer() ) );
++    };
++
++    std::vector<MOVE> moves;
++    std::set<FOOTPRINT*> seen;
++
++    for( const FootprintMove& req : aCtx.Request.moves() )
++    {
++        MOVE m;
++        m.result = response.add_results();
++        m.result->set_reference( req.reference() );
++        m.fp = brd->FindFootprintByReference( wxString::FromUTF8( req.reference() ) );
++
++        if( !m.fp )
++        {
++            m.result->set_status( FMS_FAILED );
++            m.result->set_failure_reason( fmt::format( "no footprint {}", req.reference() ) );
++        }
++        else if( !seen.insert( m.fp ).second )
++        {
++            m.result->set_status( FMS_FAILED );
++            m.result->set_failure_reason( fmt::format( "{} is moved twice", req.reference() ) );
++            m.fp = nullptr;
++        }
++
++        moves.push_back( std::move( m ) );
++    }
++
++    // What touches and collides before the move, so the report can tell old from new
++    for( MOVE& m : moves )
++    {
++        if( !m.fp )
++            continue;
++
++        m.before = contacts( brd, m.fp );
++
++        FootprintMoveResult scratch;
++        copperCollisions( brd, m.fp, scratch );
++        courtyardCollisions( brd, m.fp, scratch );
++
++        for( const PlacementCollision& c : scratch.collisions() )
++            m.collisionsBefore.insert( collisionKey( c ) );
++    }
++
++    BOARD_COMMIT* commit = static_cast<BOARD_COMMIT*>( getCurrentCommit( aCtx.ClientName ) );
++    int           checkpoint = commit->Checkpoint();
++    int           index = 0;
++
++    for( MOVE& m : moves )
++    {
++        const FootprintMove& req = aCtx.Request.moves( index++ );
++
++        if( !m.fp )
++            continue;
++
++        commit->Modify( m.fp );
++
++        if( req.has_orientation() || req.has_rotation() )
++        {
++            EDA_ANGLE angle = req.has_orientation()
++                                      ? EDA_ANGLE( req.orientation().value_degrees(), DEGREES_T )
++                                      : m.fp->GetOrientation();
++
++            if( req.has_rotation() )
++                angle += EDA_ANGLE( req.rotation().value_degrees(), DEGREES_T );
++
++            m.fp->SetOrientation( angle.Normalize180() );
++        }
++
++        VECTOR2I pos = req.has_position() ? UnpackVector2( req.position() ) : m.fp->GetPosition();
++
++        if( req.has_delta() )
++            pos += UnpackVector2( req.delta() );
++
++        m.fp->SetPosition( pos );
++    }
++
++    if( std::shared_ptr<DRC_ENGINE> drc = brd->GetDesignSettings().m_DRCEngine )
++    {
++        try
++        {
++            drc->InitEngine( brd->GetDesignRulesPath() );
++        }
++        catch( const PARSE_ERROR& )
++        {
++        }
++    }
++
++    bool clean = true;
++
++    for( MOVE& m : moves )
++    {
++        if( !m.fp )
++        {
++            clean = false;
++            continue;
++        }
++
++        PackVector2( *m.result->mutable_position(), m.fp->GetPosition() );
++        m.result->mutable_orientation()->set_value_degrees( m.fp->GetOrientation().AsDegrees() );
++
++        copperCollisions( brd, m.fp, *m.result );
++        courtyardCollisions( brd, m.fp, *m.result );
++
++        bool newCollision = false;
++
++        for( PlacementCollision& c : *m.result->mutable_collisions() )
++        {
++            c.set_already_there( m.collisionsBefore.count( collisionKey( c ) ) > 0 );
++            newCollision |= !c.already_there();
++        }
++
++        for( const PAD_CONTACT& contact : m.before )
++        {
++            if( !touches( contact.pad, contact.item ) )
++                m.result->add_detached_items()->set_value( contact.item->m_Uuid.AsStdString() );
++        }
++
++        m.result->set_status( newCollision ? FMS_COLLISIONS : FMS_OK );
++        clean &= !newCollision;
++    }
++
++    bool keep = !aCtx.Request.dry_run() && ( clean || aCtx.Request.allow_collisions() );
++
++    if( !keep )
++        commit->RevertToCheckpoint( checkpoint );
++    else if( !m_activeClients.count( aCtx.ClientName ) )
++        pushCurrentCommit( aCtx.ClientName, _( "Moved footprints via API" ) );
++
++    response.set_applied( keep );
++    return response;
++}
+-- 
+2.51.0.windows.1
+

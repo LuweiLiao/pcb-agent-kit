@@ -1,0 +1,747 @@
+From 4539e0a8dfa1c0ead379047af2f6e6b08f00b5d7 Mon Sep 17 00:00:00 2001
+From: LuweiLiao <LuweiLiao@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 23:56:22 +0800
+Subject: [PATCH 5/7] =?UTF-8?q?=E5=8A=9F=E8=83=BD:=20Agent=20=E6=B5=81?=
+ =?UTF-8?q?=E7=A8=8B=E9=9D=A2=E6=9D=BF=E5=92=8C=20API=20SetAgentFlow?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+agent 通过 SetAgentFlow 报告现在在哪一步（看现状、布局、布线、验收、复盘，
+步骤也可以由 agent 自己定）、在做什么、进度多少。PCB 编辑器右边多一个 Agent
+Flow 面板，把这些画成流程图：当前步骤高亮，进入过几次标在框上，回头改的
+用右侧的回头箭头表示，下面列出每次换步骤的时间和原因。无界面服务只保存状态，
+GetAgentFlow 可以取回。
+
+Assisted-by: Claude Code
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ api/proto/board/board_commands.proto |  65 ++++++
+ pcbnew/CMakeLists.txt                |   2 +
+ pcbnew/api/api_handler_pcb.cpp       |   2 +
+ pcbnew/api/api_handler_pcb.h         |   5 +
+ pcbnew/api/api_handler_pcb_flow.cpp  | 194 ++++++++++++++++++
+ pcbnew/widgets/panel_agent_flow.cpp  | 291 +++++++++++++++++++++++++++
+ pcbnew/widgets/panel_agent_flow.h    |  86 ++++++++
+ 7 files changed, 645 insertions(+)
+ create mode 100644 pcbnew/api/api_handler_pcb_flow.cpp
+ create mode 100644 pcbnew/widgets/panel_agent_flow.cpp
+ create mode 100644 pcbnew/widgets/panel_agent_flow.h
+
+diff --git a/api/proto/board/board_commands.proto b/api/proto/board/board_commands.proto
+index 642ebaf252..3484b3c68d 100644
+--- a/api/proto/board/board_commands.proto
++++ b/api/proto/board/board_commands.proto
+@@ -1008,6 +1008,71 @@ message MoveFootprintsResponse
+ }
+ 
+ 
++// Tells the editor which step of its work flow an agent is in (placing, routing, reviewing, ...),
++// so the user can follow along.  The PCB editor shows the flow in a panel; the headless server
++// only keeps it.  Every change of stage is added to the history.
++// Returns AgentFlowState
++message SetAgentFlow
++{
++  kiapi.common.types.DocumentSpecifier board = 1;
++
++  // The stages of the flow, in order.  When empty, the stages from the last request are kept
++  // (or a default flow is used).
++  repeated AgentFlowStage stages = 2;
++
++  // Id of the stage the agent is in now.  When empty, the stage does not change.
++  string stage = 3;
++
++  // What the agent is doing right now, in a few words
++  string task = 4;
++
++  // Overall progress, 0 to 1
++  optional double progress = 5;
++
++  // Why the stage changes; shown in the history
++  string note = 6;
++
++  // The agent goes back to an earlier stage to rework something done before
++  bool back = 7;
++}
++
++message AgentFlowStage
++{
++  string id = 1;
++  string label = 2;
++}
++
++message AgentFlowEvent
++{
++  // Local time, HH:MM:SS
++  string time = 1;
++  string from = 2;
++  string to = 3;
++  string note = 4;
++  bool back = 5;
++}
++
++// Returns AgentFlowState
++message GetAgentFlow
++{
++  kiapi.common.types.DocumentSpecifier board = 1;
++}
++
++message AgentFlowState
++{
++  repeated AgentFlowStage stages = 1;
++  string stage = 2;
++  string task = 3;
++  double progress = 4;
++
++  // Oldest first
++  repeated AgentFlowEvent history = 5;
++
++  // True if an editor window shows the flow
++  bool shown = 6;
++}
++
++
+ //// Interactive commands ////
+ // These commands begin an interactive operation in the editor.
+ // They return a response immediately, but the editor will become busy
+diff --git a/pcbnew/CMakeLists.txt b/pcbnew/CMakeLists.txt
+index c9c32a0ea6..9c216c0f7c 100644
+--- a/pcbnew/CMakeLists.txt
++++ b/pcbnew/CMakeLists.txt
+@@ -506,6 +506,7 @@ set( PCBNEW_CLASS_SRCS
+     api/api_handler_pcb_tasks.cpp
+     api/api_handler_pcb_route.cpp
+     api/api_handler_pcb_place.cpp
++    api/api_handler_pcb_flow.cpp
+     api/footprint_context.cpp
+     api/headless_pcb_context.cpp
+     api/headless_footprint_context.cpp
+@@ -570,6 +571,7 @@ set( PCBNEW_CLASS_SRCS
+     widgets/constraint_list_view.cpp
+     widgets/panel_constraints.cpp
+     widgets/panel_constraints_base.cpp
++    widgets/panel_agent_flow.cpp
+     widgets/panel_footprint_chooser.cpp
+     widgets/panel_selection_filter.cpp
+     widgets/panel_selection_filter_base.cpp
+diff --git a/pcbnew/api/api_handler_pcb.cpp b/pcbnew/api/api_handler_pcb.cpp
+index a418d8d8d2..e12dc45409 100644
+--- a/pcbnew/api/api_handler_pcb.cpp
++++ b/pcbnew/api/api_handler_pcb.cpp
+@@ -168,6 +168,8 @@ API_HANDLER_PCB::API_HANDLER_PCB( std::shared_ptr<PCB_CONTEXT> aContext, PCB_EDI
+ 
+     registerHandler<RouteTracks, RouteTracksResponse>( &API_HANDLER_PCB::handleRouteTracks );
+     registerHandler<MoveFootprints, MoveFootprintsResponse>( &API_HANDLER_PCB::handleMoveFootprints );
++    registerHandler<SetAgentFlow, AgentFlowState>( &API_HANDLER_PCB::handleSetAgentFlow );
++    registerHandler<GetAgentFlow, AgentFlowState>( &API_HANDLER_PCB::handleGetAgentFlow );
+ 
+     registerHandler<GetBoardEditorAppearanceSettings, BoardEditorAppearanceSettings>(
+             &API_HANDLER_PCB::handleGetBoardEditorAppearanceSettings );
+diff --git a/pcbnew/api/api_handler_pcb.h b/pcbnew/api/api_handler_pcb.h
+index 9bcb2d5e23..7cd4c554fd 100644
+--- a/pcbnew/api/api_handler_pcb.h
++++ b/pcbnew/api/api_handler_pcb.h
+@@ -146,6 +146,11 @@ private:
+     HANDLER_RESULT<MoveFootprintsResponse> handleMoveFootprints(
+             const HANDLER_CONTEXT<MoveFootprints>& aCtx );
+ 
++    // Implemented in api_handler_pcb_flow.cpp
++    HANDLER_RESULT<AgentFlowState> handleSetAgentFlow( const HANDLER_CONTEXT<SetAgentFlow>& aCtx );
++
++    HANDLER_RESULT<AgentFlowState> handleGetAgentFlow( const HANDLER_CONTEXT<GetAgentFlow>& aCtx );
++
+     class REFILL_ZONES_TASK;
+     class DRC_TASK;
+ 
+diff --git a/pcbnew/api/api_handler_pcb_flow.cpp b/pcbnew/api/api_handler_pcb_flow.cpp
+new file mode 100644
+index 0000000000..66cd41446c
+--- /dev/null
++++ b/pcbnew/api/api_handler_pcb_flow.cpp
+@@ -0,0 +1,194 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#include <api/api_handler_pcb.h>
++
++#include <eda_base_frame.h>
++#include <pcb_edit_frame.h>
++#include <widgets/panel_agent_flow.h>
++
++#include <wx/aui/framemanager.h>
++#include <wx/datetime.h>
++
++
++namespace
++{
++
++/// The flow reported by the agent; one per process, shared by the headless server and the editor
++AGENT_FLOW_STATE& flowState()
++{
++    static AGENT_FLOW_STATE state;
++
++    if( state.stages.empty() )
++    {
++        // Default flow; an agent can send its own stages
++        state.stages = { { wxS( "look" ), wxS( "Look" ) },
++                         { wxS( "place" ), wxS( "Place" ) },
++                         { wxS( "route" ), wxS( "Route" ) },
++                         { wxS( "check" ), wxS( "Check" ) },
++                         { wxS( "review" ), wxS( "Review" ) } };
++    }
++
++    return state;
++}
++
++
++void packState( const AGENT_FLOW_STATE& aState, AgentFlowState& aOut )
++{
++    for( const AGENT_FLOW_STAGE& st : aState.stages )
++    {
++        AgentFlowStage* out = aOut.add_stages();
++        out->set_id( st.id.ToStdString( wxConvUTF8 ) );
++        out->set_label( st.label.ToStdString( wxConvUTF8 ) );
++    }
++
++    aOut.set_stage( aState.stage.ToStdString( wxConvUTF8 ) );
++    aOut.set_task( aState.task.ToStdString( wxConvUTF8 ) );
++    aOut.set_progress( aState.progress );
++
++    for( const AGENT_FLOW_EVENT& ev : aState.history )
++    {
++        AgentFlowEvent* out = aOut.add_history();
++        out->set_time( ev.time.ToStdString( wxConvUTF8 ) );
++        out->set_from( ev.from.ToStdString( wxConvUTF8 ) );
++        out->set_to( ev.to.ToStdString( wxConvUTF8 ) );
++        out->set_note( ev.note.ToStdString( wxConvUTF8 ) );
++        out->set_back( ev.back );
++    }
++}
++
++
++/// Shows the flow in the editor's side panel, creating the panel the first time.  Returns true
++/// if the panel is visible.
++bool showInEditor( PCB_EDIT_FRAME* aFrame, const AGENT_FLOW_STATE& aState )
++{
++    if( !aFrame )
++        return false;
++
++    wxAuiManager* mgr = wxAuiManager::GetManager( aFrame->GetCanvas() );
++
++    if( !mgr )
++        return false;
++
++    wxAuiPaneInfo&    pane = mgr->GetPane( PANEL_AGENT_FLOW::PaneName() );
++    PANEL_AGENT_FLOW* panel = nullptr;
++
++    if( !pane.IsOk() )
++    {
++        panel = new PANEL_AGENT_FLOW( aFrame );
++        mgr->AddPane( panel, EDA_PANE().Name( PANEL_AGENT_FLOW::PaneName() )
++                                     .Right()
++                                     .Layer( 3 )
++                                     .Caption( _( "Agent Flow" ) )
++                                     .PaneBorder( false )
++                                     .MinSize( aFrame->FromDIP( wxSize( 180, 240 ) ) )
++                                     .BestSize( aFrame->FromDIP( wxSize( 240, 560 ) ) )
++                                     .FloatingSize( aFrame->FromDIP( wxSize( 260, 560 ) ) )
++                                     .CloseButton( true )
++                                     .DestroyOnClose( false ) );
++        mgr->Update();
++    }
++    else
++    {
++        panel = static_cast<PANEL_AGENT_FLOW*>( pane.window );
++    }
++
++    panel->SetState( aState );
++    return mgr->GetPane( PANEL_AGENT_FLOW::PaneName() ).IsShown();
++}
++
++} // namespace
++
++
++HANDLER_RESULT<AgentFlowState> API_HANDLER_PCB::handleSetAgentFlow(
++        const HANDLER_CONTEXT<SetAgentFlow>& aCtx )
++{
++    if( HANDLER_RESULT<bool> documentValidation = validateDocument( aCtx.Request.board() );
++        !documentValidation )
++    {
++        return tl::unexpected( documentValidation.error() );
++    }
++
++    AGENT_FLOW_STATE&   state = flowState();
++    const SetAgentFlow& req = aCtx.Request;
++
++    if( req.stages_size() > 0 )
++    {
++        std::vector<AGENT_FLOW_STAGE> stages;
++
++        for( const AgentFlowStage& st : req.stages() )
++        {
++            AGENT_FLOW_STAGE s;
++            s.id = wxString::FromUTF8( st.id() );
++            s.label = wxString::FromUTF8( st.label().empty() ? st.id() : st.label() );
++
++            if( int old = state.StageIndex( s.id ); old >= 0 )
++                s.visits = state.stages[old].visits;
++
++            stages.push_back( s );
++        }
++
++        state.stages = std::move( stages );
++    }
++
++    wxString stage = wxString::FromUTF8( req.stage() );
++
++    if( !stage.IsEmpty() && stage != state.stage )
++    {
++        AGENT_FLOW_EVENT ev;
++        ev.time = wxDateTime::Now().Format( wxS( "%H:%M:%S" ) );
++        ev.from = state.stage;
++        ev.to = stage;
++        ev.note = wxString::FromUTF8( req.note() );
++        ev.back = req.back();
++        state.history.push_back( ev );
++
++        if( int idx = state.StageIndex( stage ); idx >= 0 )
++            state.stages[idx].visits++;
++
++        state.stage = stage;
++    }
++
++    if( !req.task().empty() )
++        state.task = wxString::FromUTF8( req.task() );
++
++    if( req.has_progress() )
++        state.progress = req.progress();
++
++    AgentFlowState response;
++    packState( state, response );
++    response.set_shown( showInEditor( frame(), state ) );
++    return response;
++}
++
++
++HANDLER_RESULT<AgentFlowState> API_HANDLER_PCB::handleGetAgentFlow(
++        const HANDLER_CONTEXT<GetAgentFlow>& aCtx )
++{
++    if( HANDLER_RESULT<bool> documentValidation = validateDocument( aCtx.Request.board() );
++        !documentValidation )
++    {
++        return tl::unexpected( documentValidation.error() );
++    }
++
++    AgentFlowState response;
++    packState( flowState(), response );
++    response.set_shown( showInEditor( frame(), flowState() ) );
++    return response;
++}
+diff --git a/pcbnew/widgets/panel_agent_flow.cpp b/pcbnew/widgets/panel_agent_flow.cpp
+new file mode 100644
+index 0000000000..0fcc6975c1
+--- /dev/null
++++ b/pcbnew/widgets/panel_agent_flow.cpp
+@@ -0,0 +1,291 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#include <widgets/panel_agent_flow.h>
++
++#include <wx/dcbuffer.h>
++#include <wx/settings.h>
++
++#include <algorithm>
++#include <cmath>
++
++
++int AGENT_FLOW_STATE::StageIndex( const wxString& aId ) const
++{
++    for( size_t i = 0; i < stages.size(); ++i )
++    {
++        if( stages[i].id == aId )
++            return static_cast<int>( i );
++    }
++
++    return -1;
++}
++
++
++wxString AGENT_FLOW_STATE::StageLabel( const wxString& aId ) const
++{
++    int idx = StageIndex( aId );
++    return idx >= 0 ? stages[idx].label : aId;
++}
++
++
++PANEL_AGENT_FLOW::PANEL_AGENT_FLOW( wxWindow* aParent ) :
++        wxPanel( aParent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxFULL_REPAINT_ON_RESIZE )
++{
++    SetBackgroundStyle( wxBG_STYLE_PAINT );
++    Bind( wxEVT_PAINT, &PANEL_AGENT_FLOW::onPaint, this );
++    Bind( wxEVT_SIZE, &PANEL_AGENT_FLOW::onSize, this );
++}
++
++
++void PANEL_AGENT_FLOW::SetState( const AGENT_FLOW_STATE& aState )
++{
++    m_state = aState;
++    Refresh();
++}
++
++
++void PANEL_AGENT_FLOW::onSize( wxSizeEvent& aEvent )
++{
++    Refresh();
++    aEvent.Skip();
++}
++
++
++namespace
++{
++
++/// Cut a string into lines that fit the width, breaking anywhere (the text is mostly Chinese)
++std::vector<wxString> wrapText( wxDC& aDC, const wxString& aText, int aWidth, size_t aMaxLines )
++{
++    std::vector<wxString> lines;
++    wxString              line;
++
++    for( wxUniChar c : aText )
++    {
++        if( c == '\n' || aDC.GetTextExtent( line + c ).x > aWidth )
++        {
++            lines.push_back( line );
++            line = ( c == '\n' ) ? wxString() : wxString( c );
++
++            if( lines.size() == aMaxLines )
++                return lines;
++        }
++        else
++        {
++            line += c;
++        }
++    }
++
++    if( !line.IsEmpty() && lines.size() < aMaxLines )
++        lines.push_back( line );
++
++    return lines;
++}
++
++
++void drawArrowHead( wxDC& aDC, const wxPoint& aTip, int aDx, int aDy, int aSize )
++{
++    // aDx/aDy: direction the arrow points to (unit-ish)
++    wxPoint pts[3] = { aTip,
++                       wxPoint( aTip.x - aDx * aSize - aDy * aSize / 2, aTip.y - aDy * aSize - aDx * aSize / 2 ),
++                       wxPoint( aTip.x - aDx * aSize + aDy * aSize / 2, aTip.y - aDy * aSize + aDx * aSize / 2 ) };
++    aDC.DrawPolygon( 3, pts );
++}
++
++} // namespace
++
++
++void PANEL_AGENT_FLOW::onPaint( wxPaintEvent& aEvent )
++{
++    wxAutoBufferedPaintDC dc( this );
++
++    const wxColour bg = wxSystemSettings::GetColour( wxSYS_COLOUR_WINDOW );
++    const wxColour fg = wxSystemSettings::GetColour( wxSYS_COLOUR_WINDOWTEXT );
++    const bool     dark = bg.GetLuminance() < 0.5;
++    const wxColour grey = dark ? wxColour( 110, 110, 110 ) : wxColour( 170, 170, 170 );
++    const wxColour current( 40, 120, 230 );
++    const wxColour visited = dark ? wxColour( 40, 60, 90 ) : wxColour( 215, 230, 252 );
++    const wxColour backCol( 230, 120, 20 );
++
++    dc.SetBackground( wxBrush( bg ) );
++    dc.Clear();
++
++    const wxSize size = GetClientSize();
++    const int    m = FromDIP( 8 );
++    const int    w = size.x - 2 * m;
++    int          y = m;
++
++    wxFont normal = GetFont();
++    wxFont bold = normal.Bold();
++    dc.SetFont( normal );
++    const int lineH = dc.GetCharHeight() + FromDIP( 2 );
++
++    // Progress
++    if( m_state.progress >= 0.0 )
++    {
++        const int barH = FromDIP( 8 );
++        const int filled = static_cast<int>( std::round( w * std::clamp( m_state.progress, 0.0, 1.0 ) ) );
++
++        dc.SetPen( wxPen( grey ) );
++        dc.SetBrush( wxBrush( bg ) );
++        dc.DrawRectangle( m, y, w, barH );
++        dc.SetPen( *wxTRANSPARENT_PEN );
++        dc.SetBrush( wxBrush( current ) );
++        dc.DrawRectangle( m, y, filled, barH );
++        y += barH + FromDIP( 2 );
++
++        dc.SetTextForeground( fg );
++        dc.DrawText( wxString::Format( wxS( "%.1f%%" ), m_state.progress * 100.0 ), m, y );
++        y += lineH + FromDIP( 4 );
++    }
++
++    // Current task
++    if( !m_state.task.IsEmpty() )
++    {
++        dc.SetFont( bold );
++        dc.SetTextForeground( fg );
++        dc.DrawText( m_state.StageLabel( m_state.stage ), m, y );
++        y += lineH;
++        dc.SetFont( normal );
++
++        for( const wxString& line : wrapText( dc, m_state.task, w, 4 ) )
++        {
++            dc.DrawText( line, m, y );
++            y += lineH;
++        }
++
++        y += FromDIP( 6 );
++    }
++
++    // Flow chart: stages top to bottom, back arrows on the right
++    const int  n = static_cast<int>( m_state.stages.size() );
++    const int  boxH = lineH + FromDIP( 8 );
++    const int  gap = FromDIP( 14 );
++    const int  lane = FromDIP( 26 );   // room on the right for back arrows
++    const int  boxW = std::max( FromDIP( 60 ), w - lane );
++    const int  top = y;
++    const int  cur = m_state.StageIndex( m_state.stage );
++    const int  arrow = FromDIP( 5 );
++    const auto boxTop = [&]( int i ) { return top + i * ( boxH + gap ); };
++
++    for( int i = 0; i < n; ++i )
++    {
++        const AGENT_FLOW_STAGE& st = m_state.stages[i];
++        const int               by = boxTop( i );
++        const bool              isCur = i == cur;
++
++        dc.SetPen( wxPen( isCur ? current : grey, isCur ? 2 : 1 ) );
++        dc.SetBrush( wxBrush( isCur ? current : ( st.visits > 0 ? visited : bg ) ) );
++        dc.DrawRoundedRectangle( m, by, boxW, boxH, FromDIP( 4 ) );
++
++        wxString label = st.label;
++
++        if( st.visits > 1 )
++            label += wxString::Format( wxS( "  ×%d" ), st.visits );
++
++        dc.SetFont( isCur ? bold : normal );
++        dc.SetTextForeground( isCur ? *wxWHITE : fg );
++        wxSize ext = dc.GetTextExtent( label );
++        dc.DrawText( label, m + ( boxW - ext.x ) / 2, by + ( boxH - ext.y ) / 2 );
++
++        if( i + 1 < n )
++        {
++            const int ax = m + boxW / 2;
++            dc.SetPen( wxPen( grey ) );
++            dc.SetBrush( wxBrush( grey ) );
++            dc.DrawLine( ax, by + boxH, ax, by + boxH + gap - 1 );
++            drawArrowHead( dc, wxPoint( ax, by + boxH + gap - 1 ), 0, 1, arrow );
++        }
++    }
++
++    dc.SetFont( normal );
++
++    // Back arrows for each distinct rework seen so far; the latest one is drawn in colour
++    std::vector<std::pair<int, int>> backs;
++    int                              latestBack = -1;
++
++    for( const AGENT_FLOW_EVENT& ev : m_state.history )
++    {
++        int from = m_state.StageIndex( ev.from );
++        int to = m_state.StageIndex( ev.to );
++
++        if( !ev.back || from < 0 || to < 0 || from == to )
++            continue;
++
++        auto it = std::find( backs.begin(), backs.end(), std::make_pair( from, to ) );
++
++        if( it == backs.end() )
++        {
++            backs.emplace_back( from, to );
++            it = backs.end() - 1;
++        }
++
++        latestBack = static_cast<int>( it - backs.begin() );
++    }
++
++    for( size_t k = 0; k < backs.size(); ++k )
++    {
++        const auto [from, to] = backs[k];
++        const bool latest = static_cast<int>( k ) == latestBack
++                            && !m_state.history.empty() && m_state.history.back().back;
++        const int  x = m + boxW + FromDIP( 6 ) + static_cast<int>( k % 4 ) * FromDIP( 5 );
++        const int  y0 = boxTop( from ) + boxH / 2 + static_cast<int>( k % 3 ) * FromDIP( 3 );
++        const int  y1 = boxTop( to ) + boxH / 2 - static_cast<int>( k % 3 ) * FromDIP( 3 );
++        wxColour   col = latest ? backCol : grey;
++
++        dc.SetPen( wxPen( col, latest ? 2 : 1 ) );
++        dc.SetBrush( wxBrush( col ) );
++        dc.DrawLine( m + boxW, y0, x, y0 );
++        dc.DrawLine( x, y0, x, y1 );
++        dc.DrawLine( x, y1, m + boxW + 1, y1 );
++        drawArrowHead( dc, wxPoint( m + boxW + 1, y1 ), -1, 0, arrow );
++    }
++
++    y = boxTop( n ) + FromDIP( 4 );
++
++    // History, newest first
++    if( !m_state.history.empty() )
++    {
++        dc.SetPen( wxPen( grey ) );
++        dc.DrawLine( m, y, m + w, y );
++        y += FromDIP( 4 );
++
++        for( auto it = m_state.history.rbegin(); it != m_state.history.rend() && y < size.y - lineH; ++it )
++        {
++            wxString text = wxString::Format( wxS( "%s  %s → %s" ), it->time,
++                                              m_state.StageLabel( it->from ),
++                                              m_state.StageLabel( it->to ) );
++
++            if( !it->note.IsEmpty() )
++                text += wxS( "  " ) + it->note;
++
++            dc.SetTextForeground( it->back ? backCol : fg );
++
++            for( const wxString& line : wrapText( dc, text, w, 3 ) )
++            {
++                if( y >= size.y - lineH )
++                    break;
++
++                dc.DrawText( line, m, y );
++                y += lineH;
++            }
++        }
++    }
++}
+diff --git a/pcbnew/widgets/panel_agent_flow.h b/pcbnew/widgets/panel_agent_flow.h
+new file mode 100644
+index 0000000000..8a5454245e
+--- /dev/null
++++ b/pcbnew/widgets/panel_agent_flow.h
+@@ -0,0 +1,86 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <wx/panel.h>
++#include <wx/string.h>
++
++#include <vector>
++
++
++/// One step of an agent's work flow, such as placing or routing
++struct AGENT_FLOW_STAGE
++{
++    wxString id;
++    wxString label;
++    int      visits = 0;   ///< How many times the agent has entered this stage
++};
++
++
++/// A change of stage, kept for the history list
++struct AGENT_FLOW_EVENT
++{
++    wxString time;
++    wxString from;
++    wxString to;
++    wxString note;
++    bool     back = false; ///< The agent went back to rework an earlier stage
++};
++
++
++/**
++ * What an agent driving the editor through the API is doing, as reported by SetAgentFlow.
++ */
++struct AGENT_FLOW_STATE
++{
++    std::vector<AGENT_FLOW_STAGE> stages;
++    wxString                      stage;
++    wxString                      task;
++    double                        progress = -1.0;   ///< 0..1, or negative when unknown
++    std::vector<AGENT_FLOW_EVENT> history;
++
++    /// Index of the stage with the given id, or -1
++    int StageIndex( const wxString& aId ) const;
++
++    /// Label of the stage with the given id, or the id itself
++    wxString StageLabel( const wxString& aId ) const;
++};
++
++
++/**
++ * Side panel of the PCB editor that draws an agent's work flow as a chart: the stages top to
++ * bottom with the current one highlighted, arrows for going back to rework earlier stages, the
++ * current task and progress, and the history of stage changes.
++ */
++class PANEL_AGENT_FLOW : public wxPanel
++{
++public:
++    PANEL_AGENT_FLOW( wxWindow* aParent );
++
++    void SetState( const AGENT_FLOW_STATE& aState );
++
++    static wxString PaneName() { return wxS( "AgentFlow" ); }
++
++private:
++    void onPaint( wxPaintEvent& aEvent );
++    void onSize( wxSizeEvent& aEvent );
++
++    AGENT_FLOW_STATE m_state;
++};
+-- 
+2.51.0.windows.1
+

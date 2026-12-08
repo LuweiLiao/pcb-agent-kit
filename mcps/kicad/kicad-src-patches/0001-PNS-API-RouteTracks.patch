@@ -1,0 +1,1274 @@
+From 257d543a2dd955b4c0655ec529f51528ea63eb65 Mon Sep 17 00:00:00 2001
+From: LuweiLiao <LuweiLiao@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 03:20:28 +0800
+Subject: [PATCH 1/7] =?UTF-8?q?=E5=8A=9F=E8=83=BD:=20PNS=20=E5=B8=83?=
+ =?UTF-8?q?=E7=BA=BF=E5=99=A8=20API=20(RouteTracks)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+新增 IPC API 命令 RouteTracks，允许 agent 指定起点、途经点、打孔换层和终点，
+由 PNS 布线器自动补 45° 折线、按规则取线宽孔径、查间距。支持三种模式：
+- mark: 严格按途经点走，只报告碰撞（默认）
+- walkaround: 遇障碍物绕行
+- shove: 推挤模式
+
+协议定义在 board_commands.proto，实现在 api_handler_pcb_route.cpp。
+布线器单例改为栈式管理，API 创建的临时布线器销毁时恢复原实例，
+保证不影响界面交互布线工具。
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ api/proto/board/board_commands.proto | 229 +++++++
+ pcbnew/CMakeLists.txt                |   1 +
+ pcbnew/api/api_handler_pcb.cpp       |   2 +
+ pcbnew/api/api_handler_pcb.h         |   4 +
+ pcbnew/api/api_handler_pcb_route.cpp | 915 +++++++++++++++++++++++++++
+ pcbnew/router/pns_router.cpp         |   6 +-
+ pcbnew/router/pns_router.h           |   4 +
+ 7 files changed, 1160 insertions(+), 1 deletion(-)
+ create mode 100644 pcbnew/api/api_handler_pcb_route.cpp
+
+diff --git a/api/proto/board/board_commands.proto b/api/proto/board/board_commands.proto
+index 06b75fe6c4..e7de35e726 100644
+--- a/api/proto/board/board_commands.proto
++++ b/api/proto/board/board_commands.proto
+@@ -669,6 +669,235 @@ message BoardBoundingBoxResponse
+ }
+ 
+ 
++//// Router commands ////
++// These commands drive the interactive (push and shove) router without a mouse.  The caller
++// chooses where each track starts and ends, the points it passes through and where it changes
++// layer; the router fills in the 45-degree legs between those points and applies the design
++// rules for widths, via sizes and clearances.
++
++// How the router treats copper that is in the way of a new track
++enum RouterMode
++{
++  RTM_UNKNOWN = 0;
++
++  // Lay the track exactly through the given waypoints and report any collisions.
++  // Other copper is never moved.  This is the default.
++  RTM_MARK_OBSTACLES = 1;
++
++  // Bend the new track around obstacles.  Other copper is never moved, but the track may leave
++  // the straight path between waypoints.
++  RTM_WALKAROUND = 2;
++
++  // Push existing tracks and vias aside to make room for the new track
++  RTM_SHOVE = 3;
++}
++
++enum RouteCornerMode
++{
++  RCM_UNKNOWN = 0;
++  RCM_MITERED_45 = 1;   // Default
++  RCM_ROUNDED_45 = 2;
++  RCM_MITERED_90 = 3;
++  RCM_ROUNDED_90 = 4;
++}
++
++// How hard the router may tidy up the track after laying it.  Higher efforts may merge or move
++// corners away from the waypoints.
++enum RouteOptimizerEffort
++{
++  ROE_UNKNOWN = 0;
++  ROE_LOW = 1;      // Default
++  ROE_MEDIUM = 2;
++  ROE_FULL = 3;
++}
++
++// Which way the router bends the leg ending at a waypoint when the leg is neither straight
++// nor at exactly 45 degrees
++enum RoutePosture
++{
++  RP_AUTO = 0;            // Let the router choose
++  RP_STRAIGHT_FIRST = 1;  // Horizontal or vertical part first, then the diagonal
++  RP_DIAGONAL_FIRST = 2;  // Diagonal part first, then the horizontal or vertical part
++}
++
++// A footprint pad named the way a schematic does, e.g. reference "U2" and number "22"
++message PadByReference
++{
++  string reference = 1;
++  string number = 2;
++}
++
++// Where a track starts or ends.  Give an item or a pad and, optionally, a position on it.
++// With only a position, the router uses the pad, via or track found there.
++message RouteAnchor
++{
++  oneof target
++  {
++    kiapi.common.types.KIID item = 1;
++    PadByReference pad = 2;
++  }
++
++  // Defaults to the pad or via center.  Required for tracks, and when no item or pad is given.
++  optional kiapi.common.types.Vector2 position = 3;
++}
++
++message RouteWaypoint
++{
++  kiapi.common.types.Vector2 position = 1;
++
++  // If set, place a via at this waypoint and continue on this layer
++  optional kiapi.board.types.BoardLayer via_to_layer = 2;
++
++  // Bend of the leg that ends at this waypoint
++  RoutePosture posture = 3;
++}
++
++// One track to lay
++message RouteSpec
++{
++  RouteAnchor start = 1;
++
++  repeated RouteWaypoint waypoints = 2;
++
++  // If absent, the track ends at the last waypoint without connecting to anything
++  optional RouteAnchor end = 3;
++
++  // Layer to start on.  Defaults to the start item's layer, or F_Cu for through-hole items.
++  optional kiapi.board.types.BoardLayer layer = 4;
++
++  // Each of these defaults to the value the design rules give for the start item's net
++  optional kiapi.common.types.Distance width = 5;
++  optional kiapi.common.types.Distance via_diameter = 6;
++  optional kiapi.common.types.Distance via_drill = 7;
++
++  // Defaults to through vias
++  kiapi.board.types.ViaType via_type = 8;
++
++  // End posture for the leg ending at the end anchor
++  RoutePosture end_posture = 9;
++}
++
++// Lays one or more tracks with the interactive router.  Tracks are laid in order, so each track
++// sees the ones before it (in a dry run as well).  All tracks that are committed go into a single
++// undo step, or into the client's open commit if there is one.
++// Returns RouteTracksResponse
++message RouteTracks
++{
++  kiapi.common.types.DocumentSpecifier board = 1;
++
++  repeated RouteSpec routes = 2;
++
++  RouterMode mode = 3;
++
++  // Lay the tracks and report the result without changing the board
++  bool dry_run = 4;
++
++  // Commit tracks even if they collide with other copper.  Without this, a track that collides is
++  // reported with its collisions and left off the board.
++  bool allow_violations = 5;
++
++  RouteOptimizerEffort optimizer_effort = 6;
++
++  RouteCornerMode corner_mode = 7;
++
++  // Skip the remaining tracks after the first one that is not laid cleanly
++  bool stop_on_failure = 8;
++}
++
++enum RouteStatus
++{
++  RTS_UNKNOWN = 0;
++
++  // Laid without collisions
++  RTS_OK = 1;
++
++  // Laid, but collides with other copper; see violations.  On the board only with allow_violations.
++  RTS_VIOLATIONS = 2;
++
++  // The router could not lay the track; see failure_reason
++  RTS_FAILED = 3;
++
++  // Skipped because an earlier track failed and stop_on_failure was set
++  RTS_NOT_ATTEMPTED = 4;
++}
++
++message RoutedSegment
++{
++  kiapi.common.types.Vector2 start = 1;
++  kiapi.common.types.Vector2 end = 2;
++  kiapi.common.types.Distance width = 3;
++  kiapi.board.types.BoardLayer layer = 4;
++
++  // Set for arcs (rounded corner modes)
++  optional kiapi.common.types.Vector2 mid = 5;
++}
++
++message RoutedVia
++{
++  kiapi.common.types.Vector2 position = 1;
++  kiapi.common.types.Distance diameter = 2;
++  kiapi.common.types.Distance drill = 3;
++  kiapi.board.types.BoardLayer start_layer = 4;
++  kiapi.board.types.BoardLayer end_layer = 5;
++}
++
++// A place where the new track is closer to other copper than the rules allow
++message RouteViolation
++{
++  // The item hit.  Empty for items that are not on the board, such as tracks from an earlier
++  // route in the same dry run.
++  kiapi.common.types.KIID item = 1;
++
++  // "pad", "track", "arc", "via", "hole", "zone", "graphic" or "other"
++  string item_kind = 2;
++
++  string item_net = 3;
++
++  // Reference designator of the footprint the item belongs to, if any
++  string footprint = 4;
++
++  kiapi.board.types.BoardLayer layer = 5;
++
++  // Point on the new track closest to the item
++  kiapi.common.types.Vector2 position = 6;
++
++  // Copper-to-copper distance found, and the clearance the rules ask for
++  kiapi.common.types.Distance actual = 7;
++  kiapi.common.types.Distance required = 8;
++}
++
++message RouteResult
++{
++  RouteStatus status = 1;
++
++  string failure_reason = 2;
++
++  string net = 3;
++
++  // How many waypoints were reached before the router stopped
++  int32 waypoints_reached = 4;
++
++  // The copper the router laid for this track
++  repeated RoutedSegment segments = 5;
++  repeated RoutedVia vias = 6;
++  kiapi.common.types.Distance length = 7;
++
++  repeated RouteViolation violations = 8;
++
++  // Board items created, removed or changed by this track.  Empty in a dry run.  Removed and
++  // modified items come from shoving and from the router tidying up the tracks it connects to.
++  repeated kiapi.common.types.KIID created_items = 9;
++  repeated kiapi.common.types.KIID removed_items = 10;
++  repeated kiapi.common.types.KIID modified_items = 11;
++}
++
++message RouteTracksResponse
++{
++  // One result per requested route, in the same order
++  repeated RouteResult results = 1;
++}
++
++
+ //// Interactive commands ////
+ // These commands begin an interactive operation in the editor.
+ // They return a response immediately, but the editor will become busy
+diff --git a/pcbnew/CMakeLists.txt b/pcbnew/CMakeLists.txt
+index 0780a94242..820a6fa477 100644
+--- a/pcbnew/CMakeLists.txt
++++ b/pcbnew/CMakeLists.txt
+@@ -504,6 +504,7 @@ set( PCBNEW_CLASS_SRCS
+     api/api_handler_footprint.cpp
+     api/api_handler_pcb.cpp
+     api/api_handler_pcb_tasks.cpp
++    api/api_handler_pcb_route.cpp
+     api/footprint_context.cpp
+     api/headless_pcb_context.cpp
+     api/headless_footprint_context.cpp
+diff --git a/pcbnew/api/api_handler_pcb.cpp b/pcbnew/api/api_handler_pcb.cpp
+index ca62ca7575..c1e406b1b7 100644
+--- a/pcbnew/api/api_handler_pcb.cpp
++++ b/pcbnew/api/api_handler_pcb.cpp
+@@ -166,6 +166,8 @@ API_HANDLER_PCB::API_HANDLER_PCB( std::shared_ptr<PCB_CONTEXT> aContext, PCB_EDI
+     registerHandler<kiapi::board::tasks::GetDrcTaskResult, kiapi::board::tasks::DrcTaskResult>(
+             &API_HANDLER_PCB::handleGetDrcTaskResult, true );
+ 
++    registerHandler<RouteTracks, RouteTracksResponse>( &API_HANDLER_PCB::handleRouteTracks );
++
+     registerHandler<GetBoardEditorAppearanceSettings, BoardEditorAppearanceSettings>(
+             &API_HANDLER_PCB::handleGetBoardEditorAppearanceSettings );
+     registerHandler<SetBoardEditorAppearanceSettings, Empty>(
+diff --git a/pcbnew/api/api_handler_pcb.h b/pcbnew/api/api_handler_pcb.h
+index 15e5ba6b17..099bb4fb07 100644
+--- a/pcbnew/api/api_handler_pcb.h
++++ b/pcbnew/api/api_handler_pcb.h
+@@ -138,6 +138,10 @@ private:
+     HANDLER_RESULT<kiapi::board::tasks::DrcTaskResult> handleGetDrcTaskResult(
+             const HANDLER_CONTEXT<kiapi::board::tasks::GetDrcTaskResult>& aCtx );
+ 
++    // Implemented in api_handler_pcb_route.cpp
++    HANDLER_RESULT<RouteTracksResponse> handleRouteTracks(
++            const HANDLER_CONTEXT<RouteTracks>& aCtx );
++
+     class REFILL_ZONES_TASK;
+     class DRC_TASK;
+ 
+diff --git a/pcbnew/api/api_handler_pcb_route.cpp b/pcbnew/api/api_handler_pcb_route.cpp
+new file mode 100644
+index 0000000000..6148ae27c3
+--- /dev/null
++++ b/pcbnew/api/api_handler_pcb_route.cpp
+@@ -0,0 +1,915 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#include <api/api_handler_pcb.h>
++
++#include <board.h>
++#include <board_commit.h>
++#include <eda_group.h>
++#include <footprint.h>
++#include <fmt.h>
++#include <netinfo.h>
++#include <pad.h>
++#include <pcb_track.h>
++
++#include <geometry/direction45.h>
++#include <math/util.h>
++#include <router/pns_arc.h>
++#include <router/pns_itemset.h>
++#include <router/pns_kicad_iface.h>
++#include <router/pns_line.h>
++#include <router/pns_node.h>
++#include <router/pns_placement_algo.h>
++#include <router/pns_router.h>
++#include <router/pns_routing_settings.h>
++#include <router/pns_segment.h>
++#include <router/pns_sizes_settings.h>
++#include <router/pns_solid.h>
++#include <router/pns_via.h>
++
++#include <api/api_enums.h>
++#include <api/api_utils.h>
++
++#include <algorithm>
++#include <map>
++#include <memory>
++
++
++namespace
++{
++
++/**
++ * Router interface for routing driven through the API.
++ *
++ * It has no view and no host tool.  Board changes go into the commit it is given, or nowhere
++ * for a dry run, and it records which board items each route created, removed and changed.
++ */
++class PNS_API_IFACE : public PNS_KICAD_IFACE
++{
++public:
++    /**
++     * @param aCommit receives the board changes, or nullptr to leave the board alone (dry run).
++     */
++    explicit PNS_API_IFACE( BOARD_COMMIT* aCommit ) :
++            m_target( aCommit )
++    {
++    }
++
++    void EraseView() override {}
++    bool IsAnyLayerVisible( const PNS_LAYER_RANGE& aLayer ) const override { return true; }
++    bool IsItemVisible( const PNS::ITEM* aItem ) const override { return true; }
++    void HideItem( PNS::ITEM* aItem ) override {}
++
++    void DisplayItem( const PNS::ITEM* aItem, int aClearance, bool aEdit = false,
++                      int aFlags = 0 ) override
++    {
++    }
++
++    void DisplayPathLine( const SHAPE_LINE_CHAIN& aLine, int aImportance ) override {}
++    void DisplayRatline( const SHAPE_LINE_CHAIN& aRatline, PNS::NET_HANDLE aNet ) override {}
++    EDA_UNITS GetUnits() const override { return EDA_UNITS::MM; }
++
++    void AddItem( PNS::ITEM* aItem ) override
++    {
++        if( !m_target )
++            return;
++
++        BOARD_CONNECTED_ITEM* boardItem = createBoardItem( aItem );
++
++        if( !boardItem )
++            return;
++
++        aItem->SetParent( boardItem );
++        boardItem->ClearFlags();
++        m_target->Add( boardItem );
++        m_created.push_back( boardItem );
++    }
++
++    void RemoveItem( PNS::ITEM* aItem ) override
++    {
++        BOARD_ITEM* parent = aItem->Parent();
++
++        // Pads only "move" when components are dragged, which this interface never does
++        if( !m_target || !parent || aItem->OfKind( PNS::ITEM::SOLID_T ) )
++            return;
++
++        if( EDA_GROUP* group = parent->GetParentGroup() )
++            m_itemGroups[parent] = group;
++
++        m_removedItems.insert( parent );
++        m_target->Remove( parent );
++
++        auto created = std::find( m_created.begin(), m_created.end(), parent );
++
++        if( created != m_created.end() )
++        {
++            // Added and removed again within this request: the commit has dropped it, so it is
++            // owned by nobody now
++            m_created.erase( created );
++
++            for( auto& [src, items] : m_replacementMap )
++                std::erase( items, parent );
++
++            m_removedItems.erase( parent );
++            m_itemGroups.erase( parent );
++            aItem->SetParent( nullptr );
++            delete parent;
++            return;
++        }
++
++        m_removed.push_back( parent->m_Uuid );
++    }
++
++    void UpdateItem( PNS::ITEM* aItem ) override
++    {
++        if( !m_target || !aItem->Parent() )
++            return;
++
++        modifyBoardItem( aItem, *m_target );
++
++        BOARD_ITEM* parent = aItem->Parent();
++
++        if( std::find( m_created.begin(), m_created.end(), parent ) == m_created.end() )
++            m_modified.push_back( parent->m_Uuid );
++    }
++
++    void Commit() override
++    {
++        if( !m_target )
++            return;
++
++        // Tracks that replace a grouped track stay in that group.  New tracks go in no group:
++        // there is no entered group without an editor.
++        for( const auto& [src, items] : m_replacementMap )
++        {
++            auto it = m_itemGroups.find( src );
++
++            if( it == m_itemGroups.end() )
++                continue;
++
++            EDA_GROUP* group = it->second;
++            m_target->Modify( group->AsEdaItem(), nullptr, RECURSE_MODE::NO_RECURSE );
++
++            for( BOARD_ITEM* item : items )
++                group->AddItem( item );
++        }
++
++        m_itemGroups.clear();
++        m_removedItems.clear();
++        m_replacementMap.clear();
++    }
++
++    /// Forget what earlier routes did, so the record covers one route only
++    void ClearRecord()
++    {
++        m_created.clear();
++        m_removed.clear();
++        m_modified.clear();
++    }
++
++    std::vector<BOARD_ITEM*> m_created;
++    std::vector<KIID>        m_removed;
++    std::vector<KIID>        m_modified;
++
++private:
++    BOARD_COMMIT* m_target;
++};
++
++
++/**
++ * Lays the routes of one RouteTracks request, one after another, in a single router world.
++ */
++class API_ROUTER
++{
++public:
++    API_ROUTER( BOARD* aBoard, BOARD_COMMIT* aCommit, const RouteTracks& aRequest ) :
++            m_board( aBoard ),
++            m_request( aRequest ),
++            m_iface( aRequest.dry_run() ? nullptr : aCommit ),
++            m_settings( nullptr, "" )
++    {
++        switch( aRequest.mode() )
++        {
++        case RTM_WALKAROUND: m_settings.SetMode( PNS::RM_Walkaround );     break;
++        case RTM_SHOVE:      m_settings.SetMode( PNS::RM_Shove );          break;
++        default:             m_settings.SetMode( PNS::RM_MarkObstacles );  break;
++        }
++
++        switch( aRequest.optimizer_effort() )
++        {
++        case ROE_MEDIUM: m_settings.SetOptimizerEffort( PNS::OE_MEDIUM ); break;
++        case ROE_FULL:   m_settings.SetOptimizerEffort( PNS::OE_FULL );   break;
++        default:         m_settings.SetOptimizerEffort( PNS::OE_LOW );    break;
++        }
++
++        switch( aRequest.corner_mode() )
++        {
++        case RCM_ROUNDED_45: m_settings.SetCornerMode( DIRECTION_45::ROUNDED_45 ); break;
++        case RCM_MITERED_90: m_settings.SetCornerMode( DIRECTION_45::MITERED_90 ); break;
++        case RCM_ROUNDED_90: m_settings.SetCornerMode( DIRECTION_45::ROUNDED_90 ); break;
++        default:             m_settings.SetCornerMode( DIRECTION_45::MITERED_45 ); break;
++        }
++
++        // Every waypoint is a fixed point of the track
++        m_settings.SetFixAllSegments( true );
++
++        // Collisions are found and reported after each track is laid (see describeResult),
++        // so the router must not refuse to start or fix a colliding track on its own
++        m_settings.SetAllowDRCViolations( true );
++
++        m_iface.SetBoard( m_board );
++        m_router.SetInterface( &m_iface );
++        m_router.ClearWorld();
++        m_router.SyncWorld();
++        m_router.LoadSettings( &m_settings );
++        m_router.SetMode( PNS::PNS_MODE_ROUTE_SINGLE );
++    }
++
++    /// Lay one route and fill in its result.  Returns true if the route was laid cleanly.
++    bool Route( const RouteSpec& aSpec, RouteResult& aResult );
++
++private:
++    struct ANCHOR
++    {
++        PNS::ITEM* item = nullptr;
++        VECTOR2I   pos;
++    };
++
++    bool fail( RouteResult& aResult, const std::string& aReason )
++    {
++        if( m_router.RoutingInProgress() )
++        {
++            m_router.AbortPlacement();
++            m_router.StopRouting();
++        }
++
++        aResult.set_status( RTS_FAILED );
++        aResult.set_failure_reason( aReason );
++        return false;
++    }
++
++    std::string fmtPoint( const VECTOR2I& aPt ) const
++    {
++        return fmt::format( "({:.4f}, {:.4f}) mm", pcbIUScale.IUTomm( aPt.x ),
++                            pcbIUScale.IUTomm( aPt.y ) );
++    }
++
++    std::string layerName( int aPNSLayer ) const
++    {
++        return m_board->GetLayerName( m_iface.GetBoardLayerFromPNSLayer( aPNSLayer ) ).ToStdString();
++    }
++
++    /// Board copper layer from the request, as a PNS layer, or -1 if it is not usable
++    int pnsLayer( kiapi::board::types::BoardLayer aLayer ) const
++    {
++        PCB_LAYER_ID layer = FromProtoEnum<PCB_LAYER_ID>( aLayer );
++
++        if( !IsCopperLayer( layer ) || !m_board->IsLayerEnabled( layer ) )
++            return -1;
++
++        return m_iface.GetPNSLayerFromBoardLayer( layer );
++    }
++
++    PNS::ITEM* findByParent( BOARD_ITEM* aParent, int aLayer );
++    PNS::ITEM* findAt( const VECTOR2I& aPos, int aLayer );
++    bool       resolveAnchor( const RouteAnchor& aAnchor, int aLayer, ANCHOR& aOut,
++                              std::string& aError );
++    bool       moveTo( const VECTOR2I& aPos, PNS::ITEM* aEndItem, RoutePosture aPosture );
++    void       describeResult( PNS::NODE* aNode, PNS::NET_HANDLE aNet, RouteResult& aResult );
++
++    BOARD*                m_board;
++    const RouteTracks&    m_request;
++    PNS_API_IFACE         m_iface;
++    PNS::ROUTING_SETTINGS m_settings;
++    PNS::ROUTER           m_router;
++};
++
++
++PNS::ITEM* API_ROUTER::findByParent( BOARD_ITEM* aParent, int aLayer )
++{
++    PNS::ITEM* fallback = nullptr;
++
++    // Pads with a different shape per layer have one router item per layer
++    for( PNS::ITEM* item : m_router.GetWorld()->FindItemsByParent( aParent ) )
++    {
++        if( !item->OfKind( PNS::ITEM::SOLID_T | PNS::ITEM::VIA_T | PNS::ITEM::SEGMENT_T
++                           | PNS::ITEM::ARC_T ) )
++        {
++            continue;
++        }
++
++        if( aLayer < 0 || item->Layers().Overlaps( aLayer ) )
++            return item;
++
++        if( !fallback )
++            fallback = item;
++    }
++
++    return fallback;
++}
++
++
++PNS::ITEM* API_ROUTER::findAt( const VECTOR2I& aPos, int aLayer )
++{
++    PNS::ITEM*          best = nullptr;
++    int                 bestRank = 0;
++    const PNS::ITEM_SET hits = m_router.GetWorld()->HitTest( aPos );
++
++    for( PNS::ITEM* item : hits.CItems() )
++    {
++        if( aLayer >= 0 && !item->Layers().Overlaps( aLayer ) )
++            continue;
++
++        int rank = 0;
++
++        if( item->OfKind( PNS::ITEM::SOLID_T ) && static_cast<PNS::SOLID*>( item )->IsRoutable() )
++            rank = 3;
++        else if( item->OfKind( PNS::ITEM::VIA_T ) )
++            rank = 2;
++        else if( item->OfKind( PNS::ITEM::SEGMENT_T | PNS::ITEM::ARC_T ) )
++            rank = 1;
++
++        if( rank > bestRank )
++        {
++            best = item;
++            bestRank = rank;
++        }
++    }
++
++    return best;
++}
++
++
++bool API_ROUTER::resolveAnchor( const RouteAnchor& aAnchor, int aLayer, ANCHOR& aOut,
++                                std::string& aError )
++{
++    BOARD_ITEM* parent = nullptr;
++
++    if( aAnchor.has_item() )
++    {
++        parent = m_board->ResolveItem( KIID( aAnchor.item().value() ), true );
++
++        if( !parent )
++        {
++            aError = fmt::format( "item {} not found", aAnchor.item().value() );
++            return false;
++        }
++    }
++    else if( aAnchor.has_pad() )
++    {
++        wxString   ref = wxString::FromUTF8( aAnchor.pad().reference() );
++        FOOTPRINT* fp = m_board->FindFootprintByReference( ref );
++
++        if( !fp )
++        {
++            aError = fmt::format( "footprint {} not found", aAnchor.pad().reference() );
++            return false;
++        }
++
++        parent = fp->FindPadByNumber( wxString::FromUTF8( aAnchor.pad().number() ) );
++
++        if( !parent )
++        {
++            aError = fmt::format( "pad {}.{} not found", aAnchor.pad().reference(),
++                                  aAnchor.pad().number() );
++            return false;
++        }
++    }
++
++    if( parent )
++    {
++        aOut.item = findByParent( parent, aLayer );
++
++        if( !aOut.item )
++        {
++            aError = "item is not copper the router can connect to";
++            return false;
++        }
++
++        if( aAnchor.has_position() )
++            aOut.pos = UnpackVector2( aAnchor.position() );
++        else if( aOut.item->OfKind( PNS::ITEM::SOLID_T | PNS::ITEM::VIA_T ) )
++            aOut.pos = aOut.item->Anchor( 0 );
++        else
++        {
++            aError = "a position is required when starting or ending on a track";
++            return false;
++        }
++
++        return true;
++    }
++
++    if( !aAnchor.has_position() )
++    {
++        aError = "anchor needs an item, a pad or a position";
++        return false;
++    }
++
++    aOut.pos = UnpackVector2( aAnchor.position() );
++    aOut.item = findAt( aOut.pos, aLayer );
++
++    if( !aOut.item )
++    {
++        aError = fmt::format( "no pad, via or track at {}", fmtPoint( aOut.pos ) );
++        return false;
++    }
++
++    return true;
++}
++
++
++bool API_ROUTER::moveTo( const VECTOR2I& aPos, PNS::ITEM* aEndItem, RoutePosture aPosture )
++{
++    m_router.Move( aPos, aEndItem );
++
++    if( aPosture == RP_AUTO )
++        return true;
++
++    auto postureMatches =
++            [&]() -> bool
++            {
++                const PNS::ITEM_SET traces = m_router.Placer()->Traces();
++
++                if( traces.Size() == 0 || !traces[0]->OfKind( PNS::ITEM::LINE_T ) )
++                    return true;
++
++                const SHAPE_LINE_CHAIN& chain = static_cast<PNS::LINE*>( traces[0] )->CLine();
++
++                // A straight or exact 45 degree leg has no posture to choose
++                if( chain.SegmentCount() < 2 )
++                    return true;
++
++                bool diagonalFirst = DIRECTION_45( chain.CSegment( 0 ) ).IsDiagonal();
++                return diagonalFirst == ( aPosture == RP_DIAGONAL_FIRST );
++            };
++
++    if( postureMatches() )
++        return true;
++
++    m_router.FlipPosture();
++    m_router.Move( aPos, aEndItem );
++
++    return postureMatches();
++}
++
++
++void API_ROUTER::describeResult( PNS::NODE* aNode, PNS::NET_HANDLE aNet, RouteResult& aResult )
++{
++    PNS::NODE::ITEM_VECTOR removed;
++    PNS::NODE::ITEM_VECTOR added;
++
++    aNode->GetUpdatedItems( removed, added );
++
++    // Closest approach to each item hit, so an item crossed by several segments is reported once
++    std::map<const PNS::ITEM*, RouteViolation> hits;
++    std::map<const PNS::ITEM*, int>            hitDistance;
++    int64_t                                    length = 0;
++
++    for( PNS::ITEM* item : added )
++    {
++        // Via holes are checked too, for hole to hole and hole to copper clearances
++        if( item->IsVirtual() || item->Net() != aNet
++            || !item->OfKind( PNS::ITEM::SEGMENT_T | PNS::ITEM::ARC_T | PNS::ITEM::VIA_T
++                              | PNS::ITEM::HOLE_T ) )
++        {
++            continue;
++        }
++
++        if( item->OfKind( PNS::ITEM::HOLE_T ) )
++        {
++            // Nothing to describe; the via itself is
++        }
++        else if( item->OfKind( PNS::ITEM::SEGMENT_T ) )
++        {
++            PNS::SEGMENT*  seg = static_cast<PNS::SEGMENT*>( item );
++            RoutedSegment* out = aResult.add_segments();
++
++            PackVector2( *out->mutable_start(), seg->Seg().A );
++            PackVector2( *out->mutable_end(), seg->Seg().B );
++            PackDistance( *out->mutable_width(), seg->Width() );
++            out->set_layer( ToProtoEnum<PCB_LAYER_ID, kiapi::board::types::BoardLayer>(
++                    m_iface.GetBoardLayerFromPNSLayer( seg->Layer() ) ) );
++            length += seg->Seg().Length();
++        }
++        else if( item->OfKind( PNS::ITEM::ARC_T ) )
++        {
++            PNS::ARC*        arc = static_cast<PNS::ARC*>( item );
++            const SHAPE_ARC& shape = arc->CArc();
++            RoutedSegment*   out = aResult.add_segments();
++
++            PackVector2( *out->mutable_start(), shape.GetP0() );
++            PackVector2( *out->mutable_end(), shape.GetP1() );
++            PackVector2( *out->mutable_mid(), shape.GetArcMid() );
++            PackDistance( *out->mutable_width(), arc->Width() );
++            out->set_layer( ToProtoEnum<PCB_LAYER_ID, kiapi::board::types::BoardLayer>(
++                    m_iface.GetBoardLayerFromPNSLayer( arc->Layer() ) ) );
++            length += KiROUND( shape.GetLength() );
++        }
++        else
++        {
++            PNS::VIA*  via = static_cast<PNS::VIA*>( item );
++            RoutedVia* out = aResult.add_vias();
++
++            PackVector2( *out->mutable_position(), via->Pos() );
++            PackDistance( *out->mutable_diameter(), via->Diameter( via->Layers().Start() ) );
++            PackDistance( *out->mutable_drill(), via->Drill() );
++            out->set_start_layer( ToProtoEnum<PCB_LAYER_ID, kiapi::board::types::BoardLayer>(
++                    m_iface.GetBoardLayerFromPNSLayer( via->Layers().Start() ) ) );
++            out->set_end_layer( ToProtoEnum<PCB_LAYER_ID, kiapi::board::types::BoardLayer>(
++                    m_iface.GetBoardLayerFromPNSLayer( via->Layers().End() ) ) );
++        }
++
++        PNS::NODE::OBSTACLES obstacles;
++        aNode->QueryColliding( item, obstacles );
++
++        for( const PNS::OBSTACLE& obs : obstacles )
++        {
++            const PNS::ITEM* other = obs.m_item;
++            int              clearance = aNode->GetClearance( item, other, false );
++            int              layer = -1;
++
++            for( int l = item->Layers().Start(); l <= item->Layers().End(); ++l )
++            {
++                if( other->Layers().Overlaps( l ) )
++                {
++                    layer = l;
++                    break;
++                }
++            }
++
++            if( layer < 0 )
++                continue;
++
++            const SHAPE* shapeA = item->Shape( layer );
++            const SHAPE* shapeB = other->Shape( layer );
++            int          actual = 0;
++            VECTOR2I     where = item->Anchor( 0 );
++
++            if( shapeA && shapeB )
++                shapeA->Collide( shapeB, clearance, &actual, &where );
++
++            auto known = hitDistance.find( other );
++
++            if( known != hitDistance.end() && known->second <= actual )
++                continue;
++
++            hitDistance[other] = actual;
++
++            RouteViolation v;
++            BOARD_ITEM*    boardItem = other->BoardItem();
++            std::string    kind;
++
++            if( other->OfKind( PNS::ITEM::HOLE_T ) )
++                kind = "hole";
++            else if( !boardItem )
++                kind = other->OfKind( PNS::ITEM::VIA_T ) ? "via" : "track";
++            else
++            {
++                switch( boardItem->Type() )
++                {
++                case PCB_PAD_T:   kind = "pad";   break;
++                case PCB_TRACE_T: kind = "track"; break;
++                case PCB_ARC_T:   kind = "arc";   break;
++                case PCB_VIA_T:   kind = "via";   break;
++                case PCB_ZONE_T:  kind = "zone";  break;
++
++                case PCB_SHAPE_T:
++                case PCB_TEXT_T:
++                case PCB_TEXTBOX_T:
++                case PCB_FIELD_T:
++                    kind = "graphic";
++                    break;
++
++                default:
++                    kind = "other";
++                    break;
++                }
++            }
++
++            v.set_item_kind( kind );
++
++            // Items laid earlier in a dry run are not on the board
++            if( boardItem && boardItem->GetParent() )
++            {
++                v.mutable_item()->set_value( boardItem->m_Uuid.AsStdString() );
++
++                if( FOOTPRINT* fp = boardItem->GetParentFootprint() )
++                    v.set_footprint( fp->GetReference().ToStdString() );
++            }
++
++            if( NETINFO_ITEM* net = static_cast<NETINFO_ITEM*>( other->Net() ) )
++                v.set_item_net( net->GetNetname().ToStdString() );
++
++            v.set_layer( ToProtoEnum<PCB_LAYER_ID, kiapi::board::types::BoardLayer>(
++                    m_iface.GetBoardLayerFromPNSLayer( layer ) ) );
++            PackVector2( *v.mutable_position(), where );
++            PackDistance( *v.mutable_actual(), actual );
++            PackDistance( *v.mutable_required(), clearance );
++
++            hits[other] = v;
++        }
++    }
++
++    PackDistance( *aResult.mutable_length(), static_cast<int>( length ) );
++
++    for( auto& [item, violation] : hits )
++        *aResult.add_violations() = violation;
++}
++
++
++bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
++{
++    std::string error;
++    int         layer = -1;
++
++    m_iface.ClearRecord();
++
++    if( aSpec.has_layer() )
++    {
++        layer = pnsLayer( aSpec.layer() );
++
++        if( layer < 0 )
++            return fail( aResult, "start layer is not an enabled copper layer" );
++    }
++
++    ANCHOR start;
++
++    if( !resolveAnchor( aSpec.start(), layer, start, error ) )
++        return fail( aResult, "start: " + error );
++
++    if( layer < 0 )
++    {
++        // Through-hole pads and vias start on the front unless told otherwise
++        layer = start.item->Layers().IsMultilayer() ? m_iface.GetPNSLayerFromBoardLayer( F_Cu )
++                                                    : start.item->Layer();
++    }
++
++    if( !start.item->Layers().Overlaps( layer ) )
++        return fail( aResult, fmt::format( "start item is not on layer {}", layerName( layer ) ) );
++
++    // Starting part way along a track splits it there, as in the editor
++    if( start.item->OfKind( PNS::ITEM::SEGMENT_T | PNS::ITEM::ARC_T )
++        && start.pos != start.item->Anchor( 0 ) && start.pos != start.item->Anchor( 1 ) )
++    {
++        m_router.BreakSegmentOrArc( start.item, start.pos );
++        start.item = findAt( start.pos, layer );
++
++        if( !start.item )
++            return fail( aResult, "start: could not split the track at the start position" );
++    }
++
++    PNS::SIZES_SETTINGS sizes( m_router.Sizes() );
++    m_iface.SetStartLayerFromPNS( layer );
++    m_iface.ImportSizes( sizes, start.item, nullptr, start.pos );
++
++    if( aSpec.has_width() )
++    {
++        sizes.SetTrackWidth( UnpackDistance( aSpec.width() ) );
++        sizes.SetTrackWidthIsExplicit( true );
++    }
++
++    if( aSpec.has_via_diameter() )
++        sizes.SetViaDiameter( UnpackDistance( aSpec.via_diameter() ) );
++
++    if( aSpec.has_via_drill() )
++        sizes.SetViaDrill( UnpackDistance( aSpec.via_drill() ) );
++
++    sizes.SetViaType( FromProtoEnum<VIATYPE>( aSpec.via_type() ) );
++    m_router.UpdateSizes( sizes );
++
++    if( !m_router.StartRouting( start.pos, start.item, layer ) )
++    {
++        return fail( aResult, fmt::format( "router could not start at {}: {}",
++                                           fmtPoint( start.pos ),
++                                           m_router.FailureReason().ToStdString() ) );
++    }
++
++    PNS::NET_HANDLE net = nullptr;
++
++    if( std::vector<PNS::NET_HANDLE> nets = m_router.GetCurrentNets(); !nets.empty() )
++        net = nets.front();
++
++    if( NETINFO_ITEM* netInfo = static_cast<NETINFO_ITEM*>( net ) )
++        aResult.set_net( netInfo->GetNetname().ToStdString() );
++
++    const bool markObstacles = m_settings.Mode() == PNS::RM_MarkObstacles;
++    VECTOR2I   current = start.pos;
++    int        reached = 0;
++
++    for( const RouteWaypoint& wp : aSpec.waypoints() )
++    {
++        VECTOR2I pos = UnpackVector2( wp.position() );
++        int      target = -1;
++
++        if( wp.has_via_to_layer() )
++        {
++            target = pnsLayer( wp.via_to_layer() );
++
++            if( target < 0 )
++            {
++                return fail( aResult, fmt::format( "waypoint {}: via target is not an enabled "
++                                                   "copper layer", reached + 1 ) );
++            }
++
++            if( target == m_router.GetCurrentLayer() )
++            {
++                return fail( aResult, fmt::format( "waypoint {}: via target is the current layer",
++                                                   reached + 1 ) );
++            }
++
++            // The router takes a via with no track leading to it as the end of the route
++            if( pos == current )
++            {
++                return fail( aResult, fmt::format( "waypoint {}: a via needs a track leading to "
++                                                   "it; put it away from the previous point",
++                                                   reached + 1 ) );
++            }
++
++            PNS::SIZES_SETTINGS viaSizes( m_router.Sizes() );
++            viaSizes.ClearLayerPairs();
++            viaSizes.AddLayerPair( m_router.GetCurrentLayer(), target );
++            m_router.UpdateSizes( viaSizes );
++
++            if( !m_router.IsPlacingVia() )
++                m_router.ToggleViaPlacement();
++        }
++        else if( pos == current )
++        {
++            reached++;
++            continue;
++        }
++
++        if( !moveTo( pos, nullptr, wp.posture() ) )
++        {
++            return fail( aResult, fmt::format( "waypoint {}: router could not lay the requested "
++                                               "posture", reached + 1 ) );
++        }
++
++        VECTOR2I end = m_router.Placer()->CurrentEnd();
++
++        // The walkaround and shove modes may push a via off its spot; a track must still arrive
++        if( end != pos && ( markObstacles || target < 0 ) )
++        {
++            return fail( aResult,
++                         fmt::format( "waypoint {} at {} not reached; the track stops at {}{}",
++                                      reached + 1, fmtPoint( pos ), fmtPoint( end ),
++                                      markObstacles ? " (next to copper it would hit)" : "" ) );
++        }
++
++        m_router.FixRoute( end, nullptr, false, false );
++
++        if( m_router.Placer()->CurrentStart() != end )
++        {
++            return fail( aResult, fmt::format( "waypoint {}: router could not fix the track at {}",
++                                               reached + 1, fmtPoint( end ) ) );
++        }
++
++        if( target >= 0 )
++        {
++            m_router.SwitchLayer( target );
++
++            if( m_router.GetCurrentLayer() != target )
++            {
++                return fail( aResult, fmt::format( "waypoint {}: could not continue on layer {}",
++                                                   reached + 1, layerName( target ) ) );
++            }
++        }
++
++        current = end;
++        reached++;
++        aResult.set_waypoints_reached( reached );
++    }
++
++    if( aSpec.has_end() )
++    {
++        ANCHOR end;
++        int    endLayer = m_router.GetCurrentLayer();
++
++        if( !resolveAnchor( aSpec.end(), endLayer, end, error ) )
++            return fail( aResult, "end: " + error );
++
++        if( !end.item->Layers().Overlaps( endLayer ) )
++        {
++            return fail( aResult, fmt::format( "end item is not on layer {}; place a via before it",
++                                               layerName( endLayer ) ) );
++        }
++
++        if( end.item->Net() != net )
++            return fail( aResult, "end item is on a different net" );
++
++        // A last waypoint right on the end item already connects to it
++        if( end.pos != current )
++        {
++            if( !moveTo( end.pos, end.item, aSpec.end_posture() ) )
++                return fail( aResult, "end: router could not lay the requested posture" );
++
++            if( m_router.Placer()->CurrentEnd() != end.pos )
++            {
++                return fail( aResult,
++                             fmt::format( "end at {} not reached; the track stops at {}{}",
++                                          fmtPoint( end.pos ),
++                                          fmtPoint( m_router.Placer()->CurrentEnd() ),
++                                          markObstacles ? " (next to copper it would hit)" : "" ) );
++            }
++
++            if( !m_router.FixRoute( end.pos, end.item, true, false ) )
++                return fail( aResult, "router could not finish the track at the end item" );
++        }
++    }
++    else if( aSpec.waypoints().empty() )
++    {
++        return fail( aResult, "route has no waypoints and no end" );
++    }
++
++    describeResult( m_router.Placer()->CurrentNode( true ), net, aResult );
++
++    const bool clean = aResult.violations_size() == 0;
++
++    if( !clean && !m_request.allow_violations() && !m_request.dry_run() )
++    {
++        // Leave the colliding track off the board, and out of the world for later routes
++        m_router.AbortPlacement();
++        m_router.StopRouting();
++        aResult.set_status( RTS_VIOLATIONS );
++        aResult.set_failure_reason( "track collides with other copper and allow_violations is off" );
++        return false;
++    }
++
++    m_router.CommitRouting();
++
++    for( BOARD_ITEM* item : m_iface.m_created )
++        aResult.add_created_items()->set_value( item->m_Uuid.AsStdString() );
++
++    for( const KIID& id : m_iface.m_removed )
++        aResult.add_removed_items()->set_value( id.AsStdString() );
++
++    for( const KIID& id : m_iface.m_modified )
++        aResult.add_modified_items()->set_value( id.AsStdString() );
++
++    aResult.set_status( clean ? RTS_OK : RTS_VIOLATIONS );
++    return clean;
++}
++
++} // namespace
++
++
++HANDLER_RESULT<RouteTracksResponse> API_HANDLER_PCB::handleRouteTracks(
++        const HANDLER_CONTEXT<RouteTracks>& aCtx )
++{
++    if( HANDLER_RESULT<bool> documentValidation = validateDocument( aCtx.Request.board() );
++        !documentValidation )
++    {
++        return tl::unexpected( documentValidation.error() );
++    }
++
++    if( std::optional<ApiResponseStatus> busy = checkForBusy() )
++        return tl::unexpected( *busy );
++
++    BOARD_COMMIT* commit = nullptr;
++
++    if( !aCtx.Request.dry_run() )
++        commit = static_cast<BOARD_COMMIT*>( getCurrentCommit( aCtx.ClientName ) );
++
++    RouteTracksResponse response;
++    bool                stopped = false;
++
++    {
++        // The router and its world must be gone before the commit is pushed
++        API_ROUTER router( board(), commit, aCtx.Request );
++
++        for( const RouteSpec& spec : aCtx.Request.routes() )
++        {
++            RouteResult* result = response.add_results();
++
++            if( stopped )
++            {
++                result->set_status( RTS_NOT_ATTEMPTED );
++                continue;
++            }
++
++            if( !router.Route( spec, *result ) && aCtx.Request.stop_on_failure() )
++                stopped = true;
++        }
++    }
++
++    if( commit && !m_activeClients.count( aCtx.ClientName ) )
++        pushCurrentCommit( aCtx.ClientName, _( "Routed tracks via API" ) );
++
++    return response;
++}
+diff --git a/pcbnew/router/pns_router.cpp b/pcbnew/router/pns_router.cpp
+index 0bfeb26d9c..2c35835f88 100644
+--- a/pcbnew/router/pns_router.cpp
++++ b/pcbnew/router/pns_router.cpp
+@@ -64,6 +64,7 @@ static ROUTER* theRouter;
+ 
+ ROUTER::ROUTER()
+ {
++    m_previousInstance = theRouter;
+     theRouter = this;
+ 
+     m_state = IDLE;
+@@ -92,7 +93,10 @@ ROUTER* ROUTER::GetInstance()
+ ROUTER::~ROUTER()
+ {
+     ClearWorld();
+-    theRouter = nullptr;
++
++    if( theRouter == this )
++        theRouter = m_previousInstance;
++
+     delete m_logger;
+ }
+ 
+diff --git a/pcbnew/router/pns_router.h b/pcbnew/router/pns_router.h
+index 794347154b..ea5509378e 100644
+--- a/pcbnew/router/pns_router.h
++++ b/pcbnew/router/pns_router.h
+@@ -318,6 +318,10 @@ private:
+ 
+     wxString          m_toolStatusbarName;
+     wxString          m_failureReason;
++
++    /// The router that was the instance before this one was created.  A short-lived router (for
++    /// example one driven by the API) hands the instance back to it when destroyed.
++    ROUTER*           m_previousInstance;
+ };
+ 
+ }
+-- 
+2.51.0.windows.1
+

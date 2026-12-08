@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pcb-agent-kit"
+version = "1.0.0"
+description = "Full-stack AI PCB engineering kit: unified pcb-design skill, offline pcbtwin digital twin & hand-craftsmanship CLI, patched Altium Designer 26 MCP, EasyEDA Pro & KiCad MCPs, and LCSC 3D STEP fitter."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "LuweiLiao" }
+]
+keywords = ["pcb", "eda", "altium", "easyeda", "kicad", "mcp", "ai-agent", "digital-twin"]
+dependencies = [
+    "olefile>=0.47",
+    "shapely>=2.0",
+    "Pillow>=10.0",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+lcsc3d = [
+    "mcp>=1.0.0,<2",
+    "cadquery-ocp>=7.7",
+]
+kicad = [
+    "mcp>=1.0.0,<2",
+    "kicad-python>=0.3",
+    "protobuf>=4.25",
+]
+
+[project.scripts]
+pcbtwin = "pcbtwin.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pcbtwin*"]
+
+[tool.setuptools.package-data]
+pcbtwin = ["web/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "skills/pcb-design/scripts"]

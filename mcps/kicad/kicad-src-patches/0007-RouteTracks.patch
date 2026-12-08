@@ -1,0 +1,422 @@
+From e8a11c9a14c282980777d5f8b1f46de9ea4e9926 Mon Sep 17 00:00:00 2001
+From: LuweiLiao <LuweiLiao@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 11:17:56 +0800
+Subject: [PATCH 7/7] =?UTF-8?q?=E5=8A=9F=E8=83=BD:=20RouteTracks=20?=
+ =?UTF-8?q?=E6=94=AF=E6=8C=81=E5=B7=AE=E5=88=86=E5=AF=B9=E5=B8=83=E7=BA=BF?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+RouteSpec 新增 diff_pair 和 diff_pair_gap。起点取差分对任一根的焊盘或线，
+途经点是两根的中线位置，终点取对端任一根的焊盘。差分对布线器每段固定时
+直接写进布线世界，所以结果按接口记录的新增对象描述；有冲突且不允许时，
+把这一对从板子提交和布线世界里一起撤回。设 KICAD_API_ROUTE_TRACE=1 时
+在标准错误输出每一步，便于排查。
+
+Assisted-by: Claude Code
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ api/proto/board/board_commands.proto |   8 ++
+ pcbnew/api/api_handler_pcb_route.cpp | 208 +++++++++++++++++++++++++--
+ 2 files changed, 205 insertions(+), 11 deletions(-)
+
+diff --git a/api/proto/board/board_commands.proto b/api/proto/board/board_commands.proto
+index 3484b3c68d..9e52974e06 100644
+--- a/api/proto/board/board_commands.proto
++++ b/api/proto/board/board_commands.proto
+@@ -775,6 +775,14 @@ message RouteSpec
+ 
+   // End posture for the leg ending at the end anchor
+   RoutePosture end_posture = 9;
++
++  // Route the start net together with its coupled net as a differential pair.  The start anchor
++  // is a pad or track of either net; waypoints are points on the pair's centerline; the end anchor
++  // is a pad of either net of the target pair.  Width applies to each track of the pair.
++  bool diff_pair = 10;
++
++  // Edge to edge gap between the two tracks of a pair.  Defaults to the design rules.
++  optional kiapi.common.types.Distance diff_pair_gap = 11;
+ }
+ 
+ // Lays one or more tracks with the interactive router.  Tracks are laid in order, so each track
+diff --git a/pcbnew/api/api_handler_pcb_route.cpp b/pcbnew/api/api_handler_pcb_route.cpp
+index 0bafb5673c..b004c82db4 100644
+--- a/pcbnew/api/api_handler_pcb_route.cpp
++++ b/pcbnew/api/api_handler_pcb_route.cpp
+@@ -49,6 +49,9 @@
+ #include <algorithm>
+ #include <map>
+ #include <memory>
++#include <set>
++
++#include <wx/utils.h>
+ 
+ 
+ namespace
+@@ -87,6 +90,10 @@ public:
+ 
+     void AddItem( PNS::ITEM* aItem ) override
+     {
++        // Router items are recorded for dry runs too: the differential pair placer commits each
++        // fixed leg straight into the world, so the result has to be read from these
++        m_addedPns.push_back( aItem );
++
+         if( !m_target )
+             return;
+ 
+@@ -103,6 +110,8 @@ public:
+ 
+     void RemoveItem( PNS::ITEM* aItem ) override
+     {
++        std::erase( m_addedPns, aItem );
++
+         BOARD_ITEM* parent = aItem->Parent();
+ 
+         // Pads only "move" when components are dragged, which this interface never does
+@@ -181,8 +190,28 @@ public:
+         m_created.clear();
+         m_removed.clear();
+         m_modified.clear();
++        m_addedPns.clear();
+     }
+ 
++    /// Take back everything this route added to the board commit (the router world is separate)
++    void DropCreated()
++    {
++        for( PNS::ITEM* item : m_addedPns )
++            item->SetParent( nullptr );
++
++        if( m_target )
++        {
++            for( BOARD_ITEM* item : m_created )
++            {
++                m_target->Remove( item );
++                delete item;
++            }
++        }
++
++        m_created.clear();
++    }
++
++    std::vector<PNS::ITEM*>  m_addedPns;
+     std::vector<BOARD_ITEM*> m_created;
+     std::vector<KIID>        m_removed;
+     std::vector<KIID>        m_modified;
+@@ -296,7 +325,10 @@ private:
+     bool       resolveAnchor( const RouteAnchor& aAnchor, int aLayer, ANCHOR& aOut,
+                               std::string& aError );
+     bool       moveTo( const VECTOR2I& aPos, PNS::ITEM* aEndItem, RoutePosture aPosture );
+-    void       describeResult( PNS::NODE* aNode, PNS::NET_HANDLE aNet, RouteResult& aResult );
++    void       describeResult( PNS::NODE* aNode, const std::set<PNS::NET_HANDLE>& aNets,
++                               RouteResult& aResult, const std::vector<PNS::ITEM*>* aItems = nullptr );
++    bool       pairReaches( const VECTOR2I& aPos, int aTolerance );
++    bool       pairOnItems( int aLayer );
+ 
+     BOARD*                m_board;
+     const RouteTracks&    m_request;
+@@ -474,12 +506,64 @@ bool API_ROUTER::moveTo( const VECTOR2I& aPos, PNS::ITEM* aEndItem, RoutePosture
+ }
+ 
+ 
+-void API_ROUTER::describeResult( PNS::NODE* aNode, PNS::NET_HANDLE aNet, RouteResult& aResult )
++bool API_ROUTER::pairReaches( const VECTOR2I& aPos, int aTolerance )
++{
++    const PNS::ITEM_SET traces = m_router.Placer()->Traces();
++
++    if( traces.Size() < 2 || !traces[0]->OfKind( PNS::ITEM::LINE_T )
++        || !traces[1]->OfKind( PNS::ITEM::LINE_T ) )
++    {
++        return false;
++    }
++
++    const SHAPE_LINE_CHAIN& p = static_cast<PNS::LINE*>( traces[0] )->CLine();
++    const SHAPE_LINE_CHAIN& n = static_cast<PNS::LINE*>( traces[1] )->CLine();
++
++    if( p.PointCount() < 2 || n.PointCount() < 2 )
++        return false;
++
++    VECTOR2I mid = ( p.CLastPoint() + n.CLastPoint() ) / 2;
++    return ( mid - aPos ).EuclideanNorm() <= aTolerance;
++}
++
++
++bool API_ROUTER::pairOnItems( int aLayer )
++{
++    const PNS::ITEM_SET traces = m_router.Placer()->Traces();
++
++    if( traces.Size() < 2 )
++        return false;
++
++    for( int i = 0; i < 2; i++ )
++    {
++        if( !traces[i]->OfKind( PNS::ITEM::LINE_T ) )
++            return false;
++
++        const PNS::LINE* line = static_cast<PNS::LINE*>( traces[i] );
++
++        if( line->PointCount() < 2 )
++            return false;
++
++        PNS::ITEM* hit = findAt( line->CLine().CLastPoint(), aLayer );
++
++        if( !hit || hit->Net() != line->Net() || !hit->OfKind( PNS::ITEM::SOLID_T | PNS::ITEM::VIA_T ) )
++            return false;
++    }
++
++    return true;
++}
++
++
++void API_ROUTER::describeResult( PNS::NODE* aNode, const std::set<PNS::NET_HANDLE>& aNets,
++                                 RouteResult& aResult, const std::vector<PNS::ITEM*>* aItems )
+ {
+     PNS::NODE::ITEM_VECTOR removed;
+     PNS::NODE::ITEM_VECTOR added;
+ 
+-    aNode->GetUpdatedItems( removed, added );
++    if( aItems )
++        added.assign( aItems->begin(), aItems->end() );
++    else
++        aNode->GetUpdatedItems( removed, added );
+ 
+     // Closest approach to each item hit, so an item crossed by several segments is reported once
+     std::map<const PNS::ITEM*, RouteViolation> hits;
+@@ -489,7 +573,7 @@ void API_ROUTER::describeResult( PNS::NODE* aNode, PNS::NET_HANDLE aNet, RouteRe
+     for( PNS::ITEM* item : added )
+     {
+         // Via holes are checked too, for hole to hole and hole to copper clearances
+-        if( item->IsVirtual() || item->Net() != aNet
++        if( item->IsVirtual() || !aNets.count( item->Net() )
+             || !item->OfKind( PNS::ITEM::SEGMENT_T | PNS::ITEM::ARC_T | PNS::ITEM::VIA_T
+                               | PNS::ITEM::HOLE_T ) )
+         {
+@@ -546,6 +630,10 @@ void API_ROUTER::describeResult( PNS::NODE* aNode, PNS::NET_HANDLE aNet, RouteRe
+         for( const PNS::OBSTACLE& obs : obstacles )
+         {
+             const PNS::ITEM* other = obs.m_item;
++
++            // The other track of the pair is spaced by the pair gap, not the clearance
++            if( aNets.count( other->Net() ) )
++                continue;
+             int              clearance = aNode->GetClearance( item, other, false );
+             int              layer = -1;
+ 
+@@ -638,8 +726,22 @@ void API_ROUTER::describeResult( PNS::NODE* aNode, PNS::NET_HANDLE aNet, RouteRe
+ }
+ 
+ 
++// Step trace for debugging the API router: set KICAD_API_ROUTE_TRACE=1 in the server environment
++static void routeTrace( const char* aWhat )
++{
++    static const bool enabled = wxGetEnv( wxT( "KICAD_API_ROUTE_TRACE" ), nullptr );
++
++    if( enabled )
++    {
++        fprintf( stderr, "[route] %s\n", aWhat );
++        fflush( stderr );
++    }
++}
++
++
+ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+ {
++    routeTrace( "begin" );
+     std::string error;
+     int         layer = -1;
+ 
+@@ -681,12 +783,31 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+ 
+     PNS::SIZES_SETTINGS sizes( m_router.Sizes() );
+     m_iface.SetStartLayerFromPNS( layer );
++
++    const bool diffPair = aSpec.diff_pair();
++    m_router.SetMode( diffPair ? PNS::PNS_MODE_ROUTE_DIFF_PAIR : PNS::PNS_MODE_ROUTE_SINGLE );
++
++    if( diffPair && !m_iface.GetRuleResolver()->DpCoupledNet( start.item->Net() ) )
++    {
++        return fail( aResult, "start net has no coupled net; differential pairs need nets named "
++                              "like NAME+/NAME- or NAME_P/NAME_N" );
++    }
++
+     m_iface.ImportSizes( sizes, start.item, nullptr, start.pos );
+ 
+     if( aSpec.has_width() )
+     {
+         sizes.SetTrackWidth( UnpackDistance( aSpec.width() ) );
+         sizes.SetTrackWidthIsExplicit( true );
++
++        if( diffPair )
++            sizes.SetDiffPairWidth( UnpackDistance( aSpec.width() ) );
++    }
++
++    if( diffPair && aSpec.has_diff_pair_gap() )
++    {
++        sizes.SetDiffPairGap( UnpackDistance( aSpec.diff_pair_gap() ) );
++        sizes.SetDiffPairViaGap( UnpackDistance( aSpec.diff_pair_gap() ) );
+     }
+ 
+     if( aSpec.has_via_diameter() )
+@@ -698,6 +819,7 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+     sizes.SetViaType( FromProtoEnum<VIATYPE>( aSpec.via_type() ) );
+     m_router.UpdateSizes( sizes );
+ 
++    routeTrace( "start routing" );
+     if( !m_router.StartRouting( start.pos, start.item, layer ) )
+     {
+         return fail( aResult, fmt::format( "router could not start at {}: {}",
+@@ -705,14 +827,25 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+                                            m_router.FailureReason().ToStdString() ) );
+     }
+ 
+-    PNS::NET_HANDLE net = nullptr;
++    routeTrace( "started" );
++    PNS::NET_HANDLE           net = nullptr;
++    std::set<PNS::NET_HANDLE> nets;
+ 
+-    if( std::vector<PNS::NET_HANDLE> nets = m_router.GetCurrentNets(); !nets.empty() )
+-        net = nets.front();
++    for( PNS::NET_HANDLE n : m_router.GetCurrentNets() )
++    {
++        if( !net )
++            net = n;
++
++        nets.insert( n );
++    }
+ 
+     if( NETINFO_ITEM* netInfo = static_cast<NETINFO_ITEM*>( net ) )
+         aResult.set_net( netInfo->GetNetname().ToStdString() );
+ 
++    // A pair's centerline only lands near a waypoint: the placer keeps the pair together and
++    // fits the two tracks around the point
++    const int pairTolerance = m_router.Sizes().DiffPairGap() + 2 * m_router.Sizes().DiffPairWidth();
++
+     const bool markObstacles = m_settings.Mode() == PNS::RM_MarkObstacles;
+     VECTOR2I   current = start.pos;
+     int        reached = 0;
+@@ -788,6 +921,7 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+             break;
+         }
+ 
++        routeTrace( "waypoint move" );
+         if( !moveTo( pos, nullptr, wp.posture() ) )
+         {
+             return fail( aResult, fmt::format( "waypoint {}: router could not lay the requested "
+@@ -796,6 +930,14 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+ 
+         VECTOR2I end = m_router.Placer()->CurrentEnd();
+ 
++        if( diffPair && !pairReaches( pos, pairTolerance ) )
++        {
++            return fail( aResult, fmt::format( "waypoint {} at {} not reached by the pair{}",
++                                               reached + 1, fmtPoint( pos ),
++                                               markObstacles ? " (next to copper it would hit)"
++                                                             : "" ) );
++        }
++
+         if( target >= 0 )
+         {
+             const PNS::ITEM_SET traces = m_router.Placer()->Traces();
+@@ -822,9 +964,12 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+                                       markObstacles ? " (next to copper it would hit)" : "" ) );
+         }
+ 
++        routeTrace( "waypoint fix" );
+         m_router.FixRoute( end, nullptr, false, false );
++        routeTrace( "waypoint fixed" );
+ 
+-        if( m_router.Placer()->CurrentStart() != end )
++        // The pair placer starts the next leg from the pair it just fixed, not from the cursor
++        if( !diffPair && m_router.Placer()->CurrentStart() != end )
+         {
+             return fail( aResult, fmt::format( "waypoint {}: router could not fix the track at {}",
+                                                reached + 1, fmtPoint( end ) ) );
+@@ -860,16 +1005,24 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+                                                layerName( endLayer ) ) );
+         }
+ 
+-        if( end.item->Net() != net )
++        if( !nets.count( end.item->Net() ) )
+             return fail( aResult, "end item is on a different net" );
+ 
+         // A last waypoint right on the end item already connects to it
+         if( end.pos != current )
+         {
++            routeTrace( "end move" );
+             if( !moveTo( end.pos, end.item, aSpec.end_posture() ) )
+                 return fail( aResult, "end: router could not lay the requested posture" );
+ 
+-            if( m_router.Placer()->CurrentEnd() != end.pos )
++            if( diffPair && !pairOnItems( endLayer ) )
++            {
++                return fail( aResult,
++                             fmt::format( "end at {} not reached by the pair{}", fmtPoint( end.pos ),
++                                          markObstacles ? " (next to copper it would hit)" : "" ) );
++            }
++
++            if( !diffPair && m_router.Placer()->CurrentEnd() != end.pos )
+             {
+                 return fail( aResult,
+                              fmt::format( "end at {} not reached; the track stops at {}{}",
+@@ -878,6 +1031,7 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+                                           markObstacles ? " (next to copper it would hit)" : "" ) );
+             }
+ 
++            routeTrace( "end fix" );
+             if( !m_router.FixRoute( end.pos, end.item, true, false ) )
+                 return fail( aResult, "router could not finish the track at the end item" );
+         }
+@@ -887,10 +1041,40 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+         return fail( aResult, "route has no waypoints and no end" );
+     }
+ 
+-    describeResult( m_router.Placer()->CurrentNode( true ), net, aResult );
++    routeTrace( "describe" );
++    if( diffPair )
++    {
++        // Every fixed leg is already in the world.  A pair ending at a waypoint may still hold an
++        // unfixed head in the placer, which is not part of the route.
++        std::vector<PNS::ITEM*> items = m_iface.m_addedPns;
++        describeResult( m_router.GetWorld(), nets, aResult, &items );
++    }
++    else
++    {
++        describeResult( m_router.Placer()->CurrentNode( true ), nets, aResult );
++    }
+ 
+     const bool clean = aResult.violations_size() == 0;
+ 
++    if( diffPair && !clean && !m_request.allow_violations() && !m_request.dry_run() )
++    {
++        if( m_router.RoutingInProgress() )
++        {
++            m_router.AbortPlacement();
++            m_router.StopRouting();
++        }
++
++        std::vector<PNS::ITEM*> items = m_iface.m_addedPns;
++        m_iface.DropCreated();
++
++        for( PNS::ITEM* item : items )
++            m_router.GetWorld()->Remove( item );
++
++        aResult.set_status( RTS_VIOLATIONS );
++        aResult.set_failure_reason( "pair collides with other copper and allow_violations is off" );
++        return false;
++    }
++
+     if( !clean && !m_request.allow_violations() && !m_request.dry_run() )
+     {
+         // Leave the colliding track off the board, and out of the world for later routes
+@@ -901,7 +1085,9 @@ bool API_ROUTER::Route( const RouteSpec& aSpec, RouteResult& aResult )
+         return false;
+     }
+ 
++    routeTrace( "commit" );
+     m_router.CommitRouting();
++    routeTrace( "committed" );
+ 
+     for( BOARD_ITEM* item : m_iface.m_created )
+         aResult.add_created_items()->set_value( item->m_Uuid.AsStdString() );
+-- 
+2.51.0.windows.1
+

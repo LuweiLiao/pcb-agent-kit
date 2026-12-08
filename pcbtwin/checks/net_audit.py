@@ -1,0 +1,1008 @@
+"""Per-net geometric craftsmanship scanner and single-net highlight montage renderer.
+
+Detects autorouter and hand-routing craftsmanship defects across all nets in a
+``board.json`` + ``scenario.json`` digital twin:
+- ``ACUTE_JUNCTION``: acid traps / 45-deg Y- or T-junctions (< 80 deg between branches,
+  including segment-interior T-touches and acute hairpins)
+- ``V_SPIKE``: diagonal V/U-peaks (chamfered with short bridge or sharp diag-to-diag bend)
+- ``Z_KINK``: short opposite-sign Z-kink / S-jog
+- ``FALSE_90_CAP``: fake-chamfered 90-deg cap (two same-sign bends with bridge < ``short_seg_mm``)
+- ``NIBBLING_VIA``: via partially overlapping an SMD pad edge instead of centered VIPPO or cleanly outside
+- ``WIDTH_BULGE``: abrupt wide-to-narrow track end-cap bulge without a C1 taper region
+- ``ASYMMETRIC_DUAL_VIA``: dual transition vias hanging off one side or partially unconnected
+- Plus secondary checks: ``BAD_CORNER`` (non-diagonal >50 deg bend), ``TINY_SEG``, ``END_HOOK``
+"""
+from __future__ import annotations
+
+import collections
+import math
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw
+from shapely.geometry import LineString, Point, Polygon
+from shapely.strtree import STRtree
+
+from pcbtwin.checks._geom import (
+    arc_polyline,
+    board_layers,
+    effective_pad_geoms,
+    iter_merged_primitives,
+)
+
+# Color palette for arbitrary layer stacks (RGB)
+_LAYER_PALETTE: dict[str, tuple[int, int, int]] = {
+    "TOP": (255, 72, 72),
+    "BOT": (65, 185, 255),
+    "L2": (95, 225, 195),
+    "L3": (65, 235, 115),
+    "L4": (255, 215, 55),
+    "L5": (220, 110, 255),
+    "L6": (255, 145, 45),
+    "L7": (140, 200, 255),
+    "L8": (255, 115, 180),
+}
+_FALLBACK_COLORS: tuple[tuple[int, int, int], ...] = (
+    (120, 240, 160),
+    (255, 190, 90),
+    (180, 140, 255),
+    (90, 215, 245),
+)
+
+
+def _layer_color(layer: str, idx: int = 0) -> tuple[int, int, int]:
+    if layer in _LAYER_PALETTE:
+        return _LAYER_PALETTE[layer]
+    return _FALLBACK_COLORS[idx % len(_FALLBACK_COLORS)]
+
+
+def _vec(a: tuple[float, float], b: tuple[float, float]) -> tuple[tuple[float, float], float]:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = math.hypot(dx, dy)
+    if length <= 1e-9:
+        return (0.0, 0.0), 0.0
+    return (dx / length, dy / length), length
+
+
+def _ang_between(u: tuple[float, float], v: tuple[float, float]) -> float:
+    dot = max(-1.0, min(1.0, u[0] * v[0] + u[1] * v[1]))
+    return math.degrees(math.acos(dot))
+
+
+def _turn_deg(u: tuple[float, float], w: tuple[float, float]) -> float:
+    return math.degrees(
+        math.atan2(u[0] * w[1] - u[1] * w[0], u[0] * w[0] + u[1] * w[1])
+    )
+
+
+def _is_diag(u: tuple[float, float]) -> bool:
+    ang = abs(math.degrees(math.atan2(u[1], u[0]))) % 90.0
+    return 35.0 < ang < 55.0
+
+
+def _pt_on_seg_interior(
+    p: tuple[float, float],
+    a: tuple[float, float],
+    b: tuple[float, float],
+    tol: float = 0.015,
+) -> bool:
+    """Return True if ``p`` lies strictly on the interior of segment ``(a, b)``."""
+    ax, ay = a
+    bx, by = b
+    px, py = p
+    dx, dy = bx - ax, by - ay
+    l2 = dx * dx + dy * dy
+    if l2 < 1e-10:
+        return False
+    t = ((px - ax) * dx + (py - ay) * dy) / l2
+    if t <= 0.005 or t >= 0.995:
+        return False
+    cx, cy = ax + t * dx, ay + t * dy
+    return math.hypot(px - cx, py - cy) <= tol
+
+
+def _seg_intersection(
+    ls1: LineString,
+    ls2: LineString,
+    tol: float = 0.005,
+) -> tuple[float, float] | None:
+    """Return point intersection (proper crossing or T-touch) within ``tol`` mm."""
+    if ls1.distance(ls2) > tol:
+        return None
+    inter = ls1.intersection(ls2)
+    if inter.geom_type == "Point":
+        return (round(float(inter.x), 4), round(float(inter.y), 4))
+    return None
+
+
+def _signed_perp_dist(
+    p: tuple[float, float],
+    a: tuple[float, float],
+    u: tuple[float, float],
+) -> float:
+    """Signed perpendicular distance from ``p`` to the line through ``a`` with unit vector ``u``."""
+    return (p[0] - a[0]) * (-u[1]) + (p[1] - a[1]) * u[0]
+
+
+def _track_straight_segments(track: dict[str, Any]) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Return straight ``(a, b)`` segments of a track (skipping smooth arc segs if present)."""
+    segs_spec = track.get("segs")
+    if segs_spec:
+        out = []
+        for sg in segs_spec:
+            if sg and sg[0] == "L" and len(sg) >= 5:
+                out.append(((float(sg[1]), float(sg[2])), (float(sg[3]), float(sg[4]))))
+        return out
+    pts = track.get("pts", [])
+    return [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
+
+
+def scan_craft_defects(
+    board: dict[str, Any],
+    route: dict[str, Any] | None,
+    *,
+    skip_nets: set[str] | None = None,
+    placements: dict[str, Any] | None = None,
+    bulge_ratio: float = 1.6,
+    short_seg_mm: float = 0.25,
+) -> dict[str, Any]:
+    """Scan all routed nets for geometric craftsmanship defects.
+
+    Parameters
+    ----------
+    board:
+        Board dictionary following ``board.json`` schema.
+    route:
+        Route dictionary (or scenario wrapper) following ``scenario.json`` schema.
+    skip_nets:
+        Nets to omit from scanning. Defaults to ``{"GND"}`` when ``None``.
+    placements:
+        Optional component placement override map.
+    bulge_ratio:
+        Minimum ``w_big / w_small`` ratio to flag an un-tapered ``WIDTH_BULGE``.
+    short_seg_mm:
+        Short bridge threshold (mm) for ``FALSE_90_CAP`` (and scaled for ``Z_KINK``).
+
+    Returns
+    -------
+    dict
+        ``{"summary": {kind: count}, "findings": [...], "total": int}``.
+    """
+    skip = {"GND"} if skip_nets is None else set(skip_nets)
+    layers_all = board_layers(board)
+    pads = effective_pad_geoms(board, placements)
+    tracks, vias, _arcs, regions = iter_merged_primitives(board, route)
+
+    net_tracks: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_vias: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_pads: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_regions: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+
+    for t in tracks:
+        if t["net"] and t["net"] not in skip:
+            net_tracks[t["net"]].append(t)
+    for v in vias:
+        if v["net"] and v["net"] not in skip:
+            net_vias[v["net"]].append(v)
+    for p in pads:
+        if p["net"] and p["net"] not in skip:
+            net_pads[p["net"]].append(p)
+    for reg in regions:
+        if reg["net"] and reg["net"] not in skip:
+            poly = Polygon(reg["pts"]).buffer(0)
+            if not poly.is_empty:
+                net_regions[reg["net"]].append(
+                    {"id": reg["id"], "layer": reg["layer"], "g": poly}
+                )
+
+    all_nets = sorted(
+        set(net_tracks.keys()) | set(net_vias.keys()) | set(net_regions.keys())
+    )
+
+    findings: list[dict[str, Any]] = []
+
+    def add_finding(
+        net: str,
+        layer: str,
+        kind: str,
+        severity: str,
+        xy: tuple[float, float],
+        ids: list[str],
+        detail: str,
+    ) -> None:
+        findings.append(
+            {
+                "net": net,
+                "layer": layer,
+                "kind": kind,
+                "severity": severity,
+                "x": round(float(xy[0]), 4),
+                "y": round(float(xy[1]), 4),
+                "ids": list(ids),
+                "detail": detail,
+            }
+        )
+
+    def _on_via_or_pad(net: str, layer: str, xy: tuple[float, float]) -> tuple[str, str] | None:
+        pt = Point(xy)
+        for v in net_vias[net]:
+            if math.hypot(v["x"] - xy[0], v["y"] - xy[1]) < max(0.16, v["d"] / 2.0 + 0.02):
+                return ("via", v["id"])
+        for p in net_pads[net]:
+            if layer in p["layers"] and p["g"].buffer(0.02).contains(pt):
+                return ("pad", p["id"])
+        return None
+
+    kink_lim = max(short_seg_mm * 1.4, short_seg_mm)
+    vpeak_lim = max(0.8, short_seg_mm * 3.2)
+
+    for net in all_nets:
+        by_layer: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+        reg_by_layer: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+        for rg in net_regions[net]:
+            reg_by_layer[rg["layer"]].append(rg)
+
+        # ---- 1. Intra-polyline craftsmanship checks ----
+        for t in net_tracks[net]:
+            layer = t["layer"]
+            tid = t["id"]
+            w = t["w"]
+            raw_segs = _track_straight_segments(t)
+            segs: list[tuple[tuple[float, float], float, tuple[float, float], tuple[float, float]]] = []
+            for a, b in raw_segs:
+                u, length = _vec(a, b)
+                if length > 1e-5:
+                    segs.append((u, length, a, b))
+                    by_layer[layer].append(
+                        {
+                            "a": a,
+                            "b": b,
+                            "u": u,
+                            "len": length,
+                            "tid": tid,
+                            "w": w,
+                            "ls": LineString([a, b]),
+                        }
+                    )
+
+            # Only run consecutive-turn polyline checks when track has no arc seg breaks
+            has_arcs = bool(t.get("segs") and any(sg and sg[0] == "A" for sg in t["segs"]))
+            if not has_arcs and len(segs) >= 2:
+                turns: list[tuple[int, float]] = []
+                for i in range(len(segs) - 1):
+                    td = _turn_deg(segs[i][0], segs[i + 1][0])
+                    turns.append((i, td))
+                    abs_td = abs(td)
+                    if abs_td > 100.0:
+                        # Interior angle < 80 deg: acute hairpin acid trap
+                        add_finding(
+                            net,
+                            layer,
+                            "ACUTE_JUNCTION",
+                            "HIGH",
+                            segs[i][3],
+                            [tid],
+                            f"acute intra-track bend {td:.1f}deg (interior {180.0 - abs_td:.1f}deg)",
+                        )
+                    elif abs_td > 50.0:
+                        if _is_diag(segs[i][0]) and _is_diag(segs[i + 1][0]) and abs_td >= 75.0:
+                            add_finding(
+                                net,
+                                layer,
+                                "V_SPIKE",
+                                "HIGH",
+                                segs[i][3],
+                                [tid],
+                                f"sharp diagonal V-spike bend {td:.1f}deg",
+                            )
+                        else:
+                            add_finding(
+                                net,
+                                layer,
+                                "BAD_CORNER",
+                                "HIGH",
+                                segs[i][3],
+                                [tid],
+                                f"bend {td:.1f}deg > 50deg",
+                            )
+
+                for k in range(len(turns) - 1):
+                    i1, a1 = turns[k]
+                    i2, a2 = turns[k + 1]
+                    if i2 == i1 + 1:
+                        bl = segs[i2][1]
+                        mid_xy = (
+                            (segs[i2][2][0] + segs[i2][3][0]) / 2.0,
+                            (segs[i2][2][1] + segs[i2][3][1]) / 2.0,
+                        )
+                        if a1 * a2 > 0 and abs(a1) > 35.0 and abs(a2) > 35.0:
+                            if _is_diag(segs[i1][0]) and _is_diag(segs[i2 + 1][0]) and bl < vpeak_lim:
+                                add_finding(
+                                    net,
+                                    layer,
+                                    "V_SPIKE",
+                                    "MED",
+                                    mid_xy,
+                                    [tid],
+                                    f"chamfered V/U-spike bridge={bl:.3f}mm (turns {a1:.0f},{a2:.0f})",
+                                )
+                            elif bl < short_seg_mm:
+                                add_finding(
+                                    net,
+                                    layer,
+                                    "FALSE_90_CAP",
+                                    "HIGH",
+                                    mid_xy,
+                                    [tid],
+                                    f"false 90-deg cap bridge={bl:.3f}mm < {short_seg_mm:.3f}mm",
+                                )
+                        elif a1 * a2 < 0 and abs(a1) > 20.0 and abs(a2) > 20.0 and bl < kink_lim:
+                            add_finding(
+                                net,
+                                layer,
+                                "Z_KINK",
+                                "MED",
+                                mid_xy,
+                                [tid],
+                                f"short Z-kink bridge={bl:.3f}mm (turns {a1:.0f},{a2:.0f})",
+                            )
+
+                if len(turns) >= 2:
+                    if segs[0][1] < 0.8 and turns[0][1] * turns[1][1] > 0 and segs[1][1] < 0.4:
+                        add_finding(
+                            net,
+                            layer,
+                            "END_HOOK",
+                            "LOW",
+                            segs[0][3],
+                            [tid],
+                            f"start hook seg0={segs[0][1]:.2f}mm seg1={segs[1][1]:.2f}mm",
+                        )
+                    if segs[-1][1] < 0.8 and turns[-1][1] * turns[-2][1] > 0 and segs[-2][1] < 0.4:
+                        add_finding(
+                            net,
+                            layer,
+                            "END_HOOK",
+                            "LOW",
+                            segs[-1][2],
+                            [tid],
+                            f"end hook seg-2={segs[-2][1]:.2f}mm seg-1={segs[-1][1]:.2f}mm",
+                        )
+
+            for _u, length, a, b in segs:
+                if 0.015 < length < 0.08:
+                    add_finding(
+                        net,
+                        layer,
+                        "TINY_SEG",
+                        "MED",
+                        ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0),
+                        [tid],
+                        f"micro segment {length:.4f}mm",
+                    )
+
+        # ---- 2. Inter-segment junctions (ACUTE_JUNCTION + WIDTH_BULGE) ----
+        for layer, slist in by_layer.items():
+            if not slist:
+                continue
+            junc_pts: list[tuple[float, float]] = []
+
+            def _add_jpt(xy: tuple[float, float]) -> None:
+                for jp in junc_pts:
+                    if math.hypot(jp[0] - xy[0], jp[1] - xy[1]) < 0.015:
+                        return
+                junc_pts.append(xy)
+
+            for s in slist:
+                _add_jpt(s["a"])
+                _add_jpt(s["b"])
+
+            # Spatial index for fast segment-segment crossings & interior T-touches
+            ls_list = [s["ls"] for s in slist]
+            tree = STRtree(ls_list)
+            for i, s1 in enumerate(slist):
+                for j_idx in tree.query(s1["ls"].buffer(0.01)):
+                    j = int(j_idx)
+                    if j <= i:
+                        continue
+                    inter = _seg_intersection(s1["ls"], slist[j]["ls"])
+                    if inter is not None:
+                        _add_jpt(inter)
+
+            layer_regs = reg_by_layer.get(layer, [])
+            layer_pads = [p for p in net_pads[net] if layer in p["layers"]]
+
+            for jp in junc_pts:
+                # Collect incident rays: (ux, uy, tid, is_interior, w)
+                dirs: list[tuple[float, float, str, bool, float]] = []
+                for s in slist:
+                    da = math.hypot(s["a"][0] - jp[0], s["a"][1] - jp[1])
+                    db = math.hypot(s["b"][0] - jp[0], s["b"][1] - jp[1])
+                    u = s["u"]
+                    if da < 0.015:
+                        dirs.append((u[0], u[1], s["tid"], False, s["w"]))
+                    elif db < 0.015:
+                        dirs.append((-u[0], -u[1], s["tid"], False, s["w"]))
+                    elif _pt_on_seg_interior(jp, s["a"], s["b"], tol=0.015):
+                        dirs.append((u[0], u[1], s["tid"], True, s["w"]))
+                        dirs.append((-u[0], -u[1], s["tid"], True, s["w"]))
+
+                if len(dirs) < 2:
+                    continue
+
+                # Deduplicate near-identical ray directions (keeping widest width per ray)
+                uniq_dirs: list[tuple[float, float, str, bool, float]] = []
+                for d in dirs:
+                    merged = False
+                    for idx_q, q in enumerate(uniq_dirs):
+                        if _ang_between((d[0], d[1]), (q[0], q[1])) < 3.0:
+                            if d[4] > q[4]:
+                                uniq_dirs[idx_q] = d
+                            merged = True
+                            break
+                    if not merged:
+                        uniq_dirs.append(d)
+
+                # 2a. ACUTE_JUNCTION check
+                if len(uniq_dirs) >= 3:
+                    uniq_sorted = sorted(uniq_dirs, key=lambda d: math.atan2(d[1], d[0]))
+                    min_ang = 360.0
+                    for k in range(len(uniq_sorted)):
+                        d1 = uniq_sorted[k]
+                        d2 = uniq_sorted[(k + 1) % len(uniq_sorted)]
+                        a1_rad = math.atan2(d1[1], d1[0])
+                        a2_rad = math.atan2(d2[1], d2[0])
+                        diff = math.degrees((a2_rad - a1_rad) % (2.0 * math.pi))
+                        if diff < min_ang:
+                            min_ang = diff
+                    if min_ang < 80.0:
+                        vp = _on_via_or_pad(net, layer, jp)
+                        sev = "HIGH" if vp is None else "MED"
+                        loc_tag = "open-copper" if vp is None else f"on-{vp[0]}({vp[1]})"
+                        tids = sorted({d[2] for d in dirs})
+                        add_finding(
+                            net,
+                            layer,
+                            "ACUTE_JUNCTION",
+                            sev,
+                            jp,
+                            tids,
+                            f"{len(uniq_sorted)}-way junction min_angle={min_ang:.1f}deg ({loc_tag})",
+                        )
+                elif len(uniq_dirs) == 2:
+                    tids = sorted({d[2] for d in dirs})
+                    if len(tids) >= 2:
+                        ang = _ang_between(
+                            (uniq_dirs[0][0], uniq_dirs[0][1]),
+                            (uniq_dirs[1][0], uniq_dirs[1][1]),
+                        )
+                        if ang < 80.0:
+                            vp = _on_via_or_pad(net, layer, jp)
+                            sev = "HIGH" if vp is None else "MED"
+                            loc_tag = "open-copper" if vp is None else f"on-{vp[0]}({vp[1]})"
+                            add_finding(
+                                net,
+                                layer,
+                                "ACUTE_JUNCTION",
+                                sev,
+                                jp,
+                                tids,
+                                f"cross-track acute join angle={ang:.1f}deg ({loc_tag})",
+                            )
+
+                # 2b. WIDTH_BULGE check: wide track end-cap exposed against a much narrower track
+                widths = [d[4] for d in dirs if d[4] > 1e-6]
+                if len(widths) >= 2:
+                    w_big = max(widths)
+                    w_small = min(widths)
+                    if w_small > 1e-6 and (w_big / w_small) >= bulge_ratio:
+                        # Identify wide rays that TERMINATE at jp (not interior pass-through)
+                        wide_ends = [
+                            d for d in dirs if not d[3] and d[4] >= w_big * 0.99
+                        ]
+                        exposed_cap = False
+                        for we in wide_ends:
+                            # If continued collinearly by another wide segment, cap is buried
+                            continued_wide = any(
+                                (other is not we)
+                                and other[4] >= w_big * 0.95
+                                and _ang_between((we[0], we[1]), (other[0], other[1])) >= 175.0
+                                for other in dirs
+                            )
+                            if not continued_wide:
+                                exposed_cap = True
+                                break
+
+                        if exposed_cap:
+                            pt_jp = Point(jp)
+                            covered_by_region = any(
+                                rg["g"].buffer(0.02).contains(pt_jp) for rg in layer_regs
+                            )
+                            cap_disc = pt_jp.buffer(max(w_big / 2.0 - 0.01, 0.01), quad_segs=12)
+                            swallowed_by_pad = any(
+                                p["g"].buffer(0.01).contains(cap_disc) for p in layer_pads
+                            )
+                            if not covered_by_region and not swallowed_by_pad:
+                                tids = sorted({d[2] for d in dirs})
+                                add_finding(
+                                    net,
+                                    layer,
+                                    "WIDTH_BULGE",
+                                    "MED",
+                                    jp,
+                                    tids,
+                                    f"width jump {w_big:.3f}mm -> {w_small:.3f}mm "
+                                    f"(ratio={w_big / w_small:.2f} >= {bulge_ratio:.2f}) without taper region",
+                                )
+
+        # ---- 3. NIBBLING_VIA check (via partly overlapping SMD pad edge) ----
+        for v in net_vias[net]:
+            vx, vy, vr = v["x"], v["y"], max(v["d"], 1e-4) / 2.0
+            vpt = Point(vx, vy)
+            vg = vpt.buffer(vr, quad_segs=16)
+            for p in net_pads[net]:
+                if p["th"]:
+                    continue
+                if not vg.intersects(p["g"]):
+                    continue
+                inter_area = vg.intersection(p["g"]).area
+                if inter_area <= 1e-4:
+                    continue
+                if p["g"].buffer(0.015).contains(vg):
+                    continue  # cleanly inside pad (valid VIPPO)
+                dc = math.hypot(vx - p["c"][0], vy - p["c"][1])
+                if dc <= 0.025:
+                    continue  # centered VIPPO (e.g. round BGA ball)
+                ov_ratio = inter_area / max(vg.area, 1e-9)
+                pad_layer = next(iter(p["layers"])) if len(p["layers"]) == 1 else "MULTI"
+                add_finding(
+                    net,
+                    pad_layer,
+                    "NIBBLING_VIA",
+                    "HIGH",
+                    (vx, vy),
+                    [v["id"], p["id"]],
+                    f"via nibbles pad {p['id']} edge (dc={dc:.3f}mm, overlap={ov_ratio:.0%})",
+                )
+
+        # ---- 4. ASYMMETRIC_DUAL_VIA check (dual/multi-via clusters) ----
+        vlist = net_vias[net]
+        if len(vlist) >= 2:
+            used_v: set[int] = set()
+            clusters: list[list[int]] = []
+            for i in range(len(vlist)):
+                if i in used_v:
+                    continue
+                cl = [i]
+                used_v.add(i)
+                queue = [i]
+                while queue:
+                    u_idx = queue.pop()
+                    for j in range(len(vlist)):
+                        if j not in used_v:
+                            dist_v = math.hypot(
+                                vlist[u_idx]["x"] - vlist[j]["x"],
+                                vlist[u_idx]["y"] - vlist[j]["y"],
+                            )
+                            if dist_v < 0.85:
+                                used_v.add(j)
+                                cl.append(j)
+                                queue.append(j)
+                if len(cl) >= 2:
+                    clusters.append(cl)
+
+            for cl in clusters:
+                v_ids = [vlist[i]["id"] for i in cl]
+                v_pts = [(vlist[i]["x"], vlist[i]["y"]) for i in cl]
+                mid_xy = (
+                    sum(p[0] for p in v_pts) / len(v_pts),
+                    sum(p[1] for p in v_pts) / len(v_pts),
+                )
+
+                # 4a. Partial layer connectivity across cluster vias
+                partial_flagged = False
+                active_layers: list[str] = []
+                for lay in layers_all:
+                    lay_segs = by_layer.get(lay, [])
+                    lay_regs = reg_by_layer.get(lay, [])
+                    hits: list[int] = []
+                    for vi in cl:
+                        pt = Point(vlist[vi]["x"], vlist[vi]["y"])
+                        has_t = any(s["ls"].distance(pt) < 0.02 for s in lay_segs)
+                        has_p = any(
+                            lay in p["layers"] and p["g"].buffer(0.01).contains(pt)
+                            for p in net_pads[net]
+                        )
+                        has_r = any(rg["g"].buffer(0.01).contains(pt) for rg in lay_regs)
+                        if has_t or has_p or has_r:
+                            hits.append(vi)
+                    if hits:
+                        active_layers.append(lay)
+                        if len(hits) < len(cl):
+                            partial_flagged = True
+                            add_finding(
+                                net,
+                                lay,
+                                "ASYMMETRIC_DUAL_VIA",
+                                "HIGH",
+                                mid_xy,
+                                v_ids,
+                                f"dual/multi-via cluster only {len(hits)}/{len(cl)} vias connected on {lay}",
+                            )
+
+                # 4b. Geometric one-sided hang-off relative to incoming trunk or pad
+                if not partial_flagged and len(cl) == 2:
+                    p0, p1 = v_pts[0], v_pts[1]
+                    reported_asym = False
+                    for lay in active_layers:
+                        if reported_asym:
+                            break
+                        lay_regs = reg_by_layer.get(lay, [])
+                        # Check external trunk segments touching either via (excluding bridge between p0 and p1)
+                        for s in by_layer.get(lay, []):
+                            if s["len"] < 0.10:
+                                continue
+                            # Skip segment that directly connects p0 <-> p1
+                            d_a0 = math.hypot(s["a"][0] - p0[0], s["a"][1] - p0[1])
+                            d_b0 = math.hypot(s["b"][0] - p0[0], s["b"][1] - p0[1])
+                            d_a1 = math.hypot(s["a"][0] - p1[0], s["a"][1] - p1[1])
+                            d_b1 = math.hypot(s["b"][0] - p1[0], s["b"][1] - p1[1])
+                            if (d_a0 < 0.03 and d_b1 < 0.03) or (d_a1 < 0.03 and d_b0 < 0.03):
+                                continue
+                            if min(d_a0, d_b0, d_a1, d_b1) > 0.03:
+                                continue
+
+                            dp0 = _signed_perp_dist(p0, s["a"], s["u"])
+                            dp1 = _signed_perp_dist(p1, s["a"], s["u"])
+                            if min(abs(dp0), abs(dp1)) <= 0.05 and max(abs(dp0), abs(dp1)) >= 0.15:
+                                # Check if a symmetric solid region centered on trunk covers both
+                                sym_reg = False
+                                for rg in lay_regs:
+                                    if rg["g"].buffer(0.01).contains(Point(p0)) and rg["g"].buffer(0.01).contains(Point(p1)):
+                                        rc = rg["g"].centroid
+                                        if abs(_signed_perp_dist((rc.x, rc.y), s["a"], s["u"])) <= 0.06:
+                                            sym_reg = True
+                                            break
+                                if not sym_reg:
+                                    add_finding(
+                                        net,
+                                        lay,
+                                        "ASYMMETRIC_DUAL_VIA",
+                                        "MED",
+                                        mid_xy,
+                                        v_ids + [s["tid"]],
+                                        f"dual vias hang off one side of trunk {s['tid']} "
+                                        f"(perp offsets {dp0:+.3f}mm, {dp1:+.3f}mm)",
+                                    )
+                                    reported_asym = True
+                                    break
+
+                    if not reported_asym:
+                        # Check one via centered on pad while partner hangs outside one side
+                        for p in net_pads[net]:
+                            d0 = math.hypot(p0[0] - p["c"][0], p0[1] - p["c"][1])
+                            d1 = math.hypot(p1[0] - p["c"][0], p1[1] - p["c"][1])
+                            if min(d0, d1) <= 0.05 and max(d0, d1) >= 0.15:
+                                in0 = p["g"].buffer(0.01).contains(Point(p0))
+                                in1 = p["g"].buffer(0.01).contains(Point(p1))
+                                if in0 != in1:
+                                    pad_lay = next(iter(p["layers"])) if len(p["layers"]) == 1 else "MULTI"
+                                    add_finding(
+                                        net,
+                                        pad_lay,
+                                        "ASYMMETRIC_DUAL_VIA",
+                                        "MED",
+                                        mid_xy,
+                                        v_ids + [p["id"]],
+                                        f"dual vias asymmetric around pad {p['id']} "
+                                        f"(center dists {d0:.3f}mm, {d1:.3f}mm)",
+                                    )
+                                    break
+
+    summary = dict(sorted(collections.Counter(f["kind"] for f in findings).items()))
+    return {
+        "summary": summary,
+        "findings": findings,
+        "total": len(findings),
+    }
+
+
+def _render_single_tile(
+    idx: int,
+    net: str,
+    *,
+    tile_px: int,
+    outline: list[tuple[float, float]],
+    cutouts: list[list[tuple[float, float]]],
+    all_pads: list[dict[str, Any]],
+    all_tracks: list[dict[str, Any]],
+    net_tracks: list[dict[str, Any]],
+    net_arcs: list[dict[str, Any]],
+    net_vias: list[dict[str, Any]],
+    net_regions: list[dict[str, Any]],
+    net_pads: list[dict[str, Any]],
+    net_findings: list[dict[str, Any]],
+    layer_order: list[str],
+) -> Image.Image:
+    """Render one net's zoomed highlight tile."""
+    tw = max(160, int(tile_px))
+    th = max(160, int(tile_px))
+    hdr = max(22, min(32, tw // 12))
+    img = Image.new("RGB", (tw, th), (14, 17, 24))
+    dr = ImageDraw.Draw(img)
+
+    xs: list[float] = []
+    ys: list[float] = []
+    for t in net_tracks:
+        for x, y in t["pts"]:
+            xs.append(x)
+            ys.append(y)
+    for a in net_arcs:
+        for x, y in arc_polyline(a["cx"], a["cy"], a["r"], a["sa"], a["ea"]):
+            xs.append(x)
+            ys.append(y)
+    for v in net_vias:
+        xs.append(v["x"])
+        ys.append(v["y"])
+    for reg in net_regions:
+        for x, y in reg["pts"]:
+            xs.append(x)
+            ys.append(y)
+    for p in net_pads:
+        b = p["g"].bounds
+        xs.extend([b[0], b[2]])
+        ys.extend([b[1], b[3]])
+
+    if not xs:
+        if outline:
+            xs = [p[0] for p in outline]
+            ys = [p[1] for p in outline]
+        else:
+            xs, ys = [-5.0, 5.0], [-5.0, 5.0]
+
+    span = max(max(xs) - min(xs), max(ys) - min(ys), 2.0)
+    margin = max(0.8, 0.14 * span)
+    x0, x1 = min(xs) - margin, max(xs) + margin
+    y0, y1 = min(ys) - margin, max(ys) + margin
+    sc = min((tw - 18) / max(0.5, x1 - x0), (th - hdr - 16) / max(0.5, y1 - y0))
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+
+    def to_px(x: float, y: float) -> tuple[float, float]:
+        return (tw / 2.0 + (x - cx) * sc, hdr + (th - hdr) / 2.0 - (y - cy) * sc)
+
+    # 1. Board outline & cutouts (dimmed context)
+    if len(outline) >= 3:
+        ol_px = [to_px(p[0], p[1]) for p in outline]
+        dr.polygon(ol_px, outline=(42, 52, 68))
+    for cut in cutouts:
+        if len(cut) >= 3:
+            c_px = [to_px(p[0], p[1]) for p in cut]
+            dr.polygon(c_px, fill=(10, 12, 18), outline=(72, 82, 98))
+
+    # 2. Dim background pads & bright target-net pads
+    for p in all_pads:
+        b = p["g"].bounds
+        if b[2] < x0 or b[0] > x1 or b[3] < y0 or b[1] > y1:
+            continue
+        p0 = to_px(b[0], b[3])
+        p1 = to_px(b[2], b[1])
+        is_target = p["net"] == net
+        fill_c = (245, 245, 165) if is_target else (34, 42, 54)
+        out_c = (255, 255, 255) if is_target else (48, 56, 70)
+        dr.rectangle([p0[0], p0[1], p1[0], p1[1]], fill=fill_c, outline=out_c)
+
+    # 3. Very dim context tracks for other nets
+    for t in all_tracks:
+        if t["net"] == net or len(t["pts"]) < 2:
+            continue
+        txs = [pt[0] for pt in t["pts"]]
+        tys = [pt[1] for pt in t["pts"]]
+        if max(txs) < x0 or min(txs) > x1 or max(tys) < y0 or min(tys) > y1:
+            continue
+        ppx = [to_px(x, y) for x, y in t["pts"]]
+        dr.line(ppx, fill=(28, 33, 44), width=1)
+
+    layer_idx_map = {lay: i for i, lay in enumerate(layer_order)}
+    lays_used: set[str] = set()
+
+    # 4. Highlighted target-net regions
+    for reg in net_regions:
+        lay = reg["layer"]
+        lays_used.add(lay)
+        col = _layer_color(lay, layer_idx_map.get(lay, 0))
+        dim_fill = (col[0] // 2, col[1] // 2, col[2] // 2)
+        if len(reg["pts"]) >= 3:
+            r_px = [to_px(x, y) for x, y in reg["pts"]]
+            dr.polygon(r_px, fill=dim_fill, outline=col)
+
+    # 5. Highlighted target-net tracks
+    tot_len = 0.0
+    for t in net_tracks:
+        lay = t["layer"]
+        lays_used.add(lay)
+        col = _layer_color(lay, layer_idx_map.get(lay, 0))
+        pw = max(3, int(round(t["w"] * sc)))
+        ppx = [to_px(x, y) for x, y in t["pts"]]
+        if len(ppx) >= 2:
+            tot_len += LineString(t["pts"]).length
+            dr.line(ppx, fill=col, width=pw, joint="curve")
+            r_cap = pw / 2.0
+            for px, py in ppx:
+                dr.ellipse([px - r_cap, py - r_cap, px + r_cap, py + r_cap], fill=col)
+
+    # 6. Highlighted target-net arcs
+    for a in net_arcs:
+        lay = a["layer"]
+        lays_used.add(lay)
+        col = _layer_color(lay, layer_idx_map.get(lay, 0))
+        pw = max(3, int(round(a["w"] * sc)))
+        apts = arc_polyline(a["cx"], a["cy"], a["r"], a["sa"], a["ea"])
+        if len(apts) >= 2:
+            tot_len += LineString(apts).length
+            ppx = [to_px(x, y) for x, y in apts]
+            dr.line(ppx, fill=col, width=pw, joint="curve")
+
+    # 7. Highlighted target-net vias
+    for v in net_vias:
+        vx, vy = to_px(v["x"], v["y"])
+        vr = max(3.5, v["d"] * sc / 2.0)
+        hr = max(1.5, v["h"] * sc / 2.0)
+        dr.ellipse([vx - vr, vy - vr, vx + vr, vy + vr], fill=(240, 240, 245), outline=(255, 255, 255))
+        dr.ellipse([vx - hr, vy - hr, vx + hr, vy + hr], fill=(20, 22, 30))
+
+    # 8. Pad labels (for readable net counts)
+    if len(net_pads) <= 14:
+        for p in net_pads:
+            px, py = to_px(p["c"][0], p["c"][1])
+            dr.text((px + 4, py - 8), p["id"], fill=(255, 255, 210))
+
+    # 9. Defect markers (red = HIGH, amber = MED)
+    hi = [f for f in net_findings if f["severity"] == "HIGH"]
+    md = [f for f in net_findings if f["severity"] == "MED"]
+    for f in md:
+        fx, fy = to_px(f["x"], f["y"])
+        dr.ellipse([fx - 10, fy - 10, fx + 10, fy + 10], outline=(255, 190, 40), width=2)
+    for f in hi:
+        fx, fy = to_px(f["x"], f["y"])
+        dr.ellipse([fx - 13, fy - 13, fx + 13, fy + 13], outline=(255, 45, 45), width=2)
+
+    # 10. Header bar & border
+    hdr_bg = (68, 22, 26) if hi else ((58, 44, 18) if md else (24, 30, 42))
+    dr.rectangle([0, 0, tw, hdr], fill=hdr_bg)
+    dr.line([(0, hdr), (tw, hdr)], fill=(60, 72, 92), width=1)
+    lay_s = ",".join(
+        sorted(lays_used, key=lambda l: layer_idx_map.get(l, 999))
+    )
+    flag_s = f" [H:{len(hi)} M:{len(md)}]" if (hi or md) else ""
+    label = f"#{idx:03d} {net} | {len(net_pads)}p {tot_len:.1f}mm {len(net_vias)}v [{lay_s}]{flag_s}"
+    dr.text((6, max(4, (hdr - 12) // 2)), label, fill=(255, 245, 245) if hi else (235, 242, 255))
+    dr.rectangle([0, 0, tw - 1, th - 1], outline=(70, 82, 102), width=1)
+    return img
+
+
+def render_net_montage(
+    board: dict[str, Any],
+    route: dict[str, Any] | None,
+    out_dir: str | Path,
+    *,
+    nets: list[str] | None = None,
+    skip_nets: set[str] | None = None,
+    cols: int = 4,
+    rows: int = 3,
+    tile_px: int = 360,
+    placements: dict[str, Any] | None = None,
+    findings: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Render per-net single-highlight montage contact sheets as PNG files.
+
+    Returns the list of written PNG file paths (strings).
+    """
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    layer_order = board_layers(board)
+    all_pads = effective_pad_geoms(board, placements)
+    all_tracks, all_vias, all_arcs, all_regions = iter_merged_primitives(board, route)
+
+    net_tracks: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_arcs: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_vias: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_regions: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_pads: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+
+    for t in all_tracks:
+        if t["net"]:
+            net_tracks[t["net"]].append(t)
+    for a in all_arcs:
+        if a["net"]:
+            net_arcs[a["net"]].append(a)
+    for v in all_vias:
+        if v["net"]:
+            net_vias[v["net"]].append(v)
+    for r in all_regions:
+        if r["net"]:
+            net_regions[r["net"]].append(r)
+    for p in all_pads:
+        if p["net"]:
+            net_pads[p["net"]].append(p)
+
+    if nets is not None:
+        skip = set(skip_nets or set())
+        target_nets = [n for n in nets if n and n not in skip]
+    else:
+        skip = {"GND"} if skip_nets is None else set(skip_nets)
+        candidates = (
+            {n for n, ps in net_pads.items() if len(ps) >= 2}
+            | set(net_tracks.keys())
+            | set(net_arcs.keys())
+            | set(net_vias.keys())
+            | set(net_regions.keys())
+        )
+        target_nets = sorted(n for n in candidates if n and n not in skip)
+
+    if not target_nets:
+        return []
+
+    f_by_net: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    if findings:
+        for f in findings:
+            f_by_net[str(f.get("net", ""))].append(f)
+
+    outline = [(float(p[0]), float(p[1])) for p in board.get("outline", [])]
+    cutouts = [
+        [(float(p[0]), float(p[1])) for p in c]
+        for c in board.get("cutouts", [])
+    ]
+
+    cols = max(1, int(cols))
+    rows = max(1, int(rows))
+    per_sheet = cols * rows
+    banner_h = 28
+    written: list[str] = []
+    total_sheets = (len(target_nets) + per_sheet - 1) // per_sheet
+
+    for s_idx in range(0, len(target_nets), per_sheet):
+        batch = target_nets[s_idx : s_idx + per_sheet]
+        sheet_num = s_idx // per_sheet + 1
+        actual_rows = min(rows, (len(batch) + cols - 1) // cols)
+        actual_cols = min(cols, len(batch)) if actual_rows == 1 else cols
+
+        sheet = Image.new(
+            "RGB",
+            (actual_cols * tile_px, actual_rows * tile_px + banner_h),
+            (10, 12, 18),
+        )
+        sdr = ImageDraw.Draw(sheet)
+        banner = (
+            f"NET HIGHLIGHT MONTAGE  Sheet {sheet_num:02d}/{total_sheets:02d}  "
+            f"(#{s_idx + 1:03d}..#{s_idx + len(batch):03d} of {len(target_nets)})  |  "
+            f"TOP=Red  L3=Green  L4=Yellow  L5=Magenta  L6=Orange  BOT=Cyan"
+        )
+        sdr.text((10, 7), banner, fill=(235, 240, 255))
+
+        for k, net in enumerate(batch):
+            num = s_idx + k + 1
+            tile = _render_single_tile(
+                num,
+                net,
+                tile_px=tile_px,
+                outline=outline,
+                cutouts=cutouts,
+                all_pads=all_pads,
+                all_tracks=all_tracks,
+                net_tracks=net_tracks[net],
+                net_arcs=net_arcs[net],
+                net_vias=net_vias[net],
+                net_regions=net_regions[net],
+                net_pads=net_pads[net],
+                net_findings=f_by_net[net],
+                layer_order=layer_order,
+            )
+            r_idx, c_idx = divmod(k, actual_cols)
+            sheet.paste(tile, (c_idx * tile_px, banner_h + r_idx * tile_px))
+
+        fp = out_path / f"net_montage_{sheet_num:02d}.png"
+        sheet.save(fp, format="PNG")
+        written.append(str(fp))
+
+    return written

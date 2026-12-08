@@ -1,112 +1,148 @@
-# pcb-design：给 AI 编程助手用的完整 PCB 硬件设计技能
+# pcb-agent-kit
 
-[中文](#中文) · [English](#english)
+**Full-stack AI PCB engineering toolkit: unified `pcb-design` agent skill + offline `pcbtwin` digital twin & hand-craftsmanship CLI + patched Altium Designer 26 MCP + EasyEDA Pro & KiCad MCPs + LCSC 3D STEP fitter.**
 
-## 中文
+**面向 AI Coding Agent（Claude Code / Codex / Antigravity）的全栈硬件 PCB 设计套件**：集成了统一脱敏的 `pcb-design` 工程方法论技能、离线数字孪生与手画工艺 CLI（`pcbtwin`）、最新热修版 **Altium Designer 26 MCP**、**嘉立创 EDA Pro MCP**、**KiCad 10.99 源码补丁与阶段门 MCP** 以及 **立创 3D STEP 自动拟合 MCP**。
 
-这是一份给 AI 编程助手（Claude Code、Codex、Antigravity 等支持 Agent Skills 的工具）用的**唯一完整 PCB 硬件设计技能**。它让 AI 像资深硬件工程师那样工作：先弄清电路用途、芯片手册与电气/机械约束，再做层预算与分区布局，再逐束参数化手画布线、实心铜皮精修与逐网显微镜级视觉复核，而不是"连上了、DRC 为 0 就算完成"。
-
-覆盖从需求、选型、原理图、器件库治理、布局、数字孪生协同布线（`pcbtwin`）、实心铜皮工艺、逐网复核、机电 3D/减震/CNC 到整板签核和制造交付的全过程。不绑定芯片、板型、电脑路径或 EDA 软件，统一整合了 **Altium Designer、KiCad（阶段门与警告账本）、嘉立创 EDA Pro（EasyEDA Pro）与离线数字孪生** 的实战做法和避坑清单。
-
-### 里面有什么
-
-| 目录 | 内容 |
-|---|---|
-| `SKILL.md` | 总入口：核心硬规则（单脑写铜禁按层切片、禁自动寻路出交付铜、实心 `Region` 电源换层与 `C1` 渐变、逐步写入回读、逐网看图、GND 默认归用户……）与按任务路由表 |
-| `references/` | 全流程工程方法与跨 EDA 落地指南：全项目十阶段工作流、原理图与网表排雷、布局与真 3D 实体/减震防撞、布线与实心铜皮、十年工程师根因治理、六级证据分层与多板签核、传感器方向核对、**历史演进脉络与全量踩坑档案（`history-and-pitfalls.md`）**，以及 **`eda-altium.md` / `eda-pcbtwin.md` / `eda-kicad.md` / `eda-easyeda-pro.md`** 四大平台避坑手册 |
-| `playbook/` | 实证经验手册：S0–S12 流程、电路识别、**22 张电路卡片**（MCU、降压、LDO、USB、以太网、CAN/485、晶振、板对板/细间距扇出、**高压隔离、旋变解码、差分线缆驱动**……）、布局 / 走线（含 `RT-17`~`RT-19`）/ 并排线 / 层与过孔（含 `LV-14`~`LV-16`）模式表、**31 条反例清单（`AP-01`~`AP-31`）** 与读板学习记录 |
-| `scripts/` | 辅助检查脚本：阶段清单、布局检查、走线风格筛查、网表 / 走线差异对比、复查记录对账（只做线索，合格与否靠看图） |
-| `templates/` | 项目档案和阶段清单模板 |
-| `agents/` | Codex 界面配置 |
-
-经验手册里每条经验带编号（如 `BUS-03`、`RT-17`、`LV-14`、`AP-24`、`C-HV-01`），写明条件、做法、理由、例外、证据和状态（用户硬规则 / 已确认 / 候选）。证据来自多代真实板卡：作者自己设计并打样/实飞的板（已匿名为"板A、板B……"）、质量好的公开板与开源广场下载的板，按可信度分级计数。
-
-### 安装
-
-把整个目录放到你的 AI 工具的技能目录里，目录名用 `pcb-design`（多端共用建议只留一份实体，其余用软链指向同一目录避免重复）：
-
-```bash
-# Claude Code（实体源）
-git clone https://github.com/LuweiLiao/pcb-design-skill.git ~/.claude/skills/pcb-design
-
-# Codex（或软链到 ~/.claude/skills/pcb-design）
-git clone https://github.com/LuweiLiao/pcb-design-skill.git ~/.codex/skills/pcb-design
-
-# Antigravity（或软链到 ~/.claude/skills/pcb-design）
-git clone https://github.com/LuweiLiao/pcb-design-skill.git ~/.gemini/config/skills/pcb-design
-```
-
-装好后，对话里提到原理图审查、PCB 布局、数字孪生布线、Altium/KiCad/EasyEDA 操作或发板前签核时会自动启用；也可以直接说"用 pcb-design 技能……"。
-
-检查脚本需要 Python 3.10+，自带测试：
-
-```bash
-cd ~/.claude/skills/pcb-design
-python -m pytest -q scripts
-```
-
-### 使用时要知道的
-
-- 正文是中文。AI 用别的语言回答时同样能读。
-- 本技能给的是方法和经验，不是某块板的参数。线宽、间距、过孔、叠层、工艺都按你当前项目和板厂定；手册里出现的数字是证据，不是默认值。
-- 技能里的硬规则有明确立场：单脑统筹写铜（禁按层切片并行）、禁自动寻路出交付铜皮、逐步写入并回读、GND 默认留给用户（KiCad 第 8 阶段 `gnd_stitch` 或明确授权收官例外）、用户没要求不跑 DRC、"ERC/DRC 0 + 飞线 0 + 脚本 0"都不算完成。不同意的地方可以按你的流程改。
-- AI 做出的设计仍然要由人检查。本技能不保证任何 PCB 的电气、热、EMI、制造或认证结果。
-
-### 许可和致谢
-
-MIT 许可，见 [`LICENSE`](LICENSE)。
-
-本技能从 [daishuge/pcb-skill](https://github.com/daishuge/pcb-skill)（MIT）改编而来，保留其原版权声明；嘉立创 EDA Pro 章节参考了 [zhoushoujianwork/easyeda-agent](https://github.com/zhoushoujianwork/easyeda-agent)（MIT）。其他参考资料见 [`references/sources.md`](references/sources.md)，各自保留原许可。
-
-欢迎提 issue 和 PR：发现某条经验不对、缺了某类电路的卡片、或者有好板子可以作为证据，都可以补进来。
+> **No component libraries bundled / 不绑定任何器件库**：器件封装与原理图库由用户按自身习惯选用或自行绘制；本仓库提供的是从原理图审核、布局规划、逐束手画布线、实心铜皮与圆弧工艺到无损回写与制造验收的完整工具链与方法论。
 
 ---
 
-## English
+## Supported EDA Priority / EDA 适配优先级
 
-**pcb-design** is a unified, all-in-one **PCB hardware engineering skill** for AI coding agents (Claude Code, Codex, Antigravity, and other Agent Skills-compatible tools). It guides the agent to work like a senior hardware engineer: verify datasheets, circuits and constraints first, establish layer budgets and floorplans, route bundles parametrically by hand with solid copper transitions, and judge results visually net-by-net — never mistaking "connected and DRC = 0" for "done".
+| Priority | EDA Platform | Included in `pcb-agent-kit` | Best For |
+|---|---|---|---|
+| **#1 Primary（首选）** | **Altium Designer 26** | Complete patched `eda-agent` v0.7.1 MCP (`mcps/altium/`) + AD26 crash/API hotfixes + background no-focus capture + multi-instance PID guard + `pcbtwin` offline `.PcbDoc` digital twin & incremental sync | 6–10 layer high-density BGA flight controllers, high-voltage power boards, production multi-board systems |
+| **#2 Secondary（次选）** | **EasyEDA Pro（嘉立创 EDA 专业版）** | Timeout-hardened Node.js MCP bridge (`mcps/easyeda/mcp/`, up to 600 s, `easyeda_launch`, full CLI & background DRC) + installer for `LuweiLiao/easyeda-agent` | 2–6 layer boards, rapid prototyping, JLCPCB/LCSC native workflows |
+| **#3 Tertiary（备选）** | **KiCad 10.99** | Self-contained 41-tool 10-stage gated MCP (`mcps/kicad/kicad_mcp/`) + 7 C++ source patches (`RouteTracks` PNS & diff-pair API, `MoveFootprints`, Agent Flow panel) | Open-source cross-platform PCB workflows and strict stage-gated engineering verification |
+| **Universal 3D** | **LCSC / STEP 3D** | `mcps/lcsc-3d/` — queries LCSC 3D STEP models and mathematically aligns them to your footprint pads (`z = 0`, `residual_mm` verification) | Any EDA (Altium / KiCad / EasyEDA) |
 
-It spans requirements, part selection, schematic & netlist audit, library hygiene, placement, 3D/mechanical clearance, digital-twin interactive routing (`pcbtwin`), solid-region power craft, multi-board sign-off and manufacturing hand-off. It unifies practical guides and pitfall playbooks for **Altium Designer, KiCad (stage gates & warning ledger), EasyEDA Pro, and offline digital twins** inside one single skill with zero duplication.
+---
 
-### Contents
+## Repository Architecture / 仓库结构
 
-| Path | What it is |
-|---|---|
-| `SKILL.md` | Entry point: core hard rules (single-brain copper routing, no grid auto-router copper, solid `Region` power transitions + `C1` tapers, small writes with readback, net-by-net visual review, GND reserved for the user by default, …) and task routing table |
-| `references/` | Methods & cross-EDA guides: 10-stage workflow, schematic/netlist audit, placement & true-3D/vibration/CNC clearance, routing & solid copper craft, root-cause review, 6-tier evidence & multi-board sign-off, sensor orientation check, **evolution timeline & full pitfall archive (`history-and-pitfalls.md`)**, plus **`eda-altium.md` / `eda-pcbtwin.md` / `eda-kicad.md` / `eda-easyeda-pro.md`** |
-| `playbook/` | Evidence-backed handbook: S0–S12 flow, circuit recognition, **22 circuit cards** (MCU, buck, LDO, USB, Ethernet, CAN/485, crystal, B2B/fine-pitch fan-out, **high-voltage isolation, resolver decoding, RS-422 differential cable drivers**, …), placement / routing (`RT-01`–`RT-19`) / parallel-bus / layer-and-via (`LV-01`–`LV-16`) tables, **31 anti-patterns (`AP-01`–`AP-31`)**, and board-reading records |
-| `scripts/` | Helper checks: stage checklist, placement check, routing-style screening, netlist / routing diff, review-record reconciliation (hints only; pass/fail is decided visually) |
-| `templates/` | Project profile and stage checklist templates |
-| `agents/` | Codex UI config |
-
-Every handbook entry carries an ID (e.g. `BUS-03`, `RT-17`, `LV-14`, `AP-24`, `C-HV-01`) with condition, action, reason, exceptions, evidence and status (user hard rule / confirmed / candidate). Evidence comes from real fabricated boards (anonymised as "板A, 板B, …"), quality public designs, and open-hardware boards, weighted by credibility.
-
-### Install
-
-Clone into your agent's skills directory as `pcb-design` (if using multiple clients, keep one canonical copy and symlink the others to avoid duplicates):
-
-```bash
-# Claude Code (canonical source)
-git clone https://github.com/LuweiLiao/pcb-design-skill.git ~/.claude/skills/pcb-design
-
-# Codex (or symlink to ~/.claude/skills/pcb-design)
-git clone https://github.com/LuweiLiao/pcb-design-skill.git ~/.codex/skills/pcb-design
-
-# Antigravity (or symlink to ~/.claude/skills/pcb-design)
-git clone https://github.com/LuweiLiao/pcb-design-skill.git ~/.gemini/config/skills/pcb-design
+```text
+pcb-agent-kit/
+├── install.ps1                        # One-click Windows setup (venv + pcbtwin + MCPs + Skill symlinks)
+├── pyproject.toml                     # Python package & `pcbtwin` CLI entry point
+├── skills/
+│   └── pcb-design/                    # Single canonical AI PCB skill (SKILL.md, references/, playbook/, scripts/)
+├── pcbtwin/                           # Offline PCB digital twin & hand-craftsmanship CLI
+│   ├── cli.py                         # Unified CLI: parse / serve / pt / check / padfix / arcify / finalize / region / taper / audit / gnd-solve / hv-check / body-check / sync
+│   ├── core/                          # Offline OLE .PcbDoc parser (Pads/Tracks/Vias/Arcs/Regions/Cutouts), board builder, web server, pt CLI
+│   ├── web/                           # Dark-theme interactive Web review workbench (SSE + 4-stage sign-off + 3D preview)
+│   ├── craft/                         # padfix, concentric arcify, zone finalize, solid Region + C1 tangent taper, opt-in multi-layer GND island solver
+│   ├── checks/                        # Per-net highlight montage, 45° Y/T acid-trap & geometry defect scanner, IEC 60664-1 creepage around milled slots, 3D body collision
+│   └── sync/                          # Bidirectional Altium sync (freezes manual AD edits, plans atomic writeback, verifies diff=(0,0) readback)
+├── mcps/
+│   ├── altium/                        # [#1] Patched eda-agent 0.7.1 + AD26 DelphiScript fixes + bg launcher & headless crash recovery
+│   ├── easyeda/                       # [#2] Timeout-hardened EasyEDA Pro MCP bridge + CLI installer
+│   ├── kicad/                         # [#3] 10-stage gated KiCad MCP + tools + 7 KiCad 10.99 C++ patches
+│   └── lcsc-3d/                       # [3D] LCSC STEP search, download, and pad-based rigid alignment MCP
+├── docs/                              # Platform setup guides & 8-layer BGA production workflow
+└── tests/                             # Automated tests for pcbtwin core/craft/checks/sync & repo hygiene
 ```
 
-The helper scripts require Python 3.10+ and include unit tests:
+---
 
-```bash
-cd ~/.claude/skills/pcb-design
-python -m pytest -q scripts
+## Quick Start (Windows) / 快速上手
+
+### 1. Clone and Run One-Click Installer
+
+```powershell
+git clone https://github.com/LuweiLiao/pcb-agent-kit.git
+cd pcb-agent-kit
+
+# Primary recommended setup: Altium Designer 26 + pcbtwin + LCSC 3D + unified pcb-design skill
+.\install.ps1 -Platform altium
+
+# Or install all three EDA backends (Altium + EasyEDA Pro + KiCad) and link into Claude / Codex / Antigravity:
+.\install.ps1 -Platform all -Clients claude,codex,antigravity
 ```
 
-### License and credits
+The installer:
+1. Creates `.venv` and installs `pcbtwin` (`python -m pcbtwin` / `pcbtwin` CLI).
+2. Installs the selected MCP servers (`mcps/altium`, `mcps/easyeda`, `mcps/kicad`, `mcps/lcsc-3d`).
+3. Symlinks (or NTFS-junctions) `skills/pcb-design` into `~/.claude/skills/pcb-design`, `~/.codex/skills/pcb-design`, and `~/.gemini/config/skills/pcb-design` so all AI clients share **one canonical skill with zero duplication**.
+4. Generates `mcp-config.generated.json` ready to merge into your AI client configuration.
 
-MIT, see [`LICENSE`](LICENSE).
+### 2. Platform Setup Guides
 
-Adapted from [daishuge/pcb-skill](https://github.com/daishuge/pcb-skill) (MIT); the EasyEDA Pro guide references [zhoushoujianwork/easyeda-agent](https://github.com/zhoushoujianwork/easyeda-agent) (MIT). Other references are listed in [`references/sources.md`](references/sources.md) and keep their own licenses.
+- **#1 Altium Designer 26 (Recommended)**: [docs/setup-altium.md](docs/setup-altium.md)
+- **#2 EasyEDA Pro**: [docs/setup-easyeda.md](docs/setup-easyeda.md)
+- **#3 KiCad 10.99**: [docs/setup-kicad.md](docs/setup-kicad.md)
+- **End-to-End 8-Layer BGA Flight-Controller SOP**: [docs/workflow-flight-controller.md](docs/workflow-flight-controller.md)
 
-Issues and PRs are welcome.
+---
+
+## `pcbtwin` Unified CLI Reference
+
+```bash
+# 1. Offline .PcbDoc -> board.json (reads Pads/Tracks/Vias/Arcs/Regions/Cutouts & stackup without touching Altium)
+pcbtwin parse path/to/board.PcbDoc board.json
+
+# 2. Launch interactive dark-theme Web digital twin review server
+pcbtwin serve path/to/board_dir --port 8796
+
+# 3. Connectivity & ratsnest check (honors component placement overrides)
+pcbtwin check board.json scenario.json
+
+# 4. Craftsmanship derivation pipeline (orthogonal pad exit -> concentric native arcs -> BGA zone widening)
+pcbtwin padfix   board.json scenario.json -o scenario_pf.json
+pcbtwin arcify   board.json scenario_pf.json -o scenario_arc.json
+pcbtwin finalize board.json scenario_arc.json --zones zones.json -o scenario_final.json
+
+# 5. Solid Region power transitions & C1 tangent width tapers (eliminates nibbling vias & width bulges)
+pcbtwin region --net +3V3 --layers TOP L6 --pt-a 1.0,2.0 --pt-b 1.0,2.6 --pad-half 0.18
+pcbtwin taper  --net +3V3 --layer TOP --p1 0,0 --w1 0.50 --p2 0.8,0 --w2 0.20
+
+# 6. Microscope-grade audits (45° Y/T acid traps, V-spikes, nibbling vias, width bulges, per-net highlight montages)
+pcbtwin audit board.json scenario_final.json --montage-dir ./net_montages
+
+# 7. High-voltage IEC 60664-1 creepage (around milled board slots) & true 3D body collision checks
+pcbtwin hv-check   board.json scenario_final.json --hv-config hv_nets.json --grade basic
+pcbtwin body-check board.json --bodies-dir ./fp_bodies --clearance 0.254
+
+# 8. Multi-layer GND pour simulation & opt-in island stitching solver (GND is protected by default!)
+pcbtwin gnd-solve board.json scenario_final.json --sim-only
+pcbtwin gnd-solve board.json scenario_final.json --authorize-gnd -o scenario_gnd.json
+
+# 9. Bidirectional Altium sync (freeze manual user AD edits, plan atomic writeback, verify diff=(0,0) readback)
+pcbtwin sync detect-overrides baseline_board.json live_board.json -o overrides.json
+pcbtwin sync plan             live_board.json scenario_final.json --overrides overrides.json -o writeback_plan.json
+pcbtwin sync verify           scenario_final.json readback_board.json
+```
+
+---
+
+## Core Engineering Methodology (`skills/pcb-design/`)
+
+Built from hundreds of real board iterations across 2-to-10 layer designs:
+
+- **Zero Autorouter Copper**: Manual bundle-by-bundle parameterized scripting in the offline digital twin; never deliver A\*/Freerouting/grid-autorouter spaghetti.
+- **Visual Inspection > DRC=0**: Passing DRC/ERC never guarantees electrical or craftsmanship quality — inspect every net via per-net highlight montages and fresh-context visual red-pen review.
+- **Solid Copper & Smooth Transitions**: Replace awkward via-nibbling or coarse multi-stub power drops with centered VIPPO + dual-layer aligned solid `Region` copper and `C1`-tangent width tapers.
+- **Golden GND Boundary**: Leave GND copper to the board owner by default; only unlock multi-layer GND boolean pour simulation and zero-island stitching via explicit `--authorize-gnd`.
+- **Safe Altium Operations**: Background focus-free capture, PID-guarded multi-instance isolation, offline OLE parsing, and readback `diff = (0, 0)` verification after atomic writeback.
+
+---
+
+## Running Tests / 运行测试
+
+```powershell
+# Run pcbtwin core, craft, audit/safety/sync, hygiene, and skill script tests
+pytest -q
+
+# Optionally run the patched Altium MCP unit tests
+pytest -q mcps/altium/tests
+```
+
+---
+
+## License & Third-Party Attribution
+
+- Root repository, `skills/pcb-design/`, `pcbtwin/`, `mcps/kicad/kicad_mcp/`, and `mcps/lcsc-3d/` are released under the **MIT License** ([LICENSE](LICENSE)).
+- `mcps/altium/` is a patched distribution of [`salitronic/eda-agent`](https://github.com/salitronic/eda-agent) v0.7.1 under **Apache License 2.0** ([mcps/altium/LICENSE](mcps/altium/LICENSE), [mcps/altium/MODIFICATIONS.md](mcps/altium/MODIFICATIONS.md)).
+- `mcps/easyeda/mcp/` is adapted from [`zhoushoujianwork/easyeda-agent`](https://github.com/zhoushoujianwork/easyeda-agent) / [`LuweiLiao/easyeda-agent`](https://github.com/LuweiLiao/easyeda-agent) under **MIT License**.
+- `mcps/kicad/kicad-src-patches/` targets KiCad under **GPL-3.0-or-later**.
+- See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for complete legal attribution.

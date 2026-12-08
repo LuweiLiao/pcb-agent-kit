@@ -1,0 +1,630 @@
+"""Unified command-line interface for pcbtwin (digital twin, craft, audit, safety, GND, sync)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _load_json(path: str | Path) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _save_json(path: str | Path, payload: Any, *, compact: bool = False) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    if compact:
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    else:
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _parse_xy(raw: str) -> tuple[float, float]:
+    parts = [s.strip() for s in raw.split(",")]
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(f"Expected 'x,y' coordinate pair, got {raw!r}")
+    return (float(parts[0]), float(parts[1]))
+
+
+def _unwrap_scenario(data: dict) -> tuple[dict, dict | None, bool]:
+    """Return (route_dict, placements_or_none, was_wrapped_scenario)."""
+    if "route" in data and isinstance(data["route"], dict):
+        return data["route"], data.get("placements"), True
+    return data, data.get("placements"), False
+
+
+def _rewrap_scenario(orig: dict, new_route: dict, was_wrapped: bool) -> dict:
+    if was_wrapped:
+        out = dict(orig)
+        out["route"] = new_route
+        return out
+    return new_route
+
+
+def _cmd_parse(args: argparse.Namespace) -> int:
+    from pcbtwin.core import build_board
+
+    out = build_board.build(args.pcbdoc)
+    _save_json(args.output, out, compact=True)
+    s = out["stats"]
+    print(
+        json.dumps(
+            {
+                "output": str(Path(args.output).resolve()),
+                "comps": len(out["comps"]),
+                "pads": sum(len(c["pads"]) for c in out["comps"].values()),
+                "nets": len(out["nets"]),
+                "tracks": len(out["tracks"]),
+                "arcs": len(out.get("arcs", [])),
+                "vias": len(out["vias"]),
+                "regions": len(out["regions"]),
+                "cutouts": len(out.get("cutouts", [])),
+                "layers": out["layers"],
+                "origin_mil": out["origin_mil"],
+                "stray_pads": s.get("stray_pads", 0),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    srv_py = Path(__file__).resolve().parent / "core" / "server.py"
+    cmd = [sys.executable, str(srv_py), args.board_dir]
+    if args.port:
+        cmd += ["--port", str(args.port)]
+    return subprocess.call(cmd)
+
+
+def _cmd_pt(args: argparse.Namespace) -> int:
+    pt_py = Path(__file__).resolve().parent / "core" / "pt.py"
+    return subprocess.call([sys.executable, str(pt_py), *args.pt_args])
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    from pcbtwin.core import route_check
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario) if args.scenario else {}
+    route, placements, _ = _unwrap_scenario(scen)
+    ck = route_check.check(board, route, placements=placements)
+    out = {
+        "summary": ck["summary"],
+        "open_signal_rats": len(ck["rats"]),
+        "open_gnd_rats": len(ck["rats_gnd"]),
+        "sec": ck["sec"],
+    }
+    if args.output:
+        _save_json(args.output, ck)
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def _cmd_padfix(args: argparse.Namespace) -> int:
+    from pcbtwin.craft import padfix_route
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario)
+    route, placements, wrapped = _unwrap_scenario(scen)
+    new_route, stats = padfix_route(
+        board,
+        route,
+        placements=placements,
+        min_clearance_mm=args.min_clearance,
+        min_aspect=args.min_aspect,
+        stub_margin_mm=args.stub_margin,
+    )
+    _save_json(args.output, _rewrap_scenario(scen, new_route, wrapped))
+    print(json.dumps(stats, ensure_ascii=False))
+    return 0
+
+
+def _cmd_arcify(args: argparse.Namespace) -> int:
+    from pcbtwin.craft import arcify_route
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario)
+    route, placements, wrapped = _unwrap_scenario(scen)
+    new_route, stats = arcify_route(
+        board,
+        route,
+        placements=placements,
+        min_clearance_mm=args.min_clearance,
+        max_radius_mm=args.max_radius,
+        min_radius_mm=args.min_radius,
+        pad_margin_mm=args.pad_margin,
+        via_margin_mm=args.via_margin,
+    )
+    _save_json(args.output, _rewrap_scenario(scen, new_route, wrapped))
+    print(json.dumps(stats, ensure_ascii=False))
+    return 0
+
+
+def _cmd_finalize(args: argparse.Namespace) -> int:
+    from pcbtwin.craft import finalize_route
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario)
+    route, _, wrapped = _unwrap_scenario(scen)
+    zones = _load_json(args.zones) if args.zones else None
+    new_route, stats = finalize_route(
+        board,
+        route,
+        zones=zones,
+        default_min_width_mm=args.default_width,
+        inner_width_mm=args.inner_width,
+        pad_escape_mm=args.pad_escape,
+        min_clearance_mm=args.min_clearance,
+    )
+    _save_json(args.output, _rewrap_scenario(scen, new_route, wrapped))
+    print(json.dumps(stats, ensure_ascii=False))
+    return 0
+
+
+def _cmd_region(args: argparse.Namespace) -> int:
+    from pcbtwin.craft import make_multi_pad_region, make_via_pair_region
+
+    if args.centers:
+        regs = [
+            make_multi_pad_region(
+                args.net,
+                lay,
+                args.centers,
+                pad_half_mm=args.pad_half,
+                chamfer_mm=args.chamfer,
+            )
+            for lay in args.layers
+        ]
+    else:
+        if args.pt_a is None or args.pt_b is None:
+            raise SystemExit("Provide either --pt-a and --pt-b, or --centers x1,y1 ...")
+        regs = make_via_pair_region(
+            args.net,
+            args.pt_a,
+            args.pt_b,
+            args.layers,
+            pad_half_mm=args.pad_half,
+            chamfer_mm=args.chamfer,
+        )
+    if args.output:
+        _save_json(args.output, regs)
+    print(json.dumps(regs, ensure_ascii=False))
+    return 0
+
+
+def _cmd_taper(args: argparse.Namespace) -> int:
+    from pcbtwin.craft import make_c1_taper_region
+
+    reg = make_c1_taper_region(
+        args.net,
+        args.layer,
+        args.p1,
+        args.w1,
+        args.p2,
+        args.w2,
+        n_arc=args.n_arc,
+    )
+    if args.output:
+        _save_json(args.output, reg)
+    print(json.dumps(reg, ensure_ascii=False))
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import render_net_montage, scan_craft_defects
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario)
+    route, placements, _ = _unwrap_scenario(scen)
+    skip = set(args.skip_nets) if args.skip_nets else None
+    report = scan_craft_defects(
+        board,
+        route,
+        skip_nets=skip,
+        placements=placements,
+        bulge_ratio=args.bulge_ratio,
+        short_seg_mm=args.short_seg,
+    )
+    if args.montage_dir:
+        pages = render_net_montage(
+            board,
+            route,
+            args.montage_dir,
+            skip_nets=skip,
+            cols=args.cols,
+            rows=args.rows,
+            tile_px=args.tile_px,
+            placements=placements,
+            findings=report["findings"],
+        )
+        report["montage_pages"] = pages
+    if args.output:
+        _save_json(args.output, report)
+    print(
+        json.dumps(
+            {
+                "total": report["total"],
+                "summary": report["summary"],
+                "montage_pages": len(report.get("montage_pages", [])),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _cmd_hv_check(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import check_hv_isolation
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario) if args.scenario else {}
+    route, placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
+    cfg = _load_json(args.hv_config)
+    if isinstance(cfg, dict) and "hv_nets" in cfg:
+        hv_nets = cfg["hv_nets"]
+        lv_nets = set(cfg["lv_nets"]) if cfg.get("lv_nets") else None
+        slots = cfg.get("slots")
+    else:
+        hv_nets = cfg
+        lv_nets = None
+        slots = None
+    res = check_hv_isolation(
+        board,
+        route,
+        hv_nets=hv_nets,
+        lv_nets=lv_nets,
+        grade=args.grade,
+        slots=slots,
+        placements=placements,
+        pollution_degree=args.pollution_degree,
+        material_group=args.material_group,
+    )
+    if args.output:
+        _save_json(args.output, res)
+    print(
+        json.dumps(
+            {
+                "ok": res["ok"],
+                "min_creepage_mm": res.get("min_creepage_mm"),
+                "min_clearance_mm": res.get("min_clearance_mm"),
+                "violations": len(res.get("violations", [])),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if res["ok"] else 2
+
+
+def _cmd_body_check(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import check_body_collisions, load_body_polygons
+
+    board = _load_json(args.board)
+    placements = None
+    if args.scenario:
+        _, placements, _ = _unwrap_scenario(_load_json(args.scenario))
+    body_db = load_body_polygons(args.bodies_dir)
+    res = check_body_collisions(
+        board,
+        body_db,
+        placements=placements,
+        clearance_mm=args.clearance,
+        exclude_refs=set(args.exclude) if args.exclude else None,
+    )
+    if args.output:
+        _save_json(args.output, res)
+    print(
+        json.dumps(
+            {
+                "ok": res["ok"],
+                "checked_comps": res["checked_comps"],
+                "collisions": len(res["collisions"]),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if res["ok"] else 2
+
+
+def _cmd_gnd_solve(args: argparse.Namespace) -> int:
+    from pcbtwin.craft import simulate_gnd_pours, solve_gnd_islands
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario)
+    route, placements, wrapped = _unwrap_scenario(scen)
+    layers = args.layers if args.layers else None
+
+    if args.sim_only:
+        sim = simulate_gnd_pours(
+            board,
+            route,
+            gnd_net=args.gnd_net,
+            layers=layers,
+            clearance_mm=args.clearance,
+            placements=placements,
+        )
+        summary = {
+            "gnd_net": args.gnd_net,
+            "connected_components": sim.get("connected_components"),
+            "island_count": len(sim.get("islands", [])),
+            "unconnected_pads": len(sim.get("unconnected_pads", [])),
+        }
+        if args.output:
+            _save_json(args.output, summary)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+
+    new_route, report = solve_gnd_islands(
+        board,
+        route,
+        authorize_gnd=args.authorize_gnd,
+        gnd_net=args.gnd_net,
+        via_d=args.via_d,
+        via_h=args.via_h,
+        min_clearance_mm=args.clearance,
+        grid_step_mm=args.grid_step,
+        layers=layers,
+        placements=placements,
+    )
+    if args.output:
+        _save_json(args.output, _rewrap_scenario(scen, new_route, wrapped))
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    from pcbtwin.sync import detect_user_overrides, plan_writeback, verify_readback
+
+    if args.sync_cmd == "detect-overrides":
+        base = _load_json(args.baseline)
+        live = _load_json(args.live)
+        skip = set(args.skip_nets) if args.skip_nets else None
+        manifest = detect_user_overrides(base, live, skip_nets=skip, tol_mm=args.tol)
+        if args.output:
+            _save_json(args.output, manifest)
+        print(
+            json.dumps(
+                {
+                    "frozen_nets": manifest["frozen_nets"],
+                    "user_added": len(manifest.get("user_added", [])),
+                    "user_deleted": len(manifest.get("user_deleted", [])),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if args.sync_cmd == "plan":
+        live = _load_json(args.live)
+        scen = _load_json(args.scenario)
+        route, _, _ = _unwrap_scenario(scen)
+        overrides = _load_json(args.overrides) if args.overrides else None
+        plan = plan_writeback(
+            live,
+            route,
+            overrides=overrides,
+            protect_gnd=not args.no_protect_gnd,
+            authorize_gnd=args.authorize_gnd,
+            tol_mm=args.tol,
+        )
+        if args.output:
+            _save_json(args.output, plan)
+        print(
+            json.dumps(
+                {
+                    "add_tracks": len(plan["add_tracks"]),
+                    "del_tracks": len(plan["del_tracks"]),
+                    "add_vias": len(plan["add_vias"]),
+                    "del_vias": len(plan["del_vias"]),
+                    "add_arcs": len(plan["add_arcs"]),
+                    "del_arcs": len(plan["del_arcs"]),
+                    "add_regions": len(plan["add_regions"]),
+                    "del_regions": len(plan["del_regions"]),
+                    "skipped_frozen_nets": plan["skipped_frozen_nets"],
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if args.sync_cmd == "verify":
+        scen = _load_json(args.scenario)
+        route, _, _ = _unwrap_scenario(scen)
+        rb = _load_json(args.readback)
+        nets = set(args.nets) if args.nets else None
+        res = verify_readback(route, rb, nets=nets, tol_mm=args.tol)
+        if args.output:
+            _save_json(args.output, res)
+        print(json.dumps({"ok": res["ok"], "diff": list(res["diff"])}, ensure_ascii=False))
+        return 0 if res["ok"] else 2
+
+    raise SystemExit(f"Unknown sync command: {args.sync_cmd}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="pcbtwin",
+        description="Offline PCB digital twin, interactive review, craft derivation, audit, and Altium sync CLI.",
+    )
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    # parse
+    p_parse = sub.add_parser("parse", help="Offline parse Altium .PcbDoc into board.json")
+    p_parse.add_argument("pcbdoc", help="Input .PcbDoc file")
+    p_parse.add_argument("output", help="Output board.json path")
+    p_parse.set_defaults(func=_cmd_parse)
+
+    # serve
+    p_serve = sub.add_parser("serve", help="Start interactive dark-theme Web digital twin workbench")
+    p_serve.add_argument("board_dir", help="Board directory containing board.json")
+    p_serve.add_argument("--port", type=int, default=8796, help="HTTP port (default: 8796)")
+    p_serve.set_defaults(func=_cmd_serve)
+
+    # pt
+    p_pt = sub.add_parser("pt", help="Pass arguments through to interactive pt CLI")
+    p_pt.add_argument("pt_args", nargs=argparse.REMAINDER)
+    p_pt.set_defaults(func=_cmd_pt)
+
+    # check
+    p_chk = sub.add_parser("check", help="Check net connectivity and ratsnest")
+    p_chk.add_argument("board", help="board.json path")
+    p_chk.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
+    p_chk.add_argument("-o", "--output", default="", help="Optional full JSON report output")
+    p_chk.set_defaults(func=_cmd_check)
+
+    # padfix
+    p_pf = sub.add_parser("padfix", help="Ensure perpendicular SMD pad exits")
+    p_pf.add_argument("board", help="board.json path")
+    p_pf.add_argument("scenario", help="scenario.json / route.json path")
+    p_pf.add_argument("-o", "--output", required=True, help="Output JSON path")
+    p_pf.add_argument("--min-clearance", type=float, default=0.10)
+    p_pf.add_argument("--min-aspect", type=float, default=1.15)
+    p_pf.add_argument("--stub-margin", type=float, default=0.05)
+    p_pf.set_defaults(func=_cmd_padfix)
+
+    # arcify
+    p_arc = sub.add_parser("arcify", help="Convert parallel corners into concentric native circular arcs")
+    p_arc.add_argument("board", help="board.json path")
+    p_arc.add_argument("scenario", help="scenario.json / route.json path")
+    p_arc.add_argument("-o", "--output", required=True, help="Output JSON path")
+    p_arc.add_argument("--min-clearance", type=float, default=0.10)
+    p_arc.add_argument("--max-radius", type=float, default=3.0)
+    p_arc.add_argument("--min-radius", type=float, default=0.15)
+    p_arc.add_argument("--pad-margin", type=float, default=0.12)
+    p_arc.add_argument("--via-margin", type=float, default=0.12)
+    p_arc.set_defaults(func=_cmd_arcify)
+
+    # finalize
+    p_fin = sub.add_parser("finalize", help="Split tracks at fine-pitch/BGA zone borders and widen outside")
+    p_fin.add_argument("board", help="board.json path")
+    p_fin.add_argument("scenario", help="scenario.json / route.json path")
+    p_fin.add_argument("-o", "--output", required=True, help="Output JSON path")
+    p_fin.add_argument("--zones", default="", help="Optional JSON file listing fine-pitch zones")
+    p_fin.add_argument("--default-width", type=float, default=0.1016)
+    p_fin.add_argument("--inner-width", type=float, default=0.090)
+    p_fin.add_argument("--pad-escape", type=float, default=0.35)
+    p_fin.add_argument("--min-clearance", type=float, default=0.10)
+    p_fin.set_defaults(func=_cmd_finalize)
+
+    # region
+    p_reg = sub.add_parser("region", help="Generate chamfered solid copper Region for via pairs or multi-pad drops")
+    p_reg.add_argument("--net", required=True)
+    p_reg.add_argument("--layers", nargs="+", required=True)
+    p_reg.add_argument("--pt-a", type=_parse_xy, default=None)
+    p_reg.add_argument("--pt-b", type=_parse_xy, default=None)
+    p_reg.add_argument("--centers", nargs="+", type=_parse_xy, default=None)
+    p_reg.add_argument("--pad-half", type=float, default=0.18)
+    p_reg.add_argument("--chamfer", type=float, default=0.06)
+    p_reg.add_argument("-o", "--output", default="")
+    p_reg.set_defaults(func=_cmd_region)
+
+    # taper
+    p_tap = sub.add_parser("taper", help="Generate C1-smooth tangent width-transition solid Region")
+    p_tap.add_argument("--net", required=True)
+    p_tap.add_argument("--layer", required=True)
+    p_tap.add_argument("--p1", type=_parse_xy, required=True)
+    p_tap.add_argument("--w1", type=float, required=True)
+    p_tap.add_argument("--p2", type=_parse_xy, required=True)
+    p_tap.add_argument("--w2", type=float, required=True)
+    p_tap.add_argument("--n-arc", type=int, default=8)
+    p_tap.add_argument("-o", "--output", default="")
+    p_tap.set_defaults(func=_cmd_taper)
+
+    # audit
+    p_aud = sub.add_parser("audit", help="Scan craftsmanship defects and optionally render per-net highlight montages")
+    p_aud.add_argument("board", help="board.json path")
+    p_aud.add_argument("scenario", help="scenario.json / route.json path")
+    p_aud.add_argument("--montage-dir", default="", help="Optional directory to write per-net PNG contact sheets")
+    p_aud.add_argument("--skip-nets", nargs="*", default=["GND"])
+    p_aud.add_argument("--bulge-ratio", type=float, default=1.6)
+    p_aud.add_argument("--short-seg", type=float, default=0.25)
+    p_aud.add_argument("--cols", type=int, default=4)
+    p_aud.add_argument("--rows", type=int, default=3)
+    p_aud.add_argument("--tile-px", type=int, default=360)
+    p_aud.add_argument("-o", "--output", default="")
+    p_aud.set_defaults(func=_cmd_audit)
+
+    # hv-check
+    p_hv = sub.add_parser("hv-check", help="Check IEC 60664-1 high-voltage creepage (around milled slots) and clearance")
+    p_hv.add_argument("board", help="board.json path")
+    p_hv.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
+    p_hv.add_argument("--hv-config", required=True, help="JSON mapping HV net names to voltages (or {hv_nets, lv_nets, slots})")
+    p_hv.add_argument("--grade", choices=["basic", "reinforced"], default="basic")
+    p_hv.add_argument("--pollution-degree", type=int, default=2)
+    p_hv.add_argument("--material-group", default="IIIa")
+    p_hv.add_argument("-o", "--output", default="")
+    p_hv.set_defaults(func=_cmd_hv_check)
+
+    # body-check
+    p_b3d = sub.add_parser("body-check", help="Check true 3D component body overhang collisions")
+    p_b3d.add_argument("board", help="board.json path")
+    p_b3d.add_argument("--bodies-dir", required=True, help="Directory of footprint 3D body JSON files")
+    p_b3d.add_argument("--scenario", default="", help="Optional scenario.json containing placement overrides")
+    p_b3d.add_argument("--clearance", type=float, default=0.254)
+    p_b3d.add_argument("--exclude", nargs="*", default=[])
+    p_b3d.add_argument("-o", "--output", default="")
+    p_b3d.set_defaults(func=_cmd_body_check)
+
+    # gnd-solve
+    p_gnd = sub.add_parser("gnd-solve", help="Simulate multi-layer GND pours and optionally solve islands (--authorize-gnd)")
+    p_gnd.add_argument("board", help="board.json path")
+    p_gnd.add_argument("scenario", help="scenario.json / route.json path")
+    p_gnd.add_argument("--sim-only", action="store_true", help="Only simulate pours & report islands without modifying copper")
+    p_gnd.add_argument("--authorize-gnd", action="store_true", help="Explicitly unlock GND via/bridge synthesis (owner opt-in)")
+    p_gnd.add_argument("--gnd-net", default="GND")
+    p_gnd.add_argument("--layers", nargs="*", default=None)
+    p_gnd.add_argument("--via-d", type=float, default=0.35)
+    p_gnd.add_argument("--via-h", type=float, default=0.20)
+    p_gnd.add_argument("--clearance", type=float, default=0.126)
+    p_gnd.add_argument("--grid-step", type=float, default=0.05)
+    p_gnd.add_argument("-o", "--output", default="")
+    p_gnd.set_defaults(func=_cmd_gnd_solve)
+
+    # sync
+    p_sync = sub.add_parser("sync", help="Bidirectional Altium sync: detect-overrides / plan / verify")
+    s_sub = p_sync.add_subparsers(dest="sync_cmd", required=True)
+
+    s_det = s_sub.add_parser("detect-overrides", help="Detect manual user AD edits to freeze")
+    s_det.add_argument("baseline", help="Baseline board.json")
+    s_det.add_argument("live", help="Live readback board.json")
+    s_det.add_argument("--skip-nets", nargs="*", default=[])
+    s_det.add_argument("--tol", type=float, default=0.005)
+    s_det.add_argument("-o", "--output", default="")
+    s_det.set_defaults(func=_cmd_sync)
+
+    s_plan = s_sub.add_parser("plan", help="Plan minimal atomic Altium writeback (respecting frozen nets & GND guard)")
+    s_plan.add_argument("live", help="Live board.json")
+    s_plan.add_argument("scenario", help="Target scenario.json / route.json")
+    s_plan.add_argument("--overrides", default="", help="Optional overrides.json manifest")
+    s_plan.add_argument("--authorize-gnd", action="store_true")
+    s_plan.add_argument("--no-protect-gnd", action="store_true")
+    s_plan.add_argument("--tol", type=float, default=0.005)
+    s_plan.add_argument("-o", "--output", default="")
+    s_plan.set_defaults(func=_cmd_sync)
+
+    s_ver = s_sub.add_parser("verify", help="Verify post-writeback readback diff == (0, 0)")
+    s_ver.add_argument("scenario", help="Expected scenario.json / route.json")
+    s_ver.add_argument("readback", help="Post-writeback board.json")
+    s_ver.add_argument("--nets", nargs="*", default=[])
+    s_ver.add_argument("--tol", type=float, default=0.01)
+    s_ver.add_argument("-o", "--output", default="")
+    s_ver.set_defaults(func=_cmd_sync)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
