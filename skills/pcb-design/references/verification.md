@@ -104,3 +104,21 @@ GND 走线和过孔由用户处理时，单独列为“待用户布线和打孔�
 - 用户在 EDA 里的手改都保留了（写前回读比对过）。
 - 没有别的 EDA 实例开着同一工程准备存盘。
 - 工程、库、子模块指针都提交推送；托管平台的单文件 / 仓库容量限制提前查清，大文件（3D CAD、EDA 历史备份）另行安排。
+
+---
+
+## 可选多物理场仿真验证（SPICE / EM & PDN / 热仿真）`[状态：候选 · 待实板验证]`
+
+> **说明**：下列仿真路线均与具体画板软件（Altium / 嘉立创 EDA Pro / KiCad）解耦，定位为**待实板闭环验证的候选流程**。仅在项目存在明确模拟环路、高速射频/电源完整性或高热密度风险时按需启用；仿真结果必须标明边界条件与模型假设，绝不替代 L6 上电实测。
+
+1. **SPICE 电路级验证（电源环路 / 模拟滤波 / 运放 / 上电时序）**
+   - **交互看波形 / 原理图局部快速验证**：优先用嘉立创 EDA Pro 内置官方 **NGspice 插件**（`eext-simulation-with-ngspice`，本地 WASM 引擎零配置，支持 DC / AC / 瞬态、XSPICE 数字时序、蒙特卡洛良率与 Worst-Case 分析，兼容 LTspice / PSpice / HSPICE 网表）。
+   - **AI 批量扫参 / 自动优化器件值**：导出标准 SPICE 网表（AD / 嘉立创 / KiCad 通用），由本机命令行 **NGspice / LTspice** 批量跑扫参与指标提取。
+   - **边界**：仅适用于具备未加密 SPICE 模型的模拟、功率与无源子电路；MCU 内核、加密 PSpice 模型与复杂数字外设不强行硬仿。
+2. **电磁仿真（EM / S 参数 / 高速过孔回流 / 天线）与 PDN 直流压降（IR-Drop）**
+   - 统一导出标准 **Gerber / ODB++** 与叠层参数，对接 **MATLAB RF PCB / Antenna Toolbox**（通过 `matlab-read-pcb-layout` 导入版图 → `matlab-analyze-em` 跑 MoM/FEM 全波 S 参数与场分布、`matlab-analyze-pcb-pdn` 跑电源层直流 IR-Drop 与电流密度热点、`matlab-model-via` 评估高速换层过孔与回流地孔）。
+   - AD 与嘉立创导出的制板文件共用同一套流程，不依赖 EDA 内置简化计算器。
+3. **PCB 热仿真与整机散热**
+   - **快速定位铜皮焦耳热瓶颈**：先用 `matlab-analyze-pcb-pdn` 提取大电流铜皮电流密度与直流功率损耗热点，叠加 IPC-2152 载流温升核算。
+   - **严谨 3D 整机热仿真（含铝壳、导热硅胶垫、对流与环境温度）**：导出精确 PCBA 3D STEP 与叠层热导参数，送入 **Ansys Icepak / SolidWorks Flow Simulation / FloTHERM / COMSOL**（或使用 MATLAB PDE Toolbox 做简化多层板热传导求解）。
+

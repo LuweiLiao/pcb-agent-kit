@@ -44,7 +44,7 @@ PCB 在布局、布线过程中不断变化。每一步都从**当前板上的�
 | 布线前分配层和电源区域；布线卡住、判断是否回退；资深复核 | [按资深工程师的方式治理](references/root-cause.md)（必读） |
 | 按电路性质确定不同重点 | [电路类型与适用条件](references/circuit-types.md) |
 | 学习参考设计或已有板 | [从参考设计学习](references/reference-learning.md) |
-| 检查、六级证据分层、保存后核对、多板收尾签核与制造交付 | [验证与交付](references/verification.md) |
+| 检查、六级证据分层、保存后核对、多板收尾签核、制造交付与可选多物理场仿真（SPICE/EM/PDN/热仿真·待验证） | [验证与交付](references/verification.md) |
 | 板上有 IMU / 磁力计等有方向的器件，要配现成固件 | [传感器方向核对](references/sensor-orientation.md)（必读） |
 | 实际操作 EDA、后台不抢焦点与工具边界 | [EDA 工具使用](references/eda-tools.md) |
 | **数字孪生网页选线搭档（`/pcb-twin-route`）与逐束手画/圆弧/增量同步管线** | [数字孪生协同布线（pcbtwin）](references/eda-pcbtwin.md) |
