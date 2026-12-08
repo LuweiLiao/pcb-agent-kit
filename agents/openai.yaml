@@ -1,6 +1,6 @@
 interface:
   display_name: "PCB 设计"
-  short_description: "通用硬件工程方法：需求、原理图、布局、布线、逐网复核与制造交付，按实际电路和工具工作"
+  short_description: "唯一完整 PCB 硬件工程总技能：原理图、布局、数字孪生/AD/KiCad/EasyEDA 布线、实心铜皮工艺、逐网复核与制造交付"
   default_prompt: "使用 $pcb-design，按当前项目的电路、机械、工艺和任务范围完成设计、修改或审查，给出实际依据、检查结果和待办。"
 policy:
   allow_implicit_invocation: true
