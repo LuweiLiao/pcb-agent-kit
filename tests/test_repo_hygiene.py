@@ -149,8 +149,6 @@ def test_zero_broken_relative_markdown_links():
         # Skip upstream eda-agent internal docs (not authored by us)
         if rel.startswith("mcps/altium/") and rel not in ("mcps/altium/MODIFICATIONS.md",):
             continue
-        if rel.startswith("mcps/easyeda/mcp/"):
-            continue
         text = p.read_text(encoding="utf-8", errors="replace")
         # Strip fenced code blocks
         cleaned = re.sub(r"```[\s\S]*?```", "", text)

@@ -1,8 +1,8 @@
 # pcb-agent-kit
 
-**Full-stack AI PCB engineering toolkit: unified `pcb-design` agent skill + offline `pcbtwin` digital twin & hand-craftsmanship CLI + patched Altium Designer 26 MCP + EasyEDA Pro & KiCad MCPs + LCSC 3D STEP fitter.**
+**Full-stack AI PCB engineering toolkit: unified `pcb-design` agent skill + offline `pcbtwin` digital twin & hand-craftsmanship CLI + patched Altium Designer 26 MCP + native EasyEDA Pro built-in CLI tooling + KiCad 10.99 MCP & patches + LCSC 3D STEP fitter.**
 
-**面向 AI Coding Agent（Claude Code / Codex / Antigravity）的全栈硬件 PCB 设计套件**：集成了统一脱敏的 `pcb-design` 工程方法论技能、离线数字孪生与手画工艺 CLI（`pcbtwin`）、最新热修版 **Altium Designer 26 MCP**、**嘉立创 EDA Pro MCP**、**KiCad 10.99 源码补丁与阶段门 MCP** 以及 **立创 3D STEP 自动拟合 MCP**。
+**面向 AI Coding Agent（Claude Code / Codex / Antigravity）的全栈硬件 PCB 设计套件**：集成了统一脱敏的 `pcb-design` 工程方法论技能、离线数字孪生与手画工艺 CLI（`pcbtwin`）、最新热修版 **Altium Designer 26 MCP**、**嘉立创 EDA Pro 原生内置 CLI 零依赖接入**、**KiCad 10.99 源码补丁与阶段门 MCP** 以及 **立创 3D STEP 自动拟合 MCP**。
 
 > **No component libraries bundled / 不绑定任何器件库**：器件封装与原理图库由用户按自身习惯选用或自行绘制；本仓库提供的是从原理图审核、布局规划、逐束手画布线、实心铜皮与圆弧工艺到无损回写与制造验收的完整工具链与方法论。
 
@@ -13,7 +13,7 @@
 | Priority | EDA Platform | Included in `pcb-agent-kit` | Best For |
 |---|---|---|---|
 | **#1 Primary（首选）** | **Altium Designer 26** | Complete patched `eda-agent` v0.7.1 MCP (`mcps/altium/`) + AD26 crash/API hotfixes + background no-focus capture + multi-instance PID guard + `pcbtwin` offline `.PcbDoc` digital twin & incremental sync | 6–10 layer high-density BGA flight controllers, high-voltage power boards, production multi-board systems |
-| **#2 Secondary（次选）** | **EasyEDA Pro（嘉立创 EDA 专业版）** | Timeout-hardened Node.js MCP bridge (`mcps/easyeda/mcp/`, up to 600 s, `easyeda_launch`, full CLI & background DRC) + installer for `LuweiLiao/easyeda-agent` | 2–6 layer boards, rapid prototyping, JLCPCB/LCSC native workflows |
+| **#2 Secondary（次选）** | **EasyEDA Pro（嘉立创 EDA 专业版）** | **Zero-MCP native built-in CLI** (`lceda-pro` / `easyeda-pro`, v4.1.70+, recommended v4.1.118+): cross-platform detector (`mcps/easyeda/`) + Source API wait barriers & PowerShell pitfall rules in `skills/pcb-design` | 2–6 layer boards, rapid prototyping, JLCPCB/LCSC native workflows |
 | **#3 Tertiary（备选）** | **KiCad 10.99** | Self-contained 41-tool 10-stage gated MCP (`mcps/kicad/kicad_mcp/`) + 7 C++ source patches (`RouteTracks` PNS & diff-pair API, `MoveFootprints`, Agent Flow panel) | Open-source cross-platform PCB workflows and strict stage-gated engineering verification |
 | **Universal 3D** | **LCSC / STEP 3D** | `mcps/lcsc-3d/` — queries LCSC 3D STEP models and mathematically aligns them to your footprint pads (`z = 0`, `residual_mm` verification) | Any EDA (Altium / KiCad / EasyEDA) |
 
@@ -36,7 +36,7 @@ pcb-agent-kit/
 │   └── sync/                          # Bidirectional Altium sync (freezes manual AD edits, plans atomic writeback, verifies diff=(0,0) readback)
 ├── mcps/
 │   ├── altium/                        # [#1] Patched eda-agent 0.7.1 + AD26 DelphiScript fixes + bg launcher & headless crash recovery
-│   ├── easyeda/                       # [#2] Timeout-hardened EasyEDA Pro MCP bridge + CLI installer
+│   ├── easyeda/                       # [#2] Cross-platform native EasyEDA Pro CLI detector (lceda-pro / easyeda-pro, zero MCP)
 │   ├── kicad/                         # [#3] 10-stage gated KiCad MCP + tools + 7 KiCad 10.99 C++ patches
 │   └── lcsc-3d/                       # [3D] LCSC STEP search, download, and pad-based rigid alignment MCP
 ├── docs/                              # Platform setup guides & 8-layer BGA production workflow
@@ -141,8 +141,7 @@ pytest -q mcps/altium/tests
 
 ## License & Third-Party Attribution
 
-- Root repository, `skills/pcb-design/`, `pcbtwin/`, `mcps/kicad/kicad_mcp/`, and `mcps/lcsc-3d/` are released under the **MIT License** ([LICENSE](LICENSE)).
+- Root repository, `skills/pcb-design/`, `pcbtwin/`, `mcps/easyeda/`, `mcps/kicad/kicad_mcp/`, and `mcps/lcsc-3d/` are released under the **MIT License** ([LICENSE](LICENSE)).
 - `mcps/altium/` is a patched distribution of [`salitronic/eda-agent`](https://github.com/salitronic/eda-agent) v0.7.1 under **Apache License 2.0** ([mcps/altium/LICENSE](mcps/altium/LICENSE), [mcps/altium/MODIFICATIONS.md](mcps/altium/MODIFICATIONS.md)).
-- `mcps/easyeda/mcp/` is adapted from [`zhoushoujianwork/easyeda-agent`](https://github.com/zhoushoujianwork/easyeda-agent) / [`LuweiLiao/easyeda-agent`](https://github.com/LuweiLiao/easyeda-agent) under **MIT License**.
 - `mcps/kicad/kicad-src-patches/` targets KiCad under **GPL-3.0-or-later**.
 - See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for complete legal attribution.

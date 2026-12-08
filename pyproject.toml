@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pcb-agent-kit"
 version = "1.0.0"
-description = "Full-stack AI PCB engineering kit: unified pcb-design skill, offline pcbtwin digital twin & hand-craftsmanship CLI, patched Altium Designer 26 MCP, EasyEDA Pro & KiCad MCPs, and LCSC 3D STEP fitter."
+description = "Full-stack AI PCB engineering kit: unified pcb-design skill, offline pcbtwin digital twin & hand-craftsmanship CLI, patched Altium Designer 26 MCP, native EasyEDA Pro CLI tooling, KiCad 10.99 MCP/patches, and LCSC 3D STEP fitter."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

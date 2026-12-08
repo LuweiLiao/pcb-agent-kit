@@ -93,16 +93,21 @@ if ($Platform -eq "altium" -or $Platform -eq "all") {
 }
 
 if ($Platform -eq "easyeda" -or $Platform -eq "all") {
-    Write-Host "`n[EasyEDA #2] Installing EasyEDA Pro MCP bridge..." -ForegroundColor Green
-    & (Join-Path $RepoRoot "mcps\easyeda\install-easyeda.ps1")
-    $EasyBin = Join-Path $env:LOCALAPPDATA "pcb-agent-kit\easyeda-agent\bin\easyeda.exe"
-    $McpServers["easyeda-agent"] = [ordered]@{
-        command = "node"
-        args    = @((Join-Path $RepoRoot "mcps\easyeda\mcp\src\server.mjs"))
-        env     = [ordered]@{
-            EASYEDA_BIN = $EasyBin
+    Write-Host "`n[EasyEDA #2] Checking built-in EasyEDA Pro / JLCEDA Pro CLI (zero MCP required)..." -ForegroundColor Green
+    $DetectScript = Join-Path $RepoRoot "mcps\easyeda\detect-easyeda-cli.ps1"
+    $DetectJson = & $DetectScript | Out-String
+    Write-Host $DetectJson.Trim()
+    try {
+        $DetectObj = $DetectJson | ConvertFrom-Json
+        if (-not $DetectObj.ok) {
+            Write-Warning "EasyEDA Pro desktop client (>= v4.1.70, recommended v4.1.118+) not found. Install from https://lceda.cn/page/download or https://easyeda.com/page/download."
+        } elseif ($DetectObj.installations[0].upgrade_advised) {
+            Write-Warning "EasyEDA Pro $($DetectObj.installations[0].version) detected; upgrading to v4.1.118+ is recommended for full Source API & consistency wait barriers."
         }
+    } catch {
+        Write-Warning "Could not parse EasyEDA CLI detection output."
     }
+    Write-Host "  EasyEDA Pro drives directly via built-in CLI (no external MCP server needed)." -ForegroundColor Cyan
 }
 
 if ($Platform -eq "kicad" -or $Platform -eq "all") {

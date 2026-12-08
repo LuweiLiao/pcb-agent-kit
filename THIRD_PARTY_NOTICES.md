@@ -9,11 +9,10 @@
 - **License**: Apache License, Version 2.0 (see [`mcps/altium/LICENSE`](mcps/altium/LICENSE) and [`mcps/altium/NOTICE`](mcps/altium/NOTICE))
 - **Modifications**: Patched for Altium Designer 26 stability, background focus-free capture/zoom, multi-instance PID guard, and `PcbLibByPath`. All modifications are documented in [`mcps/altium/MODIFICATIONS.md`](mcps/altium/MODIFICATIONS.md) pursuant to Apache-2.0 Section 4(b).
 
-## 2. `mcps/easyeda/mcp/` — `easyeda-agent` MCP Bridge (MIT License)
+## 2. `mcps/easyeda/` — Native EasyEDA Pro CLI Detector (MIT License)
 
-- **Upstream**: [`zhoushoujianwork/easyeda-agent`](https://github.com/zhoushoujianwork/easyeda-agent) and fork [`LuweiLiao/easyeda-agent`](https://github.com/LuweiLiao/easyeda-agent)
-- **License**: MIT License
-- **Modifications**: Added `easyeda_launch`, full CLI bridge, extended 600 s timeout support, and background DRC execution.
+- Self-authored cross-platform read-only detector scripts (`detect-easyeda-cli.ps1` / `.sh`) targeting EasyEDA Pro's official built-in desktop CLI (`lceda-pro` / `easyeda-pro`, v4.1.70+).
+- Workflow documentation references official [`easyeda/easyeda-cli-skill`](https://github.com/easyeda/easyeda-cli-skill) (Apache-2.0) and, for legacy v4.1.60 fallback only, [`zhoushoujianwork/easyeda-agent`](https://github.com/zhoushoujianwork/easyeda-agent) / [`LuweiLiao/easyeda-agent`](https://github.com/LuweiLiao/easyeda-agent) (MIT).
 
 ## 3. `mcps/kicad/kicad-src-patches/` — KiCad C++ Source Patches (GPL-3.0-or-later)
 

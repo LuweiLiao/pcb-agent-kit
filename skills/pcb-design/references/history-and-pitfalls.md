@@ -105,7 +105,7 @@
 |---|---|---|
 | **`altium` / `altium-core` MCP** + **`pcbtwin`** | **主力生产体系**（AD26 建库/原理图/读规则/终盘原子写回与 DRC + 离线孪生逐束手画与网页审签） | 详见 [eda-altium.md](eda-altium.md) 与 [eda-pcbtwin.md](eda-pcbtwin.md)；双实例物理隔离，严禁抢焦点 |
 | **`kicad-pcb` MCP**（KiCad 10.99 定制 PNS） | **KiCad 阶段门与警告账本硬执法**（新板布线、30 ms PNS 试布、3 秒 `gnd_stitch` 地孔与 `fab.sh`） | 详见 [eda-kicad.md](eda-kicad.md)；单 Agent 串行写板，GND 第 8 阶段由工具批打 |
-| **`easyeda-agent` MCP / CLI** | **嘉立创 EDA Pro V4 维护与中小板全流程**（LCSC 选型、原理图、PCB、无头 Gerber 与大 STEP） | 详见 [eda-easyeda-pro.md](eda-easyeda-pro.md)；必验布尔 `saved:true → reload → readback` |
+| **嘉立创 EDA Pro 原生 CLI**（`lceda-pro` / `easyeda-pro` V4.1.70+，零 MCP） | **嘉立创 EDA Pro 维护与中小板全流程**（内置 `open`/`session`/`invoke`/`doc`/Source API/导出，无需外部桥接） | 详见 [eda-easyeda-pro.md](eda-easyeda-pro.md)；推荐 V4.1.118+，严守双等待屏障与 PowerShell 输出捕获避坑；V4.1.60 旧版可退回 `easyeda-agent` |
 | **`lcsc-3d` MCP** | 立创 C 料号 3D STEP 检索、下载与**按焊盘编号自动拟合对齐** | 输出封装坐标系 mm STEP，`(0,0,0)` 直挂 AD；`warnings` 非空时人工核 Pin 1 |
 | **`solidworks` MCP** + `solidworks-usage` Skill | 铝壳/树脂壳、减震配重、PCBA 3D 干涉、浅刻字与激光打标 DXF | 严控文档数防低内存崩溃；单件加工额外补跑射线薄壁与倒扣/铣刀扫掠 |
 | **`matlab` MCP** + `matlab-*-pcb-*` Skills | 射频微带/差分阻抗、过孔回流、PDN 直流 IR-Drop 与天线 EM 仿真 | 专职数值/电磁仿真，不替代高密数字板交互几何布线 |

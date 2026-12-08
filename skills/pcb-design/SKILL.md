@@ -1,6 +1,6 @@
 ---
 name: pcb-design
-description: 唯一完整的 PCB 与硬件工程设计总技能：覆盖需求、选型、原理图、器件库治理、布局、数字孪生协同布线（pcbtwin / /pcb-twin-route）、实心铜皮工艺、逐网复核、机电 3D 减震/CNC 及制造交付。统一支持 Altium Designer、KiCad（kicad-pcb 阶段门与警告账本）、EasyEDA Pro（easyeda-agent）与离线二进制/孪生分析，内置 2026-07~12 全量历史演进脉络、踩坑经验与 150+ 条实证 Playbook 规则。
+description: 唯一完整的 PCB 与硬件工程设计总技能：覆盖需求、选型、原理图、器件库治理、布局、数字孪生协同布线（pcbtwin / /pcb-twin-route）、实心铜皮工艺、逐网复核、机电 3D 减震/CNC 及制造交付。统一支持 Altium Designer、EasyEDA Pro（官方桌面端内置原生 CLI `lceda-pro`/`easyeda-pro`，零 MCP）、KiCad（kicad-pcb 阶段门与警告账本）与离线二进制/孪生分析，内置 2026-07~12 全量历史演进脉络、踩坑经验与 150+ 条实证 Playbook 规则。
 ---
 
 # PCB 设计
@@ -50,7 +50,7 @@ PCB 在布局、布线过程中不断变化。每一步都从**当前板上的�
 | **数字孪生网页选线搭档（`/pcb-twin-route`）与逐束手画/圆弧/增量同步管线** | [数字孪生协同布线（pcbtwin）](references/eda-pcbtwin.md) |
 | **用脚本 / MCP 后台操作 Altium Designer 26 与建库避坑** | [Altium 的做法和坑](references/eda-altium.md) |
 | **用 `kicad-pcb` MCP 在 KiCad 落盘（阶段门、警告账本与地孔）** | [KiCad 阶段门与落地指南](references/eda-kicad.md) |
-| **用 `easyeda-agent` 操作嘉立创 EDA Pro（原理图/PCB/Gerber）** | [嘉立创 EDA Pro 指南与避坑](references/eda-easyeda-pro.md) |
+| **用官方内置 CLI（`lceda-pro`/`easyeda-pro`）驱动嘉立创 EDA Pro** | [嘉立创 EDA Pro 原生 CLI 指南与避坑](references/eda-easyeda-pro.md) |
 | 已有结构化对象清单及逐网记录需要对账 | [可选记录检查工具](references/review-records.md) |
 | 方法出处与外部资料边界 | [来源说明](references/sources.md) |
 | **任何布局布线工作开始前；进入每一步之前** | [经验手册：流程 S0–S12](playbook/00-流程.md)（必读，每步开头列出该读的卡片和模式表） |
