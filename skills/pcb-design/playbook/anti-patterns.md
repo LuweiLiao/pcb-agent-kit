@@ -147,3 +147,13 @@
 - 样子：原理图阻值改 `1kΩ` 但料号仍为 `0Ω`；ECO 后 62 块铺铜变 Shelved 不导通或 `U1_BGA` Room 被删；AD 飞线缓存报 `0 unrouted` 实际整网断开；`Repour All` GND 吞掉同层正电源带。
 - 怎么查：`Value`/`Footprint`/`Supplier Part` 三合一核对；ECO 后查 `PCB:ShelvePolygons` 并改用 `InRegionAbsolute`；连通只认拓扑单岛 + 关重开回读。
 - 来源：10-18/12-03 `板A`、11-09/11-17 `板B`、12-06 `板N`。
+
+### AP-32 原理图风格失范、只看缩略图漏重叠，以及嘉立创云端 Source 导线不落盘
+- 样子：把多模块塞入单张非标大页或“光秃秃芯片 + 满屏悬空短线贴网标”；地符 `90°/180°/270°` 横躺倒插；导线共线合并导致水平网标右偏压节点/撞引脚/撞电阻（`RC-1`）、L/Z 折线生成 `90°` 竖排网标（`RC-2`）、垂直电容属性偏出 `<12 raw` 压蓝色极板（`RC-3`）、运放/IC 默认位号被电源地竖线穿过（`RC-4`）、基础库保留 `6.75pt` 小字（`RC-5`）；嘉立创 ONLINE 云端直接用 `sch_SourcePrimitiveWire.add` / `addNetLabel`，存盘后冷重载导线全部消失。
+- 怎么查：严格按 `references/schematic-style.md` 与 `references/eda-easyeda-pro.md` §1.4 执行云端两阶段落盘 + `pcbtwin sch-easyeda polish-js`；交付前必跑 `pcbtwin sch-audit` 11 项几何碰撞审计清零至 `0 issues`（生成编号红圈总账）并叠加高密区 1:1 局部裁剪目视复核，绝不凭全页缩略图交卷。
+- 来源：用户 12-08 多页原理图红圈返工验收（19 页 229 条碰撞一次性清零至 `0/0`）。
+
+### AP-33 双供电内核 MCU `VDDLDO` 误接 `3.3V` 硬顶，以及多主控缺 `VIO`/冷启隔离
+- 样子：支持内部 LDO + Direct SMPS 的高主频 MCU（POR 上电默认 LDO 与 SMPS 同开）误将 `VDDLDO` 接 `+3V3` 引发上电电源硬顶；多主控共享 CAN 总线使用无真 `VIO` 的普通 5V 收发器，单路 MCU 掉电或故障即通过逻辑脚钳位拉死全总线；紧凑封装（省略 `NRST` 脚）共享一路 3.3V 电源导致单路死机无法硬件救砖；从机 4P CAN 接口电源脚直接连本地 5V 与主机对顶。
+- 怎么查：对照原厂应用笔记与勘误核对 Direct SMPS（`VDDLDO` 短接 `VCORE` + `VLX` RC 吸收 + 满足高速 USB/CAN 精度的高精度晶振）；多主控系统检查每通道独立真 `VIO` 收发器（`VIO` 接本路 `+3V3_Mx`）、独立 LDO（`EN` 引至调试口实现单路冷复位）与从机总线接口电源脚 NC（见 `C-MCU-07`、`C-CAN-06`）。
+- 来源：12-08 8 层双电源核心板定稿与 4 通道双 CAN 功率控制板设计审计。

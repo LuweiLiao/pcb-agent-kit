@@ -28,12 +28,12 @@ pcb-agent-kit/
 ├── skills/
 │   └── pcb-design/                    # Single canonical AI PCB skill (SKILL.md, references/, playbook/, scripts/)
 ├── pcbtwin/                           # Offline PCB digital twin & hand-craftsmanship CLI
-│   ├── cli.py                         # Unified CLI: parse / serve / pt / check / padfix / arcify / finalize / region / taper / audit / gnd-solve / hv-check / body-check / sync
-│   ├── core/                          # Offline OLE .PcbDoc parser (Pads/Tracks/Vias/Arcs/Regions/Cutouts), board builder, web server, pt CLI
+│   ├── cli.py                         # Unified CLI: parse / serve / pt / check / padfix / arcify / finalize / region / taper / audit / gnd-solve / hv-check / body-check / sync / sync-easyeda / sch-audit / sch-easyeda
+│   ├── core/                          # Offline OLE .PcbDoc & EasyEDA Pro (.eprj3/.epro2/.epcb2) parsers, board builder, web server, pt CLI
 │   ├── web/                           # Dark-theme interactive Web review workbench (SSE + 4-stage sign-off + 3D preview)
 │   ├── craft/                         # padfix, concentric arcify, zone finalize, solid Region + C1 tangent taper, opt-in multi-layer GND island solver
-│   ├── checks/                        # Per-net highlight montage, 45° Y/T acid-trap & geometry defect scanner, IEC 60664-1 creepage around milled slots, 3D body collision
-│   └── sync/                          # Bidirectional Altium sync (freezes manual AD edits, plans atomic writeback, verifies diff=(0,0) readback)
+│   ├── checks/                        # Per-net highlight montage, 45° Y/T acid-trap scanner, IEC 60664-1 creepage, 3D body collision, 11-rule schematic collision auditor & red-pen overlays
+│   └── sync/                          # Bidirectional Altium & EasyEDA Pro PCB sync + EasyEDA Pro two-pass schematic engine/polisher/dumper JS generators
 ├── mcps/
 │   ├── altium/                        # [#1] Patched eda-agent 0.7.1 + AD26 DelphiScript fixes + bg launcher & headless crash recovery
 │   ├── easyeda/                       # [#2] Cross-platform native EasyEDA Pro CLI detector (lceda-pro / easyeda-pro, zero MCP)
@@ -117,6 +117,12 @@ pcbtwin sync verify           scenario_final.json readback_board.json
 pcbtwin sync-easyeda patch-epcb main.epcb2 live_board.json scenario_final.json -o main_out.epcb2 --validate
 pcbtwin sync-easyeda plan       live_board.json scenario_final.json --js-out writeback.js
 pcbtwin sync-easyeda verify     scenario_final.json readback_board.json
+
+# 10. Zero-collision schematic workflow (11-rule geometry collision audit + red-pen PNG overlays + EasyEDA Pro polisher/engine JS)
+pcbtwin sch-easyeda engine-js -o sch_engine.js
+pcbtwin sch-easyeda polish-js -o sch_polish.js
+pcbtwin sch-easyeda dump-js   -o sch_dump.js
+pcbtwin sch-audit sch_geom.json -o sch_audit.json --png-dir ./renders/sch --redpen-dir ./renders/audit_redpen
 ```
 
 ---
@@ -125,6 +131,7 @@ pcbtwin sync-easyeda verify     scenario_final.json readback_board.json
 
 Built from hundreds of real board iterations across 2-to-10 layer designs:
 
+- **Modular Zero-Collision Schematics**: Follow [`skills/pcb-design/references/schematic-style.md`](skills/pcb-design/references/schematic-style.md) (standard A4 frames, `#C83232` module boxes, true orthogonal intra-module topology, 100% upright `rot=0` blue GND & Power flags, `RC-1`~`RC-5` clearances) and gate every sheet with `pcbtwin sch-audit` (`0 issues`) + 1:1 visual crop sign-off.
 - **Zero Autorouter Copper**: Manual bundle-by-bundle parameterized scripting in the offline digital twin; never deliver A\*/Freerouting/grid-autorouter spaghetti.
 - **Visual Inspection > DRC=0**: Passing DRC/ERC never guarantees electrical or craftsmanship quality — inspect every net via per-net highlight montages and fresh-context visual red-pen review.
 - **Solid Copper & Smooth Transitions**: Replace awkward via-nibbling or coarse multi-stub power drops with centered VIPPO + dual-layer aligned solid `Region` copper and `C1`-tangent width tapers.

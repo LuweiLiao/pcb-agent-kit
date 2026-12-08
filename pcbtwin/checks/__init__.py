@@ -1,9 +1,10 @@
-"""Generalized PCB digital-twin verification and audit checks.
+"""Generalized PCB & schematic digital-twin verification and audit checks.
 
 Exports:
 - Craftsmanship defect scanner & single-net montage renderer (``net_audit``)
 - High-voltage IPC-2221B / IEC 60664-1 clearance & slot-aware creepage checker (``hv_creepage``)
 - True 3D component body collision checker (``body_3d``)
+- 11-rule schematic geometry collision auditor & red-pen annotator (``sch_audit``)
 """
 from pcbtwin.checks.body_3d import (
     check_body_collisions,
@@ -20,6 +21,12 @@ from pcbtwin.checks.net_audit import (
     render_net_montage,
     scan_craft_defects,
 )
+from pcbtwin.checks.sch_audit import (
+    audit_schematic_geometry,
+    audit_schematic_page,
+    cluster_issues,
+    render_redpen_overlay,
+)
 
 __all__ = [
     "scan_craft_defects",
@@ -31,4 +38,8 @@ __all__ = [
     "load_body_polygons",
     "transform_body_to_board",
     "check_body_collisions",
+    "audit_schematic_page",
+    "audit_schematic_geometry",
+    "cluster_issues",
+    "render_redpen_overlay",
 ]

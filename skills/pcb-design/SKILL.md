@@ -38,6 +38,7 @@ PCB 在布局、布线过程中不断变化。每一步都从**当前板上的�
 | 新板从需求到发板、接手进行中的项目、中途改动退回哪一步 | [全项目阶段工作流](references/project-workflow.md)（必读） |
 | 恢复工程、明确范围、收集条件 | [项目上下文](references/project-context.md) |
 | 需求、选型、原理图、网表防呆及换料 | [电路与原理图](references/schematic.md) |
+| **原理图标准 A4 红框分区风格、竖直净版地符与零重叠红圈门禁** | [原理图绘图风格与零重叠规范](references/schematic-style.md)（画原理图必读） |
 | 布局、整板重排、真 3D 实体防撞与机电减震 | [布局与空间安排](references/placement.md) |
 | 代理摆放/重排一个以上功能组 | [稳定的布局工作流](references/placement-workflow.md)（必读） |
 | 新布线、局部重布、供电、实心铜皮与返回 | [完整网络与布线](references/routing.md) |
@@ -56,7 +57,7 @@ PCB 在布局、布线过程中不断变化。每一步都从**当前板上的�
 | **任何布局布线工作开始前；进入每一步之前** | [经验手册：流程 S0–S12](playbook/00-流程.md)（必读，每步开头列出该读的卡片和模式表） |
 | 认出板上有哪些电路、总线、关键网 | [经验手册：识别](playbook/10-识别.md) → 对应的 `playbook/circuits/` 卡片 |
 | 某种情形该怎么摆、怎么走、哪些线并排、何时换层 | [布局模式](playbook/patterns/布局模式.md)、[走线模式](playbook/patterns/走线模式.md)、[并排线](playbook/patterns/并排线.md)、[层与过孔](playbook/patterns/层与过孔.md) |
-| 每个模块、每个网、整板自检 | [反例清单](playbook/anti-patterns.md)（AP-01 ~ AP-31） |
+| 每个模块、每个网、整板自检 | [反例清单](playbook/anti-patterns.md)（AP-01 ~ AP-33） |
 | 读一块参考板、把经验补进手册 | [读板流程](playbook/learn/README.md) |
 
 ## 经验手册（playbook）

@@ -12,6 +12,11 @@ from pcbtwin.sync.adsync import (
     save_override_manifest,
     verify_readback,
 )
+from pcbtwin.sync.easyeda_sch import (
+    build_sch_dump_js,
+    build_sch_engine_js,
+    build_sch_polish_js,
+)
 from pcbtwin.sync.easyeda_sync import (
     build_invoke_writeback_js,
     build_readback_js,
@@ -35,6 +40,9 @@ __all__ = [
     "verify_readback",
     "AltiumSyncAdapter",
     "MCPToolCaller",
+    "build_sch_dump_js",
+    "build_sch_polish_js",
+    "build_sch_engine_js",
     "build_invoke_writeback_js",
     "build_readback_js",
     "center_arc_to_endpoints",

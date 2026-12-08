@@ -43,15 +43,29 @@ No `mcpServers` entry is needed — AI agents with shell access invoke `lceda-pr
 
 1. **Discover commands at runtime**: Always check `<exe> --help` and `<exe> --search <keyword>` on the installed build rather than relying on memorized flags.
 2. **Progressive `doc` queries only**: Use `doc api --search <kw>` → `--class-name <Class>` → `--method-name <method>` (and `doc format --search` → `--class-name`). Never run bare `doc api` or `doc format`, which dumps hundreds of types into context.
-3. **Await the right Source API barrier**:
-   - After `SCH_Source*` writes, check inner `res.ok`.
-   - Await `SCH_SourceDocument.waitForPersistReady({ projectId })` before reading `.eprj3` files from disk or handing off.
-   - Await `SCH_Document.waitForAllDocsConsistent({ timeoutMs: 60000 })` before netlist, DRC, or screenshot queries.
-   - PCB Source APIs remain alpha — continue using stable `PCB_Primitive*` canvas APIs for PCB edits.
+3. **ONLINE cloud schematic two-pass rule & barriers**:
+   - **Critical ONLINE cloud pitfall (verified on v4.1.126)**: `SCH_SourcePrimitiveWire.add` and `SCH_SourcePrimitiveAttribute.addNetLabel` return `ok: true` but **do NOT persist to cloud on `sch_Document.save()`** (they disappear on fresh reload). On cloud projects, always use the two-pass workflow: **Pass 1** `SCH_SourcePrimitiveComponent.add` (with optional native `Reuse Block` / `Group ID` / `Channel ID` properties) + `setNoConnect` + `updateAttribute` → wait for canvas sync (`waitForAllDocsConsistent`) → **Pass 2** pure Canvas `sch_PrimitiveWire.create(coords, net)` + upright `createNetFlag(..., 0, false)` + `pcbtwin sch-easyeda polish-js` → `save()` → fresh reload audit.
+   - Do not call `sch_PrimitiveComponent.modify()` on `netflag` objects (delete and recreate with `createNetFlag`).
+   - On local `.eprj3` folders, await `SCH_SourceDocument.waitForPersistReady({ projectId })` before reading from disk, and `SCH_Document.waitForAllDocsConsistent({ timeoutMs: 60000 })` before netlist, DRC, or screenshot queries.
+   - PCB Source APIs remain alpha — continue using stable `PCB_Primitive*` canvas APIs or `pcbtwin sync-easyeda patch-epcb --validate` for PCB edits.
 4. **Windows PowerShell stdout caveat**: Never capture output with `$x = & lceda-pro ...` or `> out.txt` (returns empty on GUI-subsystem binaries). Use Git Bash, Python `subprocess`, PowerShell `| Out-String`, or `Start-Process -RedirectStandardOutput`.
 5. **Clean session hygiene**: Always close CLI-created sessions via `session close --session <id> --destroy`; never kill `origin:user` windows or call `stop` / `session abort` / `activate` without explicit user permission.
 
-## 3. High-Density 6–8 Layer Mode: Pairing EasyEDA Pro with `pcbtwin`
+## 3. Zero-Collision Schematic Workflow (`pcbtwin sch-easyeda` + `pcbtwin sch-audit`)
+
+Follow [`skills/pcb-design/references/schematic-style.md`](../skills/pcb-design/references/schematic-style.md) (standard A4 sheets, `#C83232` module frames, true orthogonal intra-module wiring, 100% upright `rot=0` blue GND & Power flags, and `RC-1`~`RC-5` clearance rules), then gate every sheet with `pcbtwin`:
+
+```bash
+# 1. Emit reusable two-pass schematic builder / polisher / geometry dumper JS for `lceda-pro invoke --code-file`
+pcbtwin sch-easyeda engine-js -o sch_engine.js
+pcbtwin sch-easyeda polish-js -o sch_polish.js
+pcbtwin sch-easyeda dump-js   -o sch_dump.js
+
+# 2. Run the 11-rule zero-tolerance schematic geometry collision auditor & generate numbered red-pen PNG overlays
+pcbtwin sch-audit sch_geom.json -o sch_audit.json --png-dir ./renders/sch --redpen-dir ./renders/audit_redpen
+```
+
+## 4. High-Density 6–8 Layer Mode: Pairing EasyEDA Pro with `pcbtwin`
 
 `pcbtwin` natively supports EasyEDA Pro (`.eprj3` folders, `.epro2` archives, standalone `.epcb2`/`.epcb` files, and live cloud snapshots from `lceda-pro invoke`), unlocking the exact same offline digital twin and hand-craftsmanship pipeline used on Altium Designer:
 
@@ -79,7 +93,7 @@ pcbtwin parse-easyeda MyBoard.eprj3 boards/myboard/readback.json
 pcbtwin sync-easyeda verify work_final.json boards/myboard/readback.json
 ```
 
-## 4. Optional Built-In MCP & Legacy V4.1.60 Fallback
+## 5. Optional Built-In MCP & Legacy V4.1.60 Fallback
 
 - **Built-in MCP (if a client cannot run shell commands)**: Modern desktop clients expose `lceda-pro --mcp stdio` (or `--mcp http --port 3030`) directly; confirm syntax with `lceda-pro --mcp --help`.
 - **Legacy V4.1.60 / browser clients (pre-CLI)**: Use [`zhoushoujianwork/easyeda-agent`](https://github.com/zhoushoujianwork/easyeda-agent) or the timeout/headless fork [`LuweiLiao/easyeda-agent`](https://github.com/LuweiLiao/easyeda-agent).

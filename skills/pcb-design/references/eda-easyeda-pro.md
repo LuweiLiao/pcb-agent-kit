@@ -60,14 +60,25 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
 
 - **可选内置 MCP**：若个别客户端必须使用 MCP 协议，新版客户端本身已直接内置 `lceda-pro --mcp stdio` 与 `lceda-pro --mcp http --port 3030`（运行 `lceda-pro --mcp --help` 核对当前语法），不再需要外部 Node.js MCP 桥接服务。
 
-### 1.4 原理图 Source API 与双等待屏障（关键铁律）
+### 1.4 原理图 Source API、云端两阶段落盘铁律与双等待屏障
 
-- **原理图优先用 `SCH_Source*`**：`sch_SourceDocument`、`sch_SourcePrimitiveComponent`、`sch_SourcePrimitiveWire`、`sch_SourcePrimitiveAttribute`（网络标签在此类下，不在文本类下）、`sch_SourcePin`。每次调用必须显式传完整三元组 `{ projectId, schematicName, pageName }`（从 `DMT_Schematic.getAllSchematicsInfo()` 读取，禁止猜测）。
-- **PCB 暂用稳定画布 API**：当前版本 `PCB_Source*` / `DMT_Source*` 仍处 Alpha 阶段（且无 `PCB_SourceDocument`），PCB 操作优先用稳定的 `PCB_Primitive*` 接口，勿假设 PCB Source API 与原理图对等。
-- **严检内层 `res.ok` 并等待正确屏障**：`invoke` 外层 `ok: true` 仅代表 JS 代码跑完，不代表写入成功或已落盘！
+> **实测致命大坑（JLCEDA Pro V4.1.126 ONLINE 云端工程已复现确认）**：
+> 在 **ONLINE 云端工程**中，直接调用 `eda.sch_SourcePrimitiveWire.add()` 与 `eda.sch_SourcePrimitiveAttribute.addNetLabel()` 虽然内层返回 `ok: true`，但在 `eda.sch_Document.save()` 之后**并不会持久化到云端**——一旦新开无头会话或刷新工程冷重载，所有 Source 建出的导线与网络标签会**全部消失**（仅器件与网络标志保留）！
+
+因此原理图写入必须按工程模式严格分流：
+
+- **ONLINE 云端工程（强制两阶段落盘）**：
+  1. **Pass 1（Source API 放器件与元数据）**：使用 `sch_SourcePrimitiveComponent.add` 放置器件（可在 `properties` 中一并写入原生复用图块 `Reuse Block` / `Group ID` / `Channel ID`）、用 `sch_SourcePin.setNoConnect` 标未用脚、用 `sch_SourcePrimitiveComponent.updateAttribute` 预定位关键属性；
+  2. **画布同步屏障**：打开目标页并轮询等待 `sch_Document.waitForAllDocsConsistent` 且 `sch_PrimitiveComponent.getAll()` 器件数达到预期（确认 Source 变更已同步至当前画布，**绝不在 Pass 2 混调 Source 写接口**）；
+  3. **Pass 2（纯画布 API 连线、标符与排版清零）**：用 `eda.sch_PrimitiveWire.create(coords, net)` 画正交导线与网标、用 `eda.sch_PrimitiveComponent.createNetFlag('Ground'|'Power', net, x, y, 0, false)` 放 100% 竖直电源/地符、用 `sch_PrimitiveRectangle/Text` 画无填充红框与批注，随后执行**字体规范化与水平网标防碰撞居中后处理**（`pcbtwin sch-easyeda polish-js`），最后 `await eda.sch_Document.save()`；
+  4. **独立冷重载回读验收**：切页或新开无头会话重读全页真实图元 + 跑原生 DRC + 导出网表基线 + 跑 `pcbtwin sch-audit` 确认 `0 issues`。
+- **本地 `.eprj3` 文件夹工程**：可使用 `SCH_Source*`（三元组 `{ projectId, schematicName, pageName }` 必须从 `DMT_Schematic.getAllSchematicsInfo()` 读取，禁止猜测），写完同样须校验 `res.ok`、等待 `waitForPersistReady` / `waitForAllDocsConsistent`，并经冷重载确认落盘。
+- **PCB 暂用稳定画布 API**：当前版本 `PCB_Source*` / `DMT_Source*` 仍处 Alpha 阶段（且无 `PCB_SourceDocument`），PCB 操作优先用稳定的 `PCB_Primitive*` 接口，或直接走 `pcbtwin sync-easyeda patch-epcb --validate`（本地 `.eprj3`）。
+- **严检内层 `res.ok` 与双屏障**：`invoke` 外层 `ok: true` 仅代表 JS 代码跑完，不代表写入成功或已落盘！
   1. 先校验 `res.ok`（失败直接抛错，不继续往下写）；
-  2. **读磁盘 / 切会话 / 交接 `.eprj3` 前**：必须等待 `await eda.sch_SourceDocument.waitForPersistReady({ projectId })`（云端工程返回 `{ notApplicable: true }` 视为通过；遇 `PERSIST_TIMEOUT` 可放大 `timeoutMs` 至最大 `120000` 重试，遇 `PERSIST_FAILED` 按真实失败处理）；
-  3. **导出网表 / 跑 DRC / 查飞线 / 截图前**：必须等待 `await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 })`。
+  2. **读磁盘 / 切会话 / 交接 `.eprj3` 前**：等待 `await eda.sch_SourceDocument.waitForPersistReady({ projectId })`（云端工程返回 `{ notApplicable: true }` 视为通过；遇 `PERSIST_TIMEOUT` 可放大 `timeoutMs` 至最大 `120000` 重试，遇 `PERSIST_FAILED` 按真实失败处理）；
+  3. **导出网表 / 跑 DRC / 查飞线 / 截图前**：等待 `await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 })`。
+- **云端单画布锁与会话复用**：当用户桌面 GUI 已经打开同一云端工程时，新开 `--headless` 会话会被云端画布锁阻塞；先跑 `lceda-pro session list`，若已有对应工程的 `origin: user` 会话则直接复用该 `sessionId` 原地操作，且**严禁关闭用户桌面会话**。无头打开云端工程时，先等待并预热 `eda.dmt_Team.getAllInvolvedTeamInfo()` / `eda.dmt_Project.getAllProjectsUuid(teamUuid)` 再 `openProject(projectUuid)`。
 - **Source 写入是字面精确的**：不会自动吸附、合并或清理旧图元——导线必须水平/垂直且端点与引脚精确重合（穿过引脚不算连接，十字交叉默认不连）；`properties` 中禁止传内部保留键（`Symbol`、`Device`、`Footprint`、`Unique ID` 等，否则报 `PARAM_INVALID`）。
 
 ### 1.5 Windows PowerShell 捕获输出必避大坑
@@ -87,16 +98,42 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
 - **严禁抢前台**：禁止调用 `activate` 拉起前台窗口或做全局键鼠模拟；优先用 `--headless` 会话、后台 API 与导出物（Gerber / BOM / 网表 / PNG 截图）自行回读核验。
 - **以实测回读为准，不信外层成功提示**：每次关键修改后执行保存、等待对应屏障、再做新回读或导出截图；原生 `DRC` 存在未解决违规即判失败。
 
-### 2.2 原理图与网络陷阱
-- **坐标系与单位**：原理图用 raw 单位（10 mil）、**Y 轴向上**、5 raw 网格；PCB 常用 mil。画模块框 `sch_PrimitiveRectangle.create(topLeftX, topLeftY, w, h)` 时 `topLeftY` 是上边沿（更大 Y 值）、高度向下延伸；矩形背景须显式填 `fillColor: "none"`（`null` 可能带默认填充遮挡器件）。
-- **红色显示文字 ≠ 电气连接**：严禁只放文本冒充网络标签；必须使用真实网络标签（`SCH_SourcePrimitiveAttribute.addNetLabel`）或网络端口，并经网表导出复核电气连通性。
+### 2.2 原理图风格、排版碰撞与 API 陷阱（必读）
+
+> 原理图整体风格（A4 红框分区、三级文字、100% 真实正交拓扑、100% 竖直净版蓝地与 `RC-1`~`RC-5` 几何规范）完整定义见 **[schematic-style.md](schematic-style.md)**。下面列出嘉立创 EDA Pro 独有的高频技术陷阱与闭环命令：
+
+- **坐标系与单位**：原理图用 raw 单位（10 mil）、**Y 轴向上**、5 raw 网格；PCB 常用 mil。画模块框 `sch_PrimitiveRectangle.create(topLeftX, topLeftY, w, h, 0, 0, '#C83232', 'none', 1, 0)` 时 `topLeftY` 是上边沿（更大 Y 值）、高度向下延伸；矩形背景须显式填 `fillColor: "none"`（`null` 可能带默认填充遮挡器件）。
+- **共线自动合并网标右偏（`RC-1`）与折线 90° 竖排网标（`RC-2`）**：
+  - `sch_PrimitiveWire.create(pts, net)` 会自动合并共线分段，并把网标**左端**锚在整段中点，导致水平网标集体右偏撞引脚号、撞电阻本体或压住 T 型节点圆点；对 L/Z 折线还会随机挂到竖线段并设为 `rotation: 90`。
+  - **根治**：建完每页后必须遍历导线 `Name` 属性，调用 `eda.sch_PrimitiveAttribute.modify(aid, { x, y, rotation: 0 })` 将 100% 网标强制水平居中于无节点、无引脚、无垂直穿线、无红框边界的净空子段（直接用 `pcbtwin sch-easyeda polish-js`）。
+- **垂直电容极板压字（`RC-3`）与基础库 `6.75pt` 小字（`RC-5`）**：
+  - 垂直放置的电容蓝色极板真实半宽 `9~10 raw`，右侧属性必须 `x ≥ cx + 12 raw`（左侧右端 `≤ cx - 12 raw`），密集电容列距 `≥ 65~75 raw` 或上下错层；
+  - 部分基础库器件（如常见 0402 电阻/LED）默认字号仅 `6.75pt` 显小且发灰，后处理须统一将 `< 9pt` 可见属性规范至 `10pt`。
+- **`netflag` 禁止调 `sch_PrimitiveComponent.modify()`**：
+  - 对电源/地符调用 `sch_PrimitiveComponent.modify` 会直接抛出 `"仅当器件类型为元件时允许使用该函数进行修改"`；移动或修正电源/地符必须先 `sch_PrimitiveComponent.delete(id)` 再 `createNetFlag(..., 0, false)`；
+  - 净版蓝地 `GND` 隐藏冗余红字：通过 `sch_PrimitiveAttribute.getAllPrimitiveId(fid)` 找到 `Name` / `Global Net Name` 属性并设 `{ valueVisible: false }`。
+- **原生复用图块持久化**：
+  - 在 `sch_SourcePrimitiveComponent.add` 的 `properties` 中显式写入 `'Reuse Block'`（通道模块名）、`'Group ID'`（分组编号）、`'Channel ID'`（通道内同构元件编号），可随网表与 `.epro2` 无损传递至 PCB，实现多通道一键复用布局布线。
+- **红色显示文字 ≠ 电气连接**：严禁只放文本冒充网络标签；必须使用带 `net` 的导线或真实网络标签/网络标志，并经网表导出复核电气连通性。
 - **删器件不会自动删其扇出网络标签与导线**：修改或替换原理图器件前，必须先按引脚/坐标邻域清理旧导线与旧网络标签，避免残留孤立网络标签造成隐性短接。
 - **同极导通器件防短路**：四脚轻触开关（如 TS-1187A）内部 `1=2`、`3=4` 同极导通，绝不可给同极两脚赋不同网络。
-- **API 细节避坑**：
+- **高清导图与 `invoke` 防超时**：
+  - 导出原理图 2× PNG 使用 `await eda.sch_ManufactureData.getPngFile('xxx.png', false, 2)`（**无** `getExportImageFile` 方法）；
+  - 多页大图导出不要与大批量写图塞在同一次 `invoke` 里（易触发 `120s` 超时）；先存盘再独立导出，把 `Uint8Array` 暂存 `globalThis` 按 `3 MB` 分块 `btoa` 回传 Python 解压；大 JS 脚本一律走 `--code-file <tmp.js>`。
+- **原理图零碰撞闭环命令（接入 `pcbtwin`）**：
+  ```bash
+  # 1. 生成原理图几何导出 / 自动排版后处理 / 两阶段建图引擎 JS（配合 lceda-pro invoke --code-file）
+  pcbtwin sch-easyeda dump-js   -o dump_sch.js
+  pcbtwin sch-easyeda polish-js -o polish_sch.js
+  pcbtwin sch-easyeda engine-js -o sch_engine.js
+
+  # 2. 对导出的真实画布几何跑 11 项零容忍碰撞审计，并自动在 2x PNG 上画编号红圈标注图
+  pcbtwin sch-audit sch_geom.json -o sch_audit.json --png-dir ./renders/sch --redpen-dir ./renders/audit_redpen
+  ```
+- **其他 API 细节避坑**：
   1. `otherProperty` 键名用英文（如 `"Supplier Part"`、`"Manufacturer"`），中文键可能触发异常；
-  2. `sch_PrimitiveComponent.getAll()` 可能返回无位号的符号/标志对象，统计真实器件须过滤 `designator != null`；
-  3. 文本对齐枚举若上下文未注入，按 `doc api` 查实对应数值后再传；
-  4. 大 JSON 参数写临时文件传输，避免命令行转义截断。
+  2. `sch_PrimitiveComponent.getAll()` 会返回图框（`componentType === 'sheet'`）与网络标志（`'netflag'`），统计真实器件须过滤 `componentType !== 'sheet'` 且 `designator != null`；
+  3. 文本对齐枚举若上下文未注入，按 `doc api` 查实对应数值后再传（常见 `1=top-left`、`3=bottom-left`）。
 
 ### 2.3 PCB 布局、铺铜与 `pcbtwin` 多层数字孪生闭环
 - **复杂多层板（6~8 层 BGA / 高压板）直接接入 `pcbtwin`**：`pcbtwin` 已原生支持嘉立创 `.eprj3` 文件夹、`.epro2` 工程包、`.epcb2`/`.epcb` 与 `lceda-pro invoke` 实时快照——可先用 `pcbtwin parse-easyeda` 建同构 `board.json`（含经实板验证的 `TOP` 与 `BOT` 镜像焊盘变换、真实叠层与板内铣槽），在离线孪生里跑完逐束手画、`padfix → arcify → finalize` 同心原生圆弧、实心 `Region`/`C1` 渐变、逐网高亮审计与绕槽高压检查，再用 `pcbtwin sync-easyeda patch-epcb --validate`（经官方 `lceda-pro format validate` 校验 0 错后触发 `.eprj3` 双向热重载）或 `sync-easyeda plan --js-out`（云端工程批写入 `PCB_PrimitiveLine/Arc/Via/Fill`）写回并做 `diff = (0, 0)` 回读核验（兼容嘉立创原生交点自动拆线）。

@@ -587,6 +587,106 @@ def _cmd_sync_easyeda(args: argparse.Namespace) -> int:
     raise SystemExit(f"Unknown sync-easyeda command: {args.ee_sync_cmd}")
 
 
+def _find_matching_png(png_dir: Path, schematic: str, page_index: int, page_name: str) -> Path | None:
+    pngs = sorted(png_dir.glob("*.png"))
+    if not pngs:
+        return None
+    for p in pngs:
+        stem = p.stem
+        if page_name and page_name in stem and (not schematic or schematic in stem):
+            return p
+    for p in pngs:
+        if page_name and page_name in p.stem:
+            return p
+    idx_tok = f"_{page_index}-"
+    for p in pngs:
+        if (not schematic or schematic in p.stem) and idx_tok in p.stem:
+            return p
+    return None
+
+
+def _cmd_sch_audit(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import audit_schematic_geometry, render_redpen_overlay
+
+    raw = _load_json(args.geom)
+    pages = raw.get("pages", []) if isinstance(raw, dict) else raw
+    report = audit_schematic_geometry(pages, min_font_size=args.min_font)
+
+    rendered: list[dict[str, Any]] = []
+    if args.png_dir and args.redpen_dir:
+        png_dir = Path(args.png_dir)
+        out_dir = Path(args.redpen_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for page_obj, page_rep in zip(pages, report["pages"]):
+            if not page_rep["issues"]:
+                continue
+            src_png = _find_matching_png(
+                png_dir,
+                str(page_rep.get("schematic") or ""),
+                int(page_rep.get("pageIndex") or 1),
+                str(page_rep.get("pageName") or ""),
+            )
+            if src_png is None:
+                continue
+            safe_name = f"{page_rep['schematic']}_P{int(page_rep['pageIndex']):02d}_{page_rep['pageName']}_redpen.png"
+            for ch in '<>:"/\\|?*':
+                safe_name = safe_name.replace(ch, "_")
+            info = render_redpen_overlay(
+                page_obj,
+                page_rep["issues"],
+                src_png,
+                out_dir / safe_name,
+                cluster_radius=args.cluster_radius,
+            )
+            rendered.append(info)
+        report["redpen_overlays"] = rendered
+
+    if args.output:
+        _save_json(args.output, report)
+    print(
+        json.dumps(
+            {
+                "ok": report["ok"],
+                "total": report["total"],
+                "pages_checked": report["pages_checked"],
+                "summary": report["summary"],
+                "redpen_overlays": len(rendered),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if report["ok"] else 2
+
+
+def _cmd_sch_easyeda(args: argparse.Namespace) -> int:
+    from pcbtwin.sync import build_sch_dump_js, build_sch_engine_js, build_sch_polish_js
+
+    if args.ee_sch_cmd == "dump-js":
+        js = build_sch_dump_js(schematics=args.schematics or None)
+    elif args.ee_sch_cmd == "polish-js":
+        overrides = _load_json(args.label_overrides) if args.label_overrides else None
+        js = build_sch_polish_js(
+            schematics=args.schematics or None,
+            min_font_size=args.min_font,
+            hide_gnd_text=not args.keep_gnd_text,
+            label_overrides=overrides,
+            save=not args.no_save,
+        )
+    elif args.ee_sch_cmd == "engine-js":
+        js = build_sch_engine_js()
+    else:
+        raise SystemExit(f"Unknown sch-easyeda command: {args.ee_sch_cmd}")
+
+    if args.output:
+        out_p = Path(args.output)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(js, encoding="utf-8")
+        print(json.dumps({"output": str(out_p.resolve()), "bytes": len(js)}, ensure_ascii=False))
+    else:
+        print(js)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="pcbtwin",
@@ -802,6 +902,38 @@ def build_parser() -> argparse.ArgumentParser:
     ee_ver.add_argument("--tol", type=float, default=0.01)
     ee_ver.add_argument("-o", "--output", default="")
     ee_ver.set_defaults(func=_cmd_sync_easyeda)
+
+    # sch-audit
+    p_sa = sub.add_parser("sch-audit", help="Run 11-rule zero-tolerance schematic geometry collision audit & optional red-pen PNG overlays")
+    p_sa.add_argument("geom", help="Schematic geometry JSON exported by `pcbtwin sch-easyeda dump-js` (or compatible adapter)")
+    p_sa.add_argument("--min-font", type=float, default=9.0, help="Minimum allowed visible attribute font size in pt (0 to disable; default: 9.0)")
+    p_sa.add_argument("--png-dir", default="", help="Optional directory containing exported schematic PNGs for red-pen annotation")
+    p_sa.add_argument("--redpen-dir", default="", help="Optional output directory for numbered red-pen overlay PNGs")
+    p_sa.add_argument("--cluster-radius", type=float, default=28.0, help="Spatial clustering radius in schematic raw units for red circles")
+    p_sa.add_argument("-o", "--output", default="", help="Optional full JSON audit report path")
+    p_sa.set_defaults(func=_cmd_sch_audit)
+
+    # sch-easyeda
+    p_se = sub.add_parser("sch-easyeda", help="EasyEDA Pro schematic native CLI JS helpers: dump-js / polish-js / engine-js")
+    se_sub = p_se.add_subparsers(dest="ee_sch_cmd", required=True)
+
+    se_dump = se_sub.add_parser("dump-js", help="Emit async JS for `lceda-pro invoke` to dump all schematic page geometry")
+    se_dump.add_argument("--schematics", nargs="*", default=[], help="Optional schematic names to include (default: all)")
+    se_dump.add_argument("-o", "--output", default="")
+    se_dump.set_defaults(func=_cmd_sch_easyeda)
+
+    se_pol = se_sub.add_parser("polish-js", help="Emit async JS to normalize fonts (10pt), hide redundant GND text, and center 100% horizontal wire labels")
+    se_pol.add_argument("--schematics", nargs="*", default=[], help="Optional schematic names to include (default: all)")
+    se_pol.add_argument("--min-font", type=float, default=10.0, help="Target normalized font size in pt (default: 10.0)")
+    se_pol.add_argument("--keep-gnd-text", action="store_true", help="Keep visible 'GND' text on Ground flags instead of clean blue bars")
+    se_pol.add_argument("--label-overrides", default="", help="Optional JSON file mapping net names to {x, y, rot}")
+    se_pol.add_argument("--no-save", action="store_true", help="Do not call eda.sch_Document.save() after polishing each page")
+    se_pol.add_argument("-o", "--output", default="")
+    se_pol.set_defaults(func=_cmd_sch_easyeda)
+
+    se_eng = se_sub.add_parser("engine-js", help="Emit reusable two-pass ONLINE-safe EasyEDA Pro modular schematic builder JS library")
+    se_eng.add_argument("-o", "--output", default="")
+    se_eng.set_defaults(func=_cmd_sch_easyeda)
 
     return ap
 
