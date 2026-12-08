@@ -7,10 +7,10 @@
 依据：用户针对 19 页嘉立创 EDA Pro 原理图全量红圈返工验收（229 条原始命中 → `0/0`）与方案 A 确认，要求将“原理图工程绘图风格”和“系统性防重叠根因（`RC-1`~`RC-5`）”写清楚并补齐进 `pcb-design` 技能与 `pcbtwin` 工具链；同步合入晚间巡查沉淀的多主控 CAN/邮票孔与双供电内核 MCU 硬件强约束。
 
 - **新增原理图风格与零重叠宪法**：新增 `references/schematic-style.md`（标准 A4 分页、红框分区与三级视觉层级、模块内 100% 真实正交拓扑、100% 竖直净版蓝地与朝上电源符、`RC-1`~`RC-5` 几何量化公式、先全页红圈归零再 1:1 局部裁剪目视验收闭环），并挂接入 `SKILL.md`、`references/schematic.md`、`references/project-workflow.md`（阶段 3 出口门禁）。
-- **修正嘉立创 Pro 云端致命坑**：更新 `references/eda-easyeda-pro.md`（§1.4 / §2.2）——明确 ONLINE 云端工程 `sch_SourcePrimitiveWire.add` / `addNetLabel` 存盘冷重载会消失，强制走“Pass 1 Source 器件/复用块 → `waitCanvasSynced` → Pass 2 画布导线/竖直网标符/红框 → `pcbtwin sch-easyeda polish-js` → `save()` → 冷重载 + `pcbtwin sch-audit`”两阶段铁律，并补齐 `netflag` 禁调 `modify`、桌面云端画布锁会话复用、`getPngFile` 分块导出与原生复用图块写法。
+- **修正嘉立创 Pro 云端致命坑**：更新 `references/eda-easyeda-pro.md`（§1.4 / §2.2）——明确 ONLINE 云端工程 `sch_SourcePrimitiveWire.add` / `addNetLabel` 存盘冷重载会消失，强制走“Pass 1 Source 器件/复用块 → `waitCanvasSynced` → Pass 2 画布导线/竖直网标符/红框 → `pcbtwin sch-easyeda polish-js` → `save()` → 冷重载 + `pcbtwin sch-audit`”两阶段铁律，并补齐 `netflag` 禁调 `modify`、桌面云端画布锁会话复用、`getPngFile` 分块导出及原生复用图块 `Channel ID` 跨通道同构校核。
 - **新增编号条目**：
   - 反例清单新增 `AP-32`（原理图风格失范、只看缩略图漏重叠与嘉立创云端 Source 丢线/网标右偏竖排压板）与 `AP-33`（双供电内核 MCU `VDDLDO` 误接 3.3V 硬顶及多主控缺真 `VIO`/冷启隔离）；
-  - 电路卡片新增 `C-STAMP-04`（非对称边针邮票孔防呆 + 厚铜/免费 VIPPO 双板解耦）、`C-CAN-06`（多主控独立真 `VIO` 收发器防掉电钳位 + 从机 4P CAN 电源脚留空）、`C-MCU-07`（Direct SMPS `VDDLDO=VCORE` + 高精度晶振 + 无 `NRST` 引 LDO `EN` 至 SWD 冷复位）。
+  - 电路卡片新增 `C-STAMP-04`（非对称边针邮票孔防呆 + 厚铜/免费 VIPPO 双板解耦）、`C-CAN-06`（多主控独立真 `VIO` 收发器防掉电钳位 + 从机 4P CAN 电源脚留空）、`C-MCU-07`（Direct SMPS `VDDLDO=VCORE` + 高精度晶振 + 无 `NRST` 引 LDO `EN` 至 SWD 冷复位）、`C-DRV-08`（互补 PWM `CHy/CHyN ↔ HINy/LINy` 极性防反与 `G-S` 安全关断核对）。
 
 ## 2026-12-08 三端历史全量梳理整合与唯一 `pcb-design` Skill 大一统
 

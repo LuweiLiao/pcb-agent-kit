@@ -112,8 +112,9 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
 - **`netflag` 禁止调 `sch_PrimitiveComponent.modify()`**：
   - 对电源/地符调用 `sch_PrimitiveComponent.modify` 会直接抛出 `"仅当器件类型为元件时允许使用该函数进行修改"`；移动或修正电源/地符必须先 `sch_PrimitiveComponent.delete(id)` 再 `createNetFlag(..., 0, false)`；
   - 净版蓝地 `GND` 隐藏冗余红字：通过 `sch_PrimitiveAttribute.getAllPrimitiveId(fid)` 找到 `Name` / `Global Net Name` 属性并设 `{ valueVisible: false }`。
-- **原生复用图块持久化**：
-  - 在 `sch_SourcePrimitiveComponent.add` 的 `properties` 中显式写入 `'Reuse Block'`（通道模块名）、`'Group ID'`（分组编号）、`'Channel ID'`（通道内同构元件编号），可随网表与 `.epro2` 无损传递至 PCB，实现多通道一键复用布局布线。
+- **原生复用图块持久化与跨通道同构校核**：
+  - 在 `sch_SourcePrimitiveComponent.add` 的 `properties` 中显式写入 `'Reuse Block'`（通道模块名）、`'Group ID'`（分组编号）、`'Channel ID'`（通道内同构元件编号），可随网表与 `.epro2` 无损传递至 PCB，实现多通道一键复用布局布线；
+  - 落盘后必须自动化校验同一 `Group ID` 下各通道的器件总数与 `Channel ID` 集合 `100%` 同构一致（零漏标、零重复、零错配），防止导入 PCB 执行布局传递时出现器件脱组或残缺。
 - **红色显示文字 ≠ 电气连接**：严禁只放文本冒充网络标签；必须使用带 `net` 的导线或真实网络标签/网络标志，并经网表导出复核电气连通性。
 - **删器件不会自动删其扇出网络标签与导线**：修改或替换原理图器件前，必须先按引脚/坐标邻域清理旧导线与旧网络标签，避免残留孤立网络标签造成隐性短接。
 - **同极导通器件防短路**：四脚轻触开关（如 TS-1187A）内部 `1=2`、`3=4` 同极导通，绝不可给同极两脚赋不同网络。
