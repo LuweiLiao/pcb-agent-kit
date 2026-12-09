@@ -17,6 +17,7 @@ from pcbtwin.checks import (
     load_body_polygons,
     render_net_montage,
     scan_craft_defects,
+    scan_detour_audit,
     transform_body_to_board,
 )
 from pcbtwin.sync import (
@@ -336,6 +337,93 @@ class TestNetAudit:
             # Verify image is not blank (contains multiple colors)
             extrema = img.getextrema()
             assert any(hi > lo for lo, hi in extrema)
+
+    def test_scan_detour_audit_flags_long_detour_and_u_turns_but_passes_clean_direct(self) -> None:
+        board = _make_base_board(
+            comps={
+                "U1": {
+                    "pkg": "QFN",
+                    "side": "TOP",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "rot": 0.0,
+                    "mirror": False,
+                    "vrot": 0.0,
+                    "pads": [
+                        _make_pad("1", "DIRECT_SIG", 0.0, 0.0),
+                        _make_pad("2", "DIRECT_SIG", 10.0, 0.0),
+                        _make_pad("3", "DETOUR_SIG", 0.0, 2.0),
+                        _make_pad("4", "DETOUR_SIG", 10.0, 2.0),
+                        _make_pad("5", "UTURN_SIG", 0.0, -4.0),
+                        _make_pad("6", "UTURN_SIG", 4.0, -4.0),
+                    ],
+                }
+            }
+        )
+        route = {
+            "tracks": [
+                # Direct clean trace: actual = 10.0 mm, MST = 10.0 mm -> ratio 1.0 -> CLEAN
+                {"id": "t_dir", "net": "DIRECT_SIG", "layer": "TOP", "w": 0.15, "pts": [[0.0, 0.0], [10.0, 0.0]]},
+                # Huge 2.6x detour: actual = 26.0 mm, MST = 10.0 mm, extra = 16.0 mm (>=6mm, ratio >=1.65) -> FLAGGED
+                {
+                    "id": "t_det",
+                    "net": "DETOUR_SIG",
+                    "layer": "L3",
+                    "w": 0.15,
+                    "pts": [[0.0, 2.0], [0.0, 10.0], [10.0, 10.0], [10.0, 2.0]],
+                },
+                # Chamfered 45-deg U-turn with 3.5 mm vertical legs -> U_TURN flagged
+                {
+                    "id": "t_uturn",
+                    "net": "UTURN_SIG",
+                    "layer": "TOP",
+                    "w": 0.15,
+                    "pts": [
+                        [0.0, -4.0],
+                        [0.0, -8.0],
+                        [0.5, -8.5],
+                        [3.5, -8.5],
+                        [4.0, -8.0],
+                        [4.0, -4.0],
+                    ],
+                },
+            ],
+            "vias": [
+                {"id": "v1", "net": "DETOUR_SIG", "x": 0.0, "y": 2.0, "d": 0.30, "h": 0.15},
+                {"id": "v2", "net": "DETOUR_SIG", "x": 10.0, "y": 2.0, "d": 0.30, "h": 0.15},
+            ],
+            "regions": [],
+        }
+
+        res = scan_detour_audit(board, route)
+        assert res["ok"] is False
+        assert res["total_nets"] == 3
+        assert res["total_vias"] == 2
+        flagged_by_net = {r["net"]: r for r in res["flagged"]}
+        assert "DIRECT_SIG" not in flagged_by_net
+        assert "DETOUR_SIG" in flagged_by_net
+        assert "DETOUR_RATIO" in flagged_by_net["DETOUR_SIG"]["reasons"]
+        assert "U_TURN" in flagged_by_net["DETOUR_SIG"]["reasons"]
+        assert math.isclose(flagged_by_net["DETOUR_SIG"]["detour_ratio"], 2.6, abs_tol=0.01)
+        assert flagged_by_net["DETOUR_SIG"]["via_count"] == 2
+        assert "UTURN_SIG" in flagged_by_net
+        assert "U_TURN" in flagged_by_net["UTURN_SIG"]["reasons"]
+        assert len(flagged_by_net["UTURN_SIG"]["u_turns"]) == 1
+
+        # Clean shortened route passes with ok == True
+        clean_route = {
+            "tracks": [
+                {"id": "t1", "net": "DIRECT_SIG", "layer": "TOP", "w": 0.15, "pts": [[0.0, 0.0], [10.0, 0.0]]},
+                {"id": "t2", "net": "DETOUR_SIG", "layer": "TOP", "w": 0.15, "pts": [[0.0, 2.0], [10.0, 2.0]]},
+                {"id": "t3", "net": "UTURN_SIG", "layer": "TOP", "w": 0.15, "pts": [[0.0, -4.0], [4.0, -4.0]]},
+            ],
+            "vias": [],
+            "regions": [],
+        }
+        res_clean = scan_detour_audit(board, clean_route)
+        assert res_clean["ok"] is True
+        assert res_clean["flagged_count"] == 0
+        assert res_clean["total_vias"] == 0
 
 
 # ===========================================================================

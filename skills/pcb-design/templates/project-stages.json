@@ -62,6 +62,8 @@
        {"item": "DRC 和 ERC 无未解释条目", "result": null, "value": null, "evidence": null},
        {"item": "网表与基线比对，差异都对应已记录的修改", "result": null, "value": null, "evidence": null},
        {"item": "BOM 定稿，位号与板上一一对应（含正反面），库存复核", "result": null, "value": null, "evidence": null},
+       {"item": "丝印精修完成且真实 GTO/GBO 叠焊盘与阻焊开窗 PNG 目视 0 压盘/0 重叠/0 出边", "result": null, "value": null, "evidence": null},
+       {"item": "真实 3D STEP 多视角渲染与 B-Rep 碰撞审计 0 干涉（含侧插口前方禁布净空与堆叠多板合装）", "result": null, "value": null, "evidence": null},
        {"item": "Gerber、钻孔、坐标、装配图逐层看过", "result": null, "value": null, "evidence": null},
        {"item": "制板说明随包", "result": null, "value": null, "evidence": null}],
      "confirmed": {"by": null, "at": null, "revision": null}},

@@ -20,6 +20,7 @@ from pcbtwin.checks.hv_creepage import (
 from pcbtwin.checks.net_audit import (
     render_net_montage,
     scan_craft_defects,
+    scan_detour_audit,
 )
 from pcbtwin.checks.sch_audit import (
     audit_schematic_geometry,
@@ -30,6 +31,7 @@ from pcbtwin.checks.sch_audit import (
 
 __all__ = [
     "scan_craft_defects",
+    "scan_detour_audit",
     "render_net_montage",
     "ipc2221_clearance_mm",
     "iec60664_limits_mm",

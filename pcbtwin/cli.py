@@ -302,6 +302,40 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_detour_audit(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import scan_detour_audit
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario) if args.scenario else {}
+    route, placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
+    skip = set(args.skip_nets) if args.skip_nets else None
+    report = scan_detour_audit(
+        board,
+        route,
+        skip_nets=skip,
+        placements=placements,
+        min_ratio=args.min_ratio,
+        min_extra_mm=args.min_extra,
+        min_u_turn_mm=args.min_u_turn,
+    )
+    if args.output:
+        _save_json(args.output, report)
+    print(
+        json.dumps(
+            {
+                "ok": report["ok"],
+                "flagged_count": report["flagged_count"],
+                "total_nets": report["total_nets"],
+                "total_length_mm": report["total_length_mm"],
+                "total_vias": report["total_vias"],
+                "flagged_nets": [r["net"] for r in report["flagged"][:20]],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if report["ok"] else 2
+
+
 def _cmd_hv_check(args: argparse.Namespace) -> int:
     from pcbtwin.checks import check_hv_isolation
 
@@ -797,6 +831,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--tile-px", type=int, default=360)
     p_aud.add_argument("-o", "--output", default="")
     p_aud.set_defaults(func=_cmd_audit)
+
+    # detour-audit
+    p_det = sub.add_parser(
+        "detour-audit",
+        help="Audit post-routing detour ratios (actual/pad-MST), via counts, and tall same-layer U-turns",
+    )
+    p_det.add_argument("board", help="board.json path")
+    p_det.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
+    p_det.add_argument("--skip-nets", nargs="*", default=["GND"])
+    p_det.add_argument("--min-ratio", type=float, default=1.65, help="Flag detour ratio >= threshold (default: 1.65)")
+    p_det.add_argument("--min-extra", type=float, default=6.0, help="Flag extra length >= mm (default: 6.0)")
+    p_det.add_argument("--min-u-turn", type=float, default=2.0, help="Flag same-layer U-turn leg depth >= mm (default: 2.0)")
+    p_det.add_argument("-o", "--output", default="")
+    p_det.set_defaults(func=_cmd_detour_audit)
 
     # hv-check
     p_hv = sub.add_parser("hv-check", help="Check IEC 60664-1 high-voltage creepage (around milled slots) and clearance")

@@ -74,7 +74,8 @@ pcbtwin sch-audit sch_geom.json -o sch_audit.json --png-dir ./renders/sch --redp
 pcbtwin parse-easyeda MyBoard.eprj3 boards/myboard/board.json
 pcbtwin serve boards/myboard --port 8796
 
-# 2. Run the full pcbtwin craft, audit, HV creepage & opt-in GND pipeline
+# 2. Run the full pcbtwin detour-audit, craft, audit, HV creepage & opt-in GND pipeline
+pcbtwin detour-audit boards/myboard/board.json work.json -o detour.json
 pcbtwin padfix   boards/myboard/board.json work.json -o work_pf.json
 pcbtwin arcify   boards/myboard/board.json work_pf.json -o work_arc.json
 pcbtwin finalize boards/myboard/board.json work_arc.json --zones bga_zones.json -o work_final.json
@@ -97,4 +98,5 @@ pcbtwin sync-easyeda verify work_final.json boards/myboard/readback.json
 
 - **Built-in MCP (if a client cannot run shell commands)**: Modern desktop clients expose `lceda-pro --mcp stdio` (or `--mcp http --port 3030`) directly; confirm syntax with `lceda-pro --mcp --help`.
 - **Legacy V4.1.60 / browser clients (pre-CLI)**: Use [`zhoushoujianwork/easyeda-agent`](https://github.com/zhoushoujianwork/easyeda-agent) or the timeout/headless fork [`LuweiLiao/easyeda-agent`](https://github.com/LuweiLiao/easyeda-agent).
+- **ODB++ export to industrial EM / PDN / CFD (`getOpenDatabaseDoublePlusFile`)**: Before running MATLAB RF PCB, ANSYS SIwave/EDB, or Icepak on an EasyEDA Pro ODB++ `.tgz`, always (1) overwrite the default `1 oz` copper stackup with true fab thicknesses, (2) cross-check and re-bind any unassigned (`""`) `FILL` copper regions against the twin/Gerber, and (3) replace `100%` solid via barrels with real plated-wall metal cross-section fractions (e.g., `25.4 µm` wall on `0.30 mm` drill ≈ `17%`). See [`eda-easyeda-pro.md §2.4`](../skills/pcb-design/references/eda-easyeda-pro.md#24-odb-导出与工业级-em--pdn--热仿真对接避坑).
 - **Official reference cases**: [`easyeda/easyeda-cli-skill`](https://github.com/easyeda/easyeda-cli-skill) and [`easyeda/using-easyeda-cli-to-design-pcb-with-ai`](https://github.com/easyeda/using-easyeda-cli-to-design-pcb-with-ai).

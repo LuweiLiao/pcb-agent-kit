@@ -28,7 +28,7 @@ pcb-agent-kit/
 ├── skills/
 │   └── pcb-design/                    # Single canonical AI PCB skill (SKILL.md, references/, playbook/, scripts/)
 ├── pcbtwin/                           # Offline PCB digital twin & hand-craftsmanship CLI
-│   ├── cli.py                         # Unified CLI: parse / serve / pt / check / padfix / arcify / finalize / region / taper / audit / gnd-solve / hv-check / body-check / sync / sync-easyeda / sch-audit / sch-easyeda
+│   ├── cli.py                         # Unified CLI: parse / serve / pt / check / padfix / arcify / finalize / region / taper / audit / detour-audit / gnd-solve / hv-check / body-check / sync / sync-easyeda / sch-audit / sch-easyeda
 │   ├── core/                          # Offline OLE .PcbDoc & EasyEDA Pro (.eprj3/.epro2/.epcb2) parsers, board builder, web server, pt CLI
 │   ├── web/                           # Dark-theme interactive Web review workbench (SSE + 4-stage sign-off + 3D preview)
 │   ├── craft/                         # padfix, concentric arcify, zone finalize, solid Region + C1 tangent taper, opt-in multi-layer GND island solver
@@ -97,7 +97,8 @@ pcbtwin finalize board.json scenario_arc.json --zones zones.json -o scenario_fin
 pcbtwin region --net +3V3 --layers TOP L6 --pt-a 1.0,2.0 --pt-b 1.0,2.6 --pad-half 0.18
 pcbtwin taper  --net +3V3 --layer TOP --p1 0,0 --w1 0.50 --p2 0.8,0 --w2 0.20
 
-# 6. Microscope-grade audits (45° Y/T acid traps, V-spikes, nibbling vias, width bulges, per-net highlight montages)
+# 6. Microscope-grade audits (detour-ratio & U-turn shortening gate, 45° Y/T acid traps, V-spikes, nibbling vias, width bulges, per-net highlight montages)
+pcbtwin detour-audit board.json scenario.json -o detour_report.json
 pcbtwin audit board.json scenario_final.json --montage-dir ./net_montages
 
 # 7. High-voltage IEC 60664-1 creepage (around milled board slots) & true 3D body collision checks
@@ -133,7 +134,8 @@ Built from hundreds of real board iterations across 2-to-10 layer designs:
 
 - **Modular Zero-Collision Schematics**: Follow [`skills/pcb-design/references/schematic-style.md`](skills/pcb-design/references/schematic-style.md) (standard A4 frames, `#C83232` module boxes, true orthogonal intra-module topology, 100% upright `rot=0` blue GND & Power flags, `RC-1`~`RC-5` clearances) and gate every sheet with `pcbtwin sch-audit` (`0 issues`) + 1:1 visual crop sign-off.
 - **Zero Autorouter Copper**: Manual bundle-by-bundle parameterized scripting in the offline digital twin; never deliver A\*/Freerouting/grid-autorouter spaghetti.
-- **Visual Inspection > DRC=0**: Passing DRC/ERC never guarantees electrical or craftsmanship quality — inspect every net via per-net highlight montages and fresh-context visual red-pen review.
+- **Visual Inspection > DRC=0**: Passing DRC/ERC never guarantees electrical or craftsmanship quality — inspect every net via per-net highlight montages and fresh-context visual red-pen review, and run `pcbtwin detour-audit` (`RT-20`) before `padfix → arcify → finalize`.
+- **Mandatory Stage 9 Release Gates**: Every tape-out must pass both (1) silkscreen polish + real RS-274X `GTO`/`GBO` + copper/soldermask PNG overlay visual inspection (`0` pad/window overlap, `0` collisions, `0` edge overhang) and (2) real multi-angle 3D `.step` rendering + OpenCascade B-Rep collision audit (catching same-net THT-to-SMD pierces, 2D pad vs 3D molded-body overhang, side-entry connector mating-corridor clearance, and exact-coordinate stacked multi-board interference).
 - **Solid Copper & Smooth Transitions**: Replace awkward via-nibbling or coarse multi-stub power drops with centered VIPPO + dual-layer aligned solid `Region` copper and `C1`-tangent width tapers.
 - **Golden GND Boundary**: Leave GND copper to the board owner by default; only unlock multi-layer GND boolean pour simulation and zero-island stitching via explicit `--authorize-gnd`.
 - **Safe Altium Operations**: Background focus-free capture, PID-guarded multi-instance isolation, offline OLE parsing, and readback `diff = (0, 0)` verification after atomic writeback.

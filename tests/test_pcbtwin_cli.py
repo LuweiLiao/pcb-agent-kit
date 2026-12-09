@@ -79,6 +79,37 @@ def test_cli_pipeline_check_padfix_arcify_audit_sync(tmp_path, capsys):
     out_aud = json.loads(capsys.readouterr().out)
     assert out_aud["montage_pages"] >= 1
 
+    # Post-routing global detour-ratio & U-turn audit (clean route exits 0)
+    assert main(["detour-audit", str(bp), str(sp)]) == 0
+    out_det = json.loads(capsys.readouterr().out)
+    assert out_det["ok"] is True
+    assert out_det["flagged_count"] == 0
+
+    # Detouring route with tall U-turn exits 2
+    bad_scen = {
+        "name": "detour",
+        "route": {
+            "tracks": [
+                {
+                    "id": "t1",
+                    "net": "SIG1",
+                    "layer": "TOP",
+                    "w": 0.15,
+                    "pts": [[-4.0, 0.0], [-4.0, -8.0], [4.0, -8.0], [4.0, 2.0]],
+                }
+            ],
+            "vias": [],
+            "arcs": [],
+            "regions": [],
+        },
+    }
+    bad_sp = tmp_path / "bad_detour.json"
+    bad_sp.write_text(json.dumps(bad_scen), encoding="utf-8")
+    assert main(["detour-audit", str(bp), str(bad_sp)]) == 2
+    out_bad_det = json.loads(capsys.readouterr().out)
+    assert out_bad_det["ok"] is False
+    assert "SIG1" in out_bad_det["flagged_nets"]
+
     # Region and taper generators
     assert main(["region", "--net", "+3V3", "--layers", "TOP", "BOT", "--pt-a", "0,0", "--pt-b", "0,0.6"]) == 0
     regs = json.loads(capsys.readouterr().out)

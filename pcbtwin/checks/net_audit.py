@@ -1006,3 +1006,229 @@ def render_net_montage(
         written.append(str(fp))
 
     return written
+
+
+def _mst_length_mm(points: list[tuple[float, float]]) -> float:
+    """Compute Euclidean minimum spanning tree length (mm) via Prim's algorithm."""
+    uniq: list[tuple[float, float]] = []
+    for x, y in points:
+        if not any(math.hypot(x - ux, y - uy) < 1e-4 for ux, uy in uniq):
+            uniq.append((x, y))
+    n = len(uniq)
+    if n < 2:
+        return 0.0
+    in_tree = [False] * n
+    min_dist = [float("inf")] * n
+    min_dist[0] = 0.0
+    total = 0.0
+    for _ in range(n):
+        u = -1
+        best = float("inf")
+        for i in range(n):
+            if not in_tree[i] and min_dist[i] < best:
+                best = min_dist[i]
+                u = i
+        if u < 0:
+            break
+        in_tree[u] = True
+        total += best
+        ux, uy = uniq[u]
+        for v in range(n):
+            if not in_tree[v]:
+                d = math.hypot(ux - uniq[v][0], uy - uniq[v][1])
+                if d < min_dist[v]:
+                    min_dist[v] = d
+    return total
+
+
+def _arc_length_mm(r: float, sa_deg: float, ea_deg: float) -> float:
+    span = (float(ea_deg) - float(sa_deg)) % 360.0
+    if span <= 1e-6:
+        span = 360.0
+    return abs(float(r)) * math.radians(span)
+
+
+def _track_length_mm(track: dict[str, Any]) -> float:
+    segs_spec = track.get("segs")
+    if segs_spec:
+        total = 0.0
+        for sg in segs_spec:
+            if not sg:
+                continue
+            if sg[0] == "L" and len(sg) >= 5:
+                total += math.hypot(float(sg[3]) - float(sg[1]), float(sg[4]) - float(sg[2]))
+            elif sg[0] == "A" and len(sg) >= 6:
+                total += _arc_length_mm(float(sg[3]), float(sg[4]), float(sg[5]))
+        return total
+    pts = track.get("pts", [])
+    return sum(
+        math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+        for i in range(len(pts) - 1)
+    )
+
+
+def _detect_track_u_turns(
+    track: dict[str, Any],
+    *,
+    min_u_turn_mm: float = 2.0,
+) -> list[dict[str, Any]]:
+    """Detect tall same-layer U-turns (orthogonal 90+90 or chamfered 45+45+45+45)."""
+    raw_segs = _track_straight_segments(track)
+    segs: list[tuple[tuple[float, float], float, tuple[float, float], tuple[float, float]]] = []
+    for a, b in raw_segs:
+        u, length = _vec(a, b)
+        if length > 1e-4:
+            segs.append((u, length, a, b))
+    if len(segs) < 3:
+        return []
+
+    turns = [_turn_deg(segs[i][0], segs[i + 1][0]) for i in range(len(segs) - 1)]
+    hits: list[dict[str, Any]] = []
+    i = 0
+    while i < len(segs) - 2:
+        t0 = turns[i]
+        if abs(t0) < 20.0:
+            i += 1
+            continue
+        sign = 1.0 if t0 > 0.0 else -1.0
+        cum = t0
+        matched_j = -1
+        for j in range(i + 2, min(len(segs), i + 5)):
+            tk = turns[j - 1]
+            if tk * sign <= 0.0 or abs(tk) < 20.0:
+                break
+            cum += tk
+            if 150.0 <= abs(cum) <= 210.0:
+                # Anti-parallel flanking legs confirm a true U-turn reversal
+                dot = segs[i][0][0] * segs[j][0][0] + segs[i][0][1] * segs[j][0][1]
+                if dot <= -0.85:
+                    matched_j = j
+                    break
+            elif abs(cum) > 210.0:
+                break
+
+        if matched_j > 0:
+            depth = min(segs[i][1], segs[matched_j][1])
+            bridge = sum(segs[k][1] for k in range(i + 1, matched_j))
+            if depth >= min_u_turn_mm:
+                p_start = segs[i][3]
+                p_end = segs[matched_j][2]
+                hits.append(
+                    {
+                        "layer": track["layer"],
+                        "track_id": track["id"],
+                        "depth_mm": round(depth, 3),
+                        "bridge_mm": round(bridge, 3),
+                        "x": round((p_start[0] + p_end[0]) / 2.0, 4),
+                        "y": round((p_start[1] + p_end[1]) / 2.0, 4),
+                    }
+                )
+                i = matched_j
+                continue
+        i += 1
+    return hits
+
+
+def scan_detour_audit(
+    board: dict[str, Any],
+    route: dict[str, Any] | None,
+    *,
+    skip_nets: set[str] | None = None,
+    placements: dict[str, Any] | None = None,
+    min_ratio: float = 1.65,
+    min_extra_mm: float = 6.0,
+    min_u_turn_mm: float = 2.0,
+) -> dict[str, Any]:
+    """Audit post-routing global detour ratio (actual/pad-MST), via count, and tall U-turns.
+
+    Run after convergence and before ``padfix -> arcify -> finalize`` or cloud/EDA sync
+    to identify nets that benefit from shortest-path shortening and 1-neighbor channel swaps.
+    """
+    skip = {"GND"} if skip_nets is None else set(skip_nets)
+    pads = effective_pad_geoms(board, placements)
+    tracks, vias, arcs, _regions = iter_merged_primitives(board, route)
+
+    net_pads: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+    net_tracks: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_arcs: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_vias: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+
+    for p in pads:
+        if p["net"] and p["net"] not in skip:
+            net_pads[p["net"]].append(p["c"])
+    for t in tracks:
+        if t["net"] and t["net"] not in skip:
+            net_tracks[t["net"]].append(t)
+    for a in arcs:
+        if a["net"] and a["net"] not in skip:
+            net_arcs[a["net"]].append(a)
+    for v in vias:
+        if v["net"] and v["net"] not in skip:
+            net_vias[v["net"]].append(v)
+
+    routed_nets = sorted(set(net_tracks.keys()) | set(net_arcs.keys()) | set(net_vias.keys()))
+    net_rows: list[dict[str, Any]] = []
+    flagged: list[dict[str, Any]] = []
+    total_length = 0.0
+    total_mst = 0.0
+    total_vias = 0
+
+    for net in routed_nets:
+        actual = sum(_track_length_mm(t) for t in net_tracks[net]) + sum(
+            _arc_length_mm(a["r"], a["sa"], a["ea"]) for a in net_arcs[net]
+        )
+        mst = _mst_length_mm(net_pads[net])
+        extra = max(0.0, actual - mst) if mst > 1e-6 else 0.0
+        ratio = (actual / mst) if mst > 1e-6 else None
+        vcnt = len(net_vias[net])
+        u_turns: list[dict[str, Any]] = []
+        for t in net_tracks[net]:
+            u_turns.extend(_detect_track_u_turns(t, min_u_turn_mm=min_u_turn_mm))
+
+        reasons: list[str] = []
+        if ratio is not None and ratio >= min_ratio and extra >= min_extra_mm:
+            reasons.append("DETOUR_RATIO")
+        if u_turns:
+            reasons.append("U_TURN")
+
+        row = {
+            "net": net,
+            "actual_length_mm": round(actual, 3),
+            "pad_mst_mm": round(mst, 3),
+            "extra_mm": round(extra, 3),
+            "detour_ratio": round(ratio, 3) if ratio is not None else None,
+            "via_count": vcnt,
+            "u_turns": u_turns,
+            "flagged": bool(reasons),
+            "reasons": reasons,
+        }
+        net_rows.append(row)
+        total_length += actual
+        total_mst += mst
+        total_vias += vcnt
+        if reasons:
+            flagged.append(row)
+
+    flagged.sort(
+        key=lambda r: (
+            -r["extra_mm"],
+            -(r["detour_ratio"] or 0.0),
+            -len(r["u_turns"]),
+            r["net"],
+        )
+    )
+    return {
+        "ok": len(flagged) == 0,
+        "flagged_count": len(flagged),
+        "total_nets": len(net_rows),
+        "total_length_mm": round(total_length, 3),
+        "total_mst_mm": round(total_mst, 3),
+        "total_vias": total_vias,
+        "thresholds": {
+            "min_ratio": float(min_ratio),
+            "min_extra_mm": float(min_extra_mm),
+            "min_u_turn_mm": float(min_u_turn_mm),
+        },
+        "flagged": flagged,
+        "nets": net_rows,
+    }
