@@ -128,3 +128,9 @@ def test_cli_pipeline_check_padfix_arcify_audit_sync(tmp_path, capsys):
     assert main(["sync", "plan", str(bp), str(sp), "-o", str(plan_p)]) == 0
     out_plan = json.loads(capsys.readouterr().out)
     assert out_plan["add_tracks"] >= 2
+
+    # 3D B2B world-coordinate pad-mating CLI check (self-mated board passes cleanly)
+    assert main(["b2b-check", str(bp), str(bp), "--pair", "U1:U1", "--identical-nets"]) == 0
+    out_b2b = json.loads(capsys.readouterr().out)
+    assert out_b2b["ok"] is True
+    assert out_b2b["total_pins_checked"] == 2

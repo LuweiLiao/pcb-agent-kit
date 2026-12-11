@@ -317,6 +317,9 @@ def _cmd_detour_audit(args: argparse.Namespace) -> int:
         min_ratio=args.min_ratio,
         min_extra_mm=args.min_extra,
         min_u_turn_mm=args.min_u_turn,
+        max_branch_turn_deg=args.max_branch_turn,
+        min_reversals=args.min_reversals,
+        max_branch_segs=args.max_branch_segs,
     )
     if args.output:
         _save_json(args.output, report)
@@ -329,6 +332,46 @@ def _cmd_detour_audit(args: argparse.Namespace) -> int:
                 "total_length_mm": report["total_length_mm"],
                 "total_vias": report["total_vias"],
                 "flagged_nets": [r["net"] for r in report["flagged"][:20]],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if report["ok"] else 2
+
+
+def _cmd_b2b_check(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import check_b2b_mate
+
+    base_board = _load_json(args.base_board)
+    mate_board = _load_json(args.mate_board)
+    pairs: list[tuple[str, str]] = []
+    for raw in args.pair:
+        if ":" not in raw:
+            raise SystemExit(f"Expected BASE_REF:MATE_REF in --pair, got {raw!r}")
+        b_ref, m_ref = raw.split(":", 1)
+        pairs.append((b_ref.strip(), m_ref.strip()))
+    report = check_b2b_mate(
+        base_board,
+        mate_board,
+        pairs,
+        mount=args.mount,
+        angle_deg=args.angle,
+        power_nets=set(args.power_nets) if args.power_nets else None,
+        require_identical_nets=args.identical_nets,
+        pitch_tol_mm=args.pitch_tol,
+        centroid_tol_mm=args.centroid_tol,
+    )
+    if args.output:
+        _save_json(args.output, report)
+    print(
+        json.dumps(
+            {
+                "ok": report["ok"],
+                "mount": report["mount"],
+                "rotation_deg": report["rotation_deg"],
+                "total_pins_checked": report["total_pins_checked"],
+                "max_pitch_err_mm": report["max_pitch_err_mm"],
+                "violation_count": report["violation_count"],
             },
             ensure_ascii=False,
         )
@@ -835,7 +878,7 @@ def build_parser() -> argparse.ArgumentParser:
     # detour-audit
     p_det = sub.add_parser(
         "detour-audit",
-        help="Audit post-routing detour ratios (actual/pad-MST), via counts, and tall same-layer U-turns",
+        help="Audit post-routing detour ratios (actual/pad-MST), via counts, tall U-turns, and pretzel branches",
     )
     p_det.add_argument("board", help="board.json path")
     p_det.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
@@ -843,8 +886,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_det.add_argument("--min-ratio", type=float, default=1.65, help="Flag detour ratio >= threshold (default: 1.65)")
     p_det.add_argument("--min-extra", type=float, default=6.0, help="Flag extra length >= mm (default: 6.0)")
     p_det.add_argument("--min-u-turn", type=float, default=2.0, help="Flag same-layer U-turn leg depth >= mm (default: 2.0)")
+    p_det.add_argument("--max-branch-turn", type=float, default=225.0, help="Flag single-branch cumulative turn >= deg (0 to disable; default: 225.0)")
+    p_det.add_argument("--min-reversals", type=int, default=2, help="Minimum axis reversals for S-curve pretzel detection (default: 2)")
+    p_det.add_argument("--max-branch-segs", type=int, default=6, help="Minimum segments for multi-jog staircase pretzel detection (default: 6)")
     p_det.add_argument("-o", "--output", default="")
     p_det.set_defaults(func=_cmd_detour_audit)
+
+    # b2b-check
+    p_b2b = sub.add_parser(
+        "b2b-check",
+        help="Verify 3D assembly world-coordinate pin-by-pin mating across B2B or castellated boards",
+    )
+    p_b2b.add_argument("base_board", help="Carrier/base board.json path")
+    p_b2b.add_argument("mate_board", help="Daughter/mate board.json path")
+    p_b2b.add_argument("--pair", nargs="+", required=True, help="Connector ref pairs BASE_REF:MATE_REF (e.g. CN1:CN3 CN2:CN2)")
+    p_b2b.add_argument(
+        "--mount",
+        choices=["top-to-bottom", "face-to-face-x", "face-to-face-y"],
+        default="top-to-bottom",
+        help="3D mating orientation (default: top-to-bottom, both boards facing +Z)",
+    )
+    p_b2b.add_argument("--angle", type=float, default=None, help="Optional explicit rotation angle in deg (auto-fitted when >=2 pairs)")
+    p_b2b.add_argument("--power-nets", nargs="*", default=[], help="Additional explicit power rail net names")
+    p_b2b.add_argument("--identical-nets", action="store_true", help="Require exact net-name equality on every mated non-NC pin")
+    p_b2b.add_argument("--pitch-tol", type=float, default=0.15, help="Maximum allowed physical pin pitch offset in mm (default: 0.15)")
+    p_b2b.add_argument("--centroid-tol", type=float, default=0.25, help="Maximum allowed inter-connector centroid drift in mm (default: 0.25)")
+    p_b2b.add_argument("-o", "--output", default="")
+    p_b2b.set_defaults(func=_cmd_b2b_check)
 
     # hv-check
     p_hv = sub.add_parser("hv-check", help="Check IEC 60664-1 high-voltage creepage (around milled slots) and clearance")

@@ -1129,6 +1129,164 @@ def _detect_track_u_turns(
     return hits
 
 
+def _score_simple_branch(
+    layer: str,
+    path: list[tuple[float, float]],
+) -> dict[str, Any] | None:
+    """Collapse collinear segments and compute tortuosity metrics for one simple branch."""
+    raw_vecs: list[tuple[float, float, float, tuple[float, float], tuple[float, float]]] = []
+    for p1, p2 in zip(path, path[1:]):
+        dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+        d = math.hypot(dx, dy)
+        if d > 1e-4:
+            raw_vecs.append((dx / d, dy / d, d, p1, p2))
+    if not raw_vecs:
+        return None
+
+    # Merge consecutive collinear sub-segments (< 2.5 deg) so EDA intersection splits never inflate segs
+    vecs: list[tuple[float, float, float, tuple[float, float], tuple[float, float]]] = [raw_vecs[0]]
+    for ux, uy, d, p1, p2 in raw_vecs[1:]:
+        pux, puy, pd, pp1, _pp2 = vecs[-1]
+        dot = max(-1.0, min(1.0, pux * ux + puy * uy))
+        if math.degrees(math.acos(dot)) <= 2.5:
+            nd = math.hypot(p2[0] - pp1[0], p2[1] - pp1[1])
+            if nd > 1e-4:
+                vecs[-1] = ((p2[0] - pp1[0]) / nd, (p2[1] - pp1[1]) / nd, pd + d, pp1, p2)
+            continue
+        vecs.append((ux, uy, d, p1, p2))
+
+    total_len = sum(v[2] for v in vecs)
+    cum_turn = 0.0
+    revs_x = 0
+    revs_y = 0
+    prev_sx = 0
+    prev_sy = 0
+    for idx, (ux, uy, _d, _p1, _p2) in enumerate(vecs):
+        sx = 1 if ux > 0.1 else (-1 if ux < -0.1 else 0)
+        sy = 1 if uy > 0.1 else (-1 if uy < -0.1 else 0)
+        if sx != 0:
+            if prev_sx != 0 and sx != prev_sx:
+                revs_x += 1
+            prev_sx = sx
+        if sy != 0:
+            if prev_sy != 0 and sy != prev_sy:
+                revs_y += 1
+            prev_sy = sy
+        if idx > 0:
+            pux, puy = vecs[idx - 1][0], vecs[idx - 1][1]
+            dot = max(-1.0, min(1.0, pux * ux + puy * uy))
+            cum_turn += math.degrees(math.acos(dot))
+
+    p_start = vecs[0][3]
+    p_end = vecs[-1][4]
+    chord = math.hypot(p_end[0] - p_start[0], p_end[1] - p_start[1])
+    ratio = total_len / max(chord, 0.01)
+    return {
+        "layer": layer,
+        "segs": len(vecs),
+        "cum_turn_deg": round(cum_turn, 1),
+        "reversals": revs_x + revs_y,
+        "length_mm": round(total_len, 3),
+        "chord_mm": round(chord, 3),
+        "branch_ratio": round(ratio, 3),
+        "start": [round(p_start[0], 3), round(p_start[1], 3)],
+        "end": [round(p_end[0], 3), round(p_end[1], 3)],
+    }
+
+
+def _detect_pretzel_branches(
+    tracks: list[dict[str, Any]],
+    *,
+    max_branch_turn_deg: float = 225.0,
+    min_reversals: int = 2,
+    max_branch_segs: int = 6,
+) -> list[dict[str, Any]]:
+    """Detect S-curve via-slalom / multi-jog 'pretzel' branches on each copper layer."""
+    if max_branch_turn_deg <= 0:
+        return []
+
+    by_layer: dict[str, list[tuple[tuple[float, float], tuple[float, float]]]] = collections.defaultdict(list)
+    for t in tracks:
+        lay = str(t.get("layer", ""))
+        for a, b in _track_straight_segments(t):
+            if math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-4:
+                by_layer[lay].append((a, b))
+
+    hits: list[dict[str, Any]] = []
+    for lay, segs in sorted(by_layer.items()):
+        adj: dict[tuple[float, float], list[tuple[tuple[float, float], int]]] = collections.defaultdict(list)
+
+        def _key(pt: tuple[float, float]) -> tuple[float, float]:
+            return (round(float(pt[0]), 3), round(float(pt[1]), 3))
+
+        for idx, (a, b) in enumerate(segs):
+            ka, kb = _key(a), _key(b)
+            if ka == kb:
+                continue
+            adj[ka].append((kb, idx))
+            adj[kb].append((ka, idx))
+
+        used: set[int] = set()
+        paths: list[list[tuple[float, float]]] = []
+        starts = [v for v, nb in adj.items() if len(nb) != 2]
+        for s in starts:
+            for nxt, eidx in adj[s]:
+                if eidx in used:
+                    continue
+                used.add(eidx)
+                path = [s, nxt]
+                cur = nxt
+                while len(adj[cur]) == 2:
+                    advanced = False
+                    for nn, ne in adj[cur]:
+                        if ne not in used:
+                            used.add(ne)
+                            cur = nn
+                            path.append(cur)
+                            advanced = True
+                            break
+                    if not advanced:
+                        break
+                paths.append(path)
+
+        # Any remaining closed degree-2 loops
+        for idx, (a, b) in enumerate(segs):
+            if idx in used:
+                continue
+            ka, kb = _key(a), _key(b)
+            if ka == kb:
+                continue
+            used.add(idx)
+            path = [ka, kb]
+            cur = kb
+            while True:
+                advanced = False
+                for nn, ne in adj[cur]:
+                    if ne not in used:
+                        used.add(ne)
+                        cur = nn
+                        path.append(cur)
+                        advanced = True
+                        break
+                if not advanced:
+                    break
+            paths.append(path)
+
+        for path in paths:
+            sc = _score_simple_branch(lay, path)
+            if sc is None or sc["length_mm"] < 1.0:
+                continue
+            is_weave = sc["reversals"] >= min_reversals and sc["cum_turn_deg"] >= max_branch_turn_deg
+            is_stair = (
+                sc["segs"] >= max_branch_segs
+                and sc["cum_turn_deg"] >= max_branch_turn_deg
+                and sc["branch_ratio"] >= 1.35
+            )
+            if is_weave or is_stair:
+                hits.append(sc)
+    return hits
+
+
 def scan_detour_audit(
     board: dict[str, Any],
     route: dict[str, Any] | None,
@@ -1138,11 +1296,14 @@ def scan_detour_audit(
     min_ratio: float = 1.65,
     min_extra_mm: float = 6.0,
     min_u_turn_mm: float = 2.0,
+    max_branch_turn_deg: float = 225.0,
+    min_reversals: int = 2,
+    max_branch_segs: int = 6,
 ) -> dict[str, Any]:
-    """Audit post-routing global detour ratio (actual/pad-MST), via count, and tall U-turns.
+    """Audit post-routing global detour ratio (actual/pad-MST), via count, U-turns, and pretzel branches.
 
     Run after convergence and before ``padfix -> arcify -> finalize`` or cloud/EDA sync
-    to identify nets that benefit from shortest-path shortening and 1-neighbor channel swaps.
+    to identify nets that benefit from shortest-path shortening, channel straightening, and 1-neighbor swaps.
     """
     skip = {"GND"} if skip_nets is None else set(skip_nets)
     pads = effective_pad_geoms(board, placements)
@@ -1184,12 +1345,20 @@ def scan_detour_audit(
         u_turns: list[dict[str, Any]] = []
         for t in net_tracks[net]:
             u_turns.extend(_detect_track_u_turns(t, min_u_turn_mm=min_u_turn_mm))
+        pretzels = _detect_pretzel_branches(
+            net_tracks[net],
+            max_branch_turn_deg=max_branch_turn_deg,
+            min_reversals=min_reversals,
+            max_branch_segs=max_branch_segs,
+        )
 
         reasons: list[str] = []
         if ratio is not None and ratio >= min_ratio and extra >= min_extra_mm:
             reasons.append("DETOUR_RATIO")
         if u_turns:
             reasons.append("U_TURN")
+        if pretzels:
+            reasons.append("PRETZEL")
 
         row = {
             "net": net,
@@ -1199,6 +1368,7 @@ def scan_detour_audit(
             "detour_ratio": round(ratio, 3) if ratio is not None else None,
             "via_count": vcnt,
             "u_turns": u_turns,
+            "pretzels": pretzels,
             "flagged": bool(reasons),
             "reasons": reasons,
         }
@@ -1214,6 +1384,7 @@ def scan_detour_audit(
             -r["extra_mm"],
             -(r["detour_ratio"] or 0.0),
             -len(r["u_turns"]),
+            -len(r["pretzels"]),
             r["net"],
         )
     )
@@ -1228,6 +1399,9 @@ def scan_detour_audit(
             "min_ratio": float(min_ratio),
             "min_extra_mm": float(min_extra_mm),
             "min_u_turn_mm": float(min_u_turn_mm),
+            "max_branch_turn_deg": float(max_branch_turn_deg),
+            "min_reversals": int(min_reversals),
+            "max_branch_segs": int(max_branch_segs),
         },
         "flagged": flagged,
         "nets": net_rows,

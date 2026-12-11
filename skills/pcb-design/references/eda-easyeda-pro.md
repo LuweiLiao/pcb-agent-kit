@@ -141,8 +141,10 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
 - **复杂板先关 GND 铺铜逐组布线**：布线与返工阶段先隐藏/暂停 GND 铺铜、保留电源骨架，按信号功能组逐组走通并视觉看图自检；默认 GND 留给用户或按明确授权执行。
 - **弃用自动排版/自动布线出交付板**：自动排版/自动布线在多页高密板上容易产生交叉乱线和低并排率；复杂主控板仍坚持分区手工布局与逐束参数化布线。
 - **离线格式校验与直读**：可用 `lceda-pro format validate --file <path>` 校验 `.esch2` / `.epcb2` / `.epan2`；也可离线解压 `.epro2` / 直读 `.eprj3` 核查真实焊盘网络与引脚映射。
+- **`.epro2` 导出单参数防密码加密铁律（极易踩坑）**：`eda.sys_FileManager.getProjectFile(fileName, password)` 的**第 2 个参数是 ZIP 加密密码，绝不是 `projectUuid`**！若误传 `(projectName, projectUuid)`，导出的 `.epro2` 内部全部条目会被静默加密，导致 `zipfile` 与 `pcbtwin parse-easyeda` 离线回读完全失败；必须**只传 1 个参数 `getProjectFile(projectName)`**，并在导出后用 `zipfile.ZipFile` 校验全部条目 `(zinfo.flag_bits & 0x1) == 0`（`encrypted = 0`）且多板均可被 `pcbtwin` 正常解析。
+- **无头 3D STEP 基板默认厚度只读桩说明**：当前无头环境中 `overwriteCurrentPhysicalStackingConfiguration` 为只读桩，8 层等厚铜板导出的 `3d.step` 中 PCB 基板实体会按引擎默认值输出（如 `1.881 mm`，底面严格锁在 `Z = 0.000 mm`）；真实标称叠层总厚（如 8 层全 2 oz `2.030 mm`）与每层精确铜厚应写入制板说明及后处理修正后的 ODB++ `attrlist`。
 - **多板共库按板去无源丝印框隔离**：当同一项目多块板共用通用 `0402/0201` 封装库而仅需清除高密控制板丝印框“暴风雪”时，严禁直接修改通用封装；应在项目私有库（`PER_LIB`）中克隆专属器件并绑定无丝印封装（保留原符号、3D STEP 与复用块属性），确保配对板零受影响（`AP-37`）。
-- **VIPPO 显式双面盖油与弹簧探针盘禁开钢网**：树脂塞孔盘中孔在封装/过孔属性中显式设置 `topSolderMask=-1000, bottomSolderMask=-1000`（保证 `GTS/GBS` 独立过孔开窗为 `0`，根治过孔阻焊窗打穿反面 `GBO` 字符）；贴片弹簧探针调试/烧录焊盘（如 `1.25 mm` 间距 `Ø0.90 mm` 圆盘）显式设 `topPasteExpansion=-1000` 关闭 `GTP` 钢网，防回流焊锡球拱顶导致探针打滑（`LV-17`、`C-STAMP-05`）。
+- **真·盘中孔全开、预切 `FILL` 安全开窗回填与按板区分盖油**：高密免费盘中孔板上 `≥0.35 mm` 贴片盘与调试圆盘强制居中打孔，`0.40/0.50 mm` 长脚 QFN 可采用焊盘内奇偶径向错位 VIPPO 消除表层外扇废狗腿；若大电流厚铜板采用预切实心 `FILL` 多边形挡住信号盘中孔，可对内层异网 `FILL` 做最小安全圆环开窗并同步回填废弃狗腿孔空洞（`LV-18`）。阻焊策略按每块板定：细密丝印控制板显式设 `topSolderMask=-1000, bottomSolderMask=-1000` 双面盖油护字，大电流厚铜板若指定塞树脂电镀平齐不盖油则保持不盖油；弹簧探针烧录圆盘设 `topPasteExpansion=-1000` 关闭 `GTP` 钢网（`LV-17`、`C-STAMP-05`）。
 - **原生 WebGPU 3D 视觉验收门禁**：布线/ECO 收尾后、交付终审前，使用 JLCEDA Pro 原生 3D 视图（开启丝印，俯视 + 象限放大 + 斜视）独立验收单面占板宽松度（`≤60%`）、0 丝印裁切、3D 器件贴板姿态与 0 碰撞（`verification.md` 门禁 #3）。
 
 ### 2.4 ODB++ 导出与工业级 EM / PDN / 热仿真对接避坑

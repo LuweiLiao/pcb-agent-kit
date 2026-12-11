@@ -9,6 +9,7 @@ import pytest
 from PIL import Image
 
 from pcbtwin.checks import (
+    check_b2b_mate,
     check_body_collisions,
     check_hv_isolation,
     creepage_distance_mm,
@@ -894,3 +895,113 @@ class TestAdSync:
         ver = verify_readback(inc_route, readback_jitter, nets={"NET_1"}, tol_mm=0.01)
         assert ver["ok"] is True
         assert ver["diff"] == (0, 0)
+
+
+# ===========================================================================
+# 5. Pretzel ('ma-hua') short-span branch tortuosity & 3D B2B pad mating
+# ===========================================================================
+
+
+class TestPretzelAndB2BMate:
+    def test_detour_audit_catches_short_pretzel_branch_and_ignores_collinear_splits(self) -> None:
+        board = _make_base_board(
+            comps={
+                "U1": {
+                    "pkg": "QFN",
+                    "side": "TOP",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "rot": 0.0,
+                    "mirror": False,
+                    "vrot": 0.0,
+                    "pads": [
+                        _make_pad("1", "VDD_3V3A", 0.0, 0.0),
+                        _make_pad("2", "VDD_3V3A", 4.0, 0.0),
+                        _make_pad("3", "CLEAN_45", 0.0, 5.0),
+                        _make_pad("4", "CLEAN_45", 4.0, 6.0),
+                    ],
+                }
+            }
+        )
+        # VDD_3V3A: only 4.0 mm pad-to-pad (extra < 6.0 mm, shallow legs < 2.0 mm -> slips past
+        # pure DETOUR_RATIO and U_TURN), yet weaves an S-curve pretzel with >=2 reversals & >225 deg turn.
+        # CLEAN_45: clean 45-deg Z-jog split into 8 collinear sub-segments by EDA intersection splitting.
+        route = {
+            "tracks": [
+                {
+                    "id": "t_pretzel",
+                    "net": "VDD_3V3A",
+                    "layer": "L3",
+                    "w": 0.20,
+                    "pts": [
+                        [0.0, 0.0],
+                        [0.8, 0.8],
+                        [1.4, 0.8],
+                        [2.0, -0.6],
+                        [2.6, -0.6],
+                        [3.3, 0.7],
+                        [4.0, 0.0],
+                    ],
+                },
+                {"id": "c1", "net": "CLEAN_45", "layer": "TOP", "w": 0.15, "pts": [[0.0, 5.0], [0.5, 5.0], [1.0, 5.0], [1.5, 5.0]]},
+                {"id": "c2", "net": "CLEAN_45", "layer": "TOP", "w": 0.15, "pts": [[1.5, 5.0], [2.0, 5.5], [2.5, 6.0]]},
+                {"id": "c3", "net": "CLEAN_45", "layer": "TOP", "w": 0.15, "pts": [[2.5, 6.0], [3.2, 6.0], [4.0, 6.0]]},
+            ],
+            "vias": [],
+            "arcs": [],
+            "regions": [],
+        }
+        rep = scan_detour_audit(board, route)
+        assert rep["ok"] is False
+        flagged_by_net = {r["net"]: r for r in rep["flagged"]}
+        assert "VDD_3V3A" in flagged_by_net
+        assert "PRETZEL" in flagged_by_net["VDD_3V3A"]["reasons"]
+        assert len(flagged_by_net["VDD_3V3A"]["pretzels"]) == 1
+        assert "CLEAN_45" not in flagged_by_net
+
+    def test_b2b_mate_passes_aligned_dual_headers_and_catches_y_mirror_short(self) -> None:
+        # Build a 2-connector dual-row B2B pair (8 pins each, 0.40 mm pitch along Y, rows at +-1.60 mm on base
+        # receptacle vs +-1.30 mm on mate plug — realistic 0.30 mm radial pad offset!)
+        pin_nets_c1 = ["SIG_1", "SIG_2", "GND", "VDD_5V_IN", "VDD_5V_IN", "GND", "USB_DP", "USB_DM"]
+        pin_nets_c2 = ["ETH_TXP", "ETH_TXN", "GND", "+3V3_CORE", "GND", "ETH_MDIO", "CAN1_TX", "CAN1_RX"]
+
+        def _dual_row_pads(nets: list[str], cx: float, cy: float, half_row: float, *, mirror_y: bool = False) -> list[dict]:
+            pads = []
+            for idx, net in enumerate(nets, 1):
+                row_idx = (idx - 1) // 2
+                side = -1.0 if (idx % 2 == 1) else 1.0
+                py_off = (-0.6 + row_idx * 0.4) * (-1.0 if mirror_y else 1.0)
+                pads.append(_make_pad(str(idx), net, cx + side * half_row, cy + py_off, w=0.6, h=0.22))
+            return pads
+
+        base_ok = _make_base_board(
+            comps={
+                "CN1": {"pkg": "B2B_8P_REC", "side": "TOP", "x": 15.0, "y": 0.0, "rot": 90.0, "mirror": False, "vrot": 0.0, "pads": _dual_row_pads(pin_nets_c1, 15.0, 0.0, 1.60)},
+                "CN2": {"pkg": "B2B_8P_REC", "side": "TOP", "x": -15.0, "y": 0.0, "rot": 90.0, "mirror": False, "vrot": 0.0, "pads": _dual_row_pads(pin_nets_c2, -15.0, 0.0, 1.60)},
+            }
+        )
+        # Mate board has shifted origin (+5, +10), bottom plugs with narrower 1.30 mm row half-span, TOP-up mount
+        mate_board = _make_base_board(
+            comps={
+                "CN3": {"pkg": "B2B_8P_PLUG", "side": "BOT", "x": 20.0, "y": 10.0, "rot": 90.0, "mirror": True, "vrot": 0.0, "pads": _dual_row_pads(pin_nets_c1, 20.0, 10.0, 1.30)},
+                "CN2": {"pkg": "B2B_8P_PLUG", "side": "BOT", "x": -10.0, "y": 10.0, "rot": 90.0, "mirror": True, "vrot": 0.0, "pads": _dual_row_pads(pin_nets_c2, -10.0, 10.0, 1.30)},
+            }
+        )
+
+        res_ok = check_b2b_mate(base_ok, mate_board, [("CN1", "CN3"), ("CN2", "CN2")], mount="top-to-bottom")
+        assert res_ok["ok"] is True
+        assert res_ok["total_pins_checked"] == 16
+        assert res_ok["max_pitch_err_mm"] < 0.001
+        assert res_ok["violation_count"] == 0
+
+        # Now simulate stale Y-mirrored footprint on base CN1/CN2 (exact 5V<->GND dead-short bug!)
+        base_mirrored = _make_base_board(
+            comps={
+                "CN1": {"pkg": "B2B_8P_REC_OLD", "side": "TOP", "x": 15.0, "y": 0.0, "rot": 90.0, "mirror": False, "vrot": 0.0, "pads": _dual_row_pads(pin_nets_c1, 15.0, 0.0, 1.60, mirror_y=True)},
+                "CN2": {"pkg": "B2B_8P_REC_OLD", "side": "TOP", "x": -15.0, "y": 0.0, "rot": 90.0, "mirror": False, "vrot": 0.0, "pads": _dual_row_pads(pin_nets_c2, -15.0, 0.0, 1.60, mirror_y=True)},
+            }
+        )
+        res_bad = check_b2b_mate(base_mirrored, mate_board, [("CN1", "CN3"), ("CN2", "CN2")], mount="top-to-bottom")
+        assert res_bad["ok"] is False
+        kinds = {v["kind"] for v in res_bad["violations"]}
+        assert "GND_SHORT_MISMATCH" in kinds

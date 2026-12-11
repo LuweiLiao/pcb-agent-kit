@@ -4,8 +4,10 @@ Exports:
 - Craftsmanship defect scanner & single-net montage renderer (``net_audit``)
 - High-voltage IPC-2221B / IEC 60664-1 clearance & slot-aware creepage checker (``hv_creepage``)
 - True 3D component body collision checker (``body_3d``)
+- 3D assembly world-coordinate B2B / castellated pad-mating verifier (``b2b_mate``)
 - 11-rule schematic geometry collision auditor & red-pen annotator (``sch_audit``)
 """
+from pcbtwin.checks.b2b_mate import check_b2b_mate
 from pcbtwin.checks.body_3d import (
     check_body_collisions,
     load_body_polygons,
@@ -40,6 +42,7 @@ __all__ = [
     "load_body_polygons",
     "transform_body_to_board",
     "check_body_collisions",
+    "check_b2b_mate",
     "audit_schematic_page",
     "audit_schematic_geometry",
     "cluster_issues",
