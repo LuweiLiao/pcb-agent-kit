@@ -504,6 +504,58 @@ def load_override_manifest(path: str | Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def merge_effective_route(
+    live_board: dict[str, Any],
+    target_route: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build effective desired copper state when ``replace_nets`` or ``drop_ad`` is used.
+
+    - Nets in ``replace_nets`` drop all baseline ``live_board`` primitives and keep
+      only primitives drawn in ``target_route``.
+    - Nets NOT in ``replace_nets`` (e.g. multi-drop power rails in a partial ECO)
+      retain all baseline ``live_board`` primitives EXCEPT indices explicitly listed
+      in ``drop_ad`` (``tracks``, ``vias``, ``arcs``, ``regions``), plus any newly
+      drawn primitives in ``target_route``.
+    - When neither ``replace_nets`` nor ``drop_ad`` is present, ``target_route`` is
+      treated as a full-board target and returned as-is.
+    """
+    rt = _unwrap_route(target_route)
+    replace_nets = {str(n) for n in rt.get("replace_nets", []) if n}
+    drop_raw = rt.get("drop_ad") if isinstance(rt.get("drop_ad"), dict) else {}
+    drop_sets = {
+        k: {int(i) for i in drop_raw.get(k, [])}
+        for k in ("tracks", "vias", "arcs", "regions")
+    }
+    has_drop = any(bool(s) for s in drop_sets.values())
+    if not replace_nets and not has_drop:
+        return rt
+
+    def _net_of(kind: str, row: Any) -> str:
+        if isinstance(row, dict):
+            return str(row.get("net") or "")
+        if kind == "vias" and len(row) >= 5:
+            return str(row[4] or "")
+        if len(row) >= 2:
+            return str(row[1] or "")
+        return ""
+
+    merged: dict[str, Any] = {
+        "tracks": [],
+        "vias": [],
+        "arcs": [],
+        "regions": [],
+    }
+    for kind in ("tracks", "vias", "arcs", "regions"):
+        dset = drop_sets[kind]
+        for idx, row in enumerate(live_board.get(kind, [])):
+            net = _net_of(kind, row)
+            if net in replace_nets or idx in dset:
+                continue
+            merged[kind].append(row)
+        merged[kind].extend(rt.get(kind, []))
+    return merged
+
+
 def plan_writeback(
     live_board: dict[str, Any],
     target_route: dict[str, Any],
@@ -515,6 +567,9 @@ def plan_writeback(
 ) -> dict[str, Any]:
     """Compute minimal atomic writeback diff from ``live_board`` to ``target_route``.
 
+    - Supports both full-board replacement routes and selective partial ECOs using
+      ``replace_nets`` + ``drop_ad`` (never ripping up retained multi-drop power
+      copper on non-replaced nets).
     - Strictly preserves all nets listed in ``overrides["frozen_nets"]``.
     - Strictly skips ``GND`` unless ``authorize_gnd=True`` or ``protect_gnd=False``.
     - Emits every add/del primitive with both mm and Altium absolute mil coordinates
@@ -527,9 +582,23 @@ def plan_writeback(
     frozen_nets = {str(n) for n in (overrides or {}).get("frozen_nets", []) if n}
     gnd_protected = bool(protect_gnd) and not bool(authorize_gnd)
 
-    # Extract raw primitives to inspect which nets exist and whether GND/frozen nets were touched
+    replace_nets = {str(n) for n in rt.get("replace_nets", []) if n}
+    drop_raw = rt.get("drop_ad") if isinstance(rt.get("drop_ad"), dict) else {}
+    drop_sets = {
+        k: {int(i) for i in drop_raw.get(k, [])}
+        for k in ("tracks", "vias", "arcs", "regions")
+    }
+    has_drop = any(bool(s) for s in drop_sets.values())
+
+    # Extract raw primitives to inspect which nets exist and compute exact multiset diff
     raw_live = _extract_primitives(live_board, tol_mm=tol_mm)
-    raw_target = _extract_primitives(rt, tol_mm=tol_mm)
+    raw_explicit_target = _extract_primitives(rt, tol_mm=tol_mm)
+    eff_target_dict = merge_effective_route(live_board, rt)
+    raw_target = (
+        _extract_primitives(eff_target_dict, tol_mm=tol_mm)
+        if (replace_nets or has_drop)
+        else raw_explicit_target
+    )
 
     live_nets = {
         item["net"]
@@ -537,18 +606,31 @@ def plan_writeback(
         for _k, item in raw_live[kind]
         if item.get("net")
     }
-    target_nets = {
+    explicit_target_nets = {
         item["net"]
         for kind in ("tracks", "vias", "arcs", "regions")
-        for _k, item in raw_target[kind]
+        for _k, item in raw_explicit_target[kind]
         if item.get("net")
     }
+    dropped_nets: set[str] = set()
+    if has_drop:
+        for kind in ("tracks", "vias", "arcs", "regions"):
+            rows = live_board.get(kind, [])
+            for idx in drop_sets[kind]:
+                if 0 <= idx < len(rows):
+                    row = rows[idx]
+                    net = (
+                        str(row.get("net") or "")
+                        if isinstance(row, dict)
+                        else (str(row[4] or "") if kind == "vias" and len(row) >= 5 else (str(row[1] or "") if len(row) >= 2 else ""))
+                    )
+                    if net:
+                        dropped_nets.add(net)
 
-    replace_nets = set(rt.get("replace_nets", []))
-    if replace_nets:
-        scoped_nets = replace_nets | target_nets
+    if replace_nets or has_drop:
+        scoped_nets = replace_nets | explicit_target_nets | dropped_nets
     else:
-        scoped_nets = live_nets | target_nets
+        scoped_nets = live_nets | explicit_target_nets
 
     skipped_frozen: set[str] = set()
     skipped_gnd = False

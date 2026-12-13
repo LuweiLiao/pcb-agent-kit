@@ -9,6 +9,9 @@
   pt.py tr   SC NET LAYER W x1,y1 x2,y2 [..]    画一段折线（端点离同网焊盘/孔中心 ≤0.05 自动吸附）
   pt.py via  SC NET x,y               打一个孔（落在同网焊盘上 = 盘中孔）
   pt.py rm   SC ID [ID..] | rm SC --net NET     删对象 / 删方案里这根网的全部对象
+  pt.py adobj NET [NET..]             列 AD 原有的线/弧/孔（带下标 t#/a#/v#），决定哪些保留、哪些拆
+  pt.py drop SC t12 a3 v40 r7 ..      在方案里只拆掉这些 AD 原有对象（线 t / 弧 a / 孔 v / 铜皮 r）；--undo 恢复
+  pt.py region SC NET LAYER x,y x,y x,y ..   实心铜皮（多边形；多脚并联/双孔换层用）
   pt.py ls   SC [NET..]               列方案里的线和孔（id、层、点）
   pt.py meas SC NET [NET..]           逐网：线长、段数、孔数、换层、转角角度、非 45° 倍数的拐角、线头是否落中心、连通
   pt.py clr  SC NET.. [--min 0.1]      新线/孔到别的网的铜边距（只量距离，不是 DRC）
@@ -31,7 +34,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CORE = os.path.dirname(os.path.abspath(__file__))
+H = os.path.dirname(CORE)
 BOARD = os.environ.get('PT_BOARD', 'boards/default')
 if '--board' in sys.argv:
     i = sys.argv.index('--board'); BOARD = sys.argv[i + 1]; del sys.argv[i:i + 2]
@@ -40,10 +44,10 @@ SHOTS = os.path.join(BD, 'state', 'shots')
 
 
 def url():
-    r = subprocess.run([sys.executable, '-I', os.path.join(H, 'tools', 'twin_ctl.py'), 'url', BD], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, '-I', os.path.join(CORE, 'twin_ctl.py'), 'url', BD], capture_output=True, text=True)
     u = r.stdout.strip()
     if not u.startswith('http'):
-        sys.exit('孪生服务没在跑：python -I tools/twin_ctl.py start ' + BOARD)
+        sys.exit('孪生服务没在跑：python -I twin_ctl.py start ' + BOARD)
     return u.rstrip('/')
 
 
@@ -177,9 +181,10 @@ def cmd_clr(sc, nets, lim=0.1):
     rep = set(d.get('replace_nets', []))
     pads = [(p['net'], set(p['layers']), p['ax'], p['ay'], p['w'], p['h'], p.get('arot', 0), f"{r}.{p['pin']}")
             for r, c in b['comps'].items() for p in c['pads']]
-    trs = [(t[1], t[0], (t[2], t[3]), (t[4], t[5]), t[6], 'AD') for t in b['tracks'] if t[1] not in rep]
+    dt = set(d.get('drop_ad', {}).get('tracks', [])); dv = set(d.get('drop_ad', {}).get('vias', []))
+    trs = [(t[1], t[0], (t[2], t[3]), (t[4], t[5]), t[6], f'AD t{i}') for i, t in enumerate(b['tracks']) if t[1] not in rep and i not in dt]
     trs += [(t['net'], t['layer'], tuple(x), tuple(y), t['w'], t['id']) for t in d['tracks'] for x, y in zip(t['pts'], t['pts'][1:])]
-    vs = [(v[4], v[0], v[1], v[2], 'AD') for v in b['vias'] if v[4] not in rep] + [(v['net'], v['x'], v['y'], v['d'], v['id']) for v in d['vias']]
+    vs = [(v[4], v[0], v[1], v[2], f'AD v{i}') for i, v in enumerate(b['vias']) if v[4] not in rep and i not in dv] + [(v['net'], v['x'], v['y'], v['d'], v['id']) for v in d['vias']]
     worst = []
     mine = [(t['net'], t['layer'], tuple(x), tuple(y), t['w'], t['id']) for t in d['tracks'] if t['net'] in nets for x, y in zip(t['pts'], t['pts'][1:])]
     for n, L, a, c, w, i in mine:
@@ -249,6 +254,35 @@ def cmd_rm(sc, args):
         P(api('POST', f'/api/scenario/{q(sc)}/design/delete', {'ids': args}))
 
 
+def cmd_adobj(nets):
+    b = board(); ns = set(nets)
+    for i, t in enumerate(b['tracks']):
+        if t[1] in ns:
+            print(f'  t{i:<6} 线 {t[1]:16} {t[0]:4} w{t[6]} ({t[2]:.4f},{t[3]:.4f})->({t[4]:.4f},{t[5]:.4f})')
+    for i, a in enumerate(b['arcs']):
+        if a[1] in ns:
+            print(f'  a{i:<6} 弧 {a[1]:16} {a[0]:4} c({a[2]:.4f},{a[3]:.4f}) r{a[4]} {a[5]}..{a[6]}')
+    for i, r in enumerate(b['regions']):
+        if r[1] in ns:
+            xs = [p[0] for p in r[2]]; ys = [p[1] for p in r[2]]
+            print(f'  r{i:<6} 铜皮 {r[1]:16} {r[0]:4} x[{min(xs):.3f},{max(xs):.3f}] y[{min(ys):.3f},{max(ys):.3f}] {len(r[2])}点')
+    for i, v in enumerate(b['vias']):
+        if v[4] in ns:
+            print(f'  v{i:<6} 孔 {v[4]:16} ({v[0]:.4f},{v[1]:.4f}) {v[5]}-{v[6]}')
+
+
+def cmd_drop(sc, ids):
+    undo = '--undo' in ids
+    ids = [i for i in ids if i != '--undo']
+    body = {'tracks': [int(i[1:]) for i in ids if i[0] == 't'], 'arcs': [int(i[1:]) for i in ids if i[0] == 'a'],
+            'vias': [int(i[1:]) for i in ids if i[0] == 'v'], 'regions': [int(i[1:]) for i in ids if i[0] == 'r']}
+    if undo:
+        cur = design(sc).get('drop_ad', {})
+        body = {k: sorted(set(cur.get(k, [])) - set(body[k])) for k in body}
+        body['add'] = False
+    P(api('POST', f'/api/scenario/{q(sc)}/design/drop_ad', body))
+
+
 def cmd_ls(sc, nets):
     d = design(sc)
     print('重画的网:', d.get('replace_nets', []))
@@ -268,12 +302,13 @@ def measure(sc, nets):
     res = {}
     for n in nets:
         segs = []      # (层, a, b, w, 来源)
+        dt = set(d.get('drop_ad', {}).get('tracks', [])); dv = set(d.get('drop_ad', {}).get('vias', []))
         if n not in rep:
-            segs += [(t[0], (t[2], t[3]), (t[4], t[5]), t[6], 'AD') for t in b['tracks'] if t[1] == n]
+            segs += [(t[0], (t[2], t[3]), (t[4], t[5]), t[6], f'AD t{i}') for i, t in enumerate(b['tracks']) if t[1] == n and i not in dt]
         for t in d['tracks']:
             if t['net'] == n:
                 segs += [(t['layer'], tuple(a), tuple(c), t['w'], t['id']) for a, c in zip(t['pts'], t['pts'][1:])]
-        vias = ([(v[0], v[1]) for v in b['vias'] if v[4] == n] if n not in rep else []) + [(v['x'], v['y']) for v in d['vias'] if v['net'] == n]
+        vias = ([(v[0], v[1]) for i, v in enumerate(b['vias']) if v[4] == n and i not in dv] if n not in rep else []) + [(v['x'], v['y']) for v in d['vias'] if v['net'] == n]
         L = sum(math.dist(a, c) for _, a, c, _, _ in segs)
         layers = sorted({s[0] for s in segs})
         # 转角：同层首尾相接的两段
@@ -450,7 +485,7 @@ def main():
             left = mx - (_t.time() - t0)
             if left < 20:
                 sys.exit(2)
-            r = subprocess.run([sys.executable, '-I', os.path.join(H, 'tools', 'agent_wait.py'), BD, '--timeout', str(int(left))],
+            r = subprocess.run([sys.executable, '-I', os.path.join(CORE, 'agent_wait.py'), BD, '--timeout', str(int(left))],
                                capture_output=True, text=True, encoding='utf-8')
             if r.returncode == 0 and r.stdout.strip().startswith('{'):
                 print(r.stdout.strip()); sys.exit(0)
@@ -479,6 +514,12 @@ def main():
         return cmd_rm(a[0], a[1:])
     if c == 'ls':
         return cmd_ls(a[0], a[1:])
+    if c == 'adobj':
+        return cmd_adobj(a)
+    if c == 'drop':
+        return cmd_drop(a[0], a[1:])
+    if c == 'region':
+        return P(api('POST', f'/api/scenario/{q(a[0])}/design/region', {'net': a[1], 'layer': a[2], 'pts': [pt(x) for x in a[3:]]}))
     if c == 'meas':
         return cmd_meas(a[0], a[1:])
     if c == 'shot':

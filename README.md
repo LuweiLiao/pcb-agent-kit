@@ -28,7 +28,7 @@ pcb-agent-kit/
 ├── skills/
 │   └── pcb-design/                    # Single canonical AI PCB skill (SKILL.md, references/, playbook/, scripts/)
 ├── pcbtwin/                           # Offline PCB digital twin & hand-craftsmanship CLI
-│   ├── cli.py                         # Unified CLI: parse / serve / pt / check / padfix / arcify / finalize / region / taper / audit / detour-audit / b2b-check / gnd-solve / hv-check / body-check / sync / sync-easyeda / sch-audit / sch-easyeda
+│   ├── cli.py                         # Unified CLI: parse / serve / pt / check / padfix / arcify / finalize / region / taper / audit / detour-audit / b2b-check / cutout-check / gnd-solve / hv-check / body-check / sync / sync-easyeda / sch-audit / sch-easyeda
 │   ├── core/                          # Offline OLE .PcbDoc & EasyEDA Pro (.eprj3/.epro2/.epcb2) parsers, board builder, web server, pt CLI
 │   ├── web/                           # Dark-theme interactive Web review workbench (SSE + 4-stage sign-off + 3D preview)
 │   ├── craft/                         # padfix, concentric arcify, zone finalize, solid Region + C1 tangent taper, opt-in multi-layer GND island solver
@@ -101,10 +101,11 @@ pcbtwin taper  --net +3V3 --layer TOP --p1 0,0 --w1 0.50 --p2 0.8,0 --w2 0.20
 pcbtwin detour-audit board.json scenario.json -o detour_report.json
 pcbtwin audit board.json scenario_final.json --montage-dir ./net_montages
 
-# 7. High-voltage IEC 60664-1 creepage, true 3D body collisions & cross-board 3D world-coordinate B2B/castellated pad-mating check
-pcbtwin hv-check   board.json scenario_final.json --hv-config hv_nets.json --grade basic
-pcbtwin body-check board.json --bodies-dir ./fp_bodies --clearance 0.254
-pcbtwin b2b-check  carrier_board.json core_board.json --pair CN1:CN3 CN2:CN2 --mount top-to-bottom
+# 7. High-voltage IEC 60664-1 creepage, internal cutout milling keepout, true 3D body collisions & cross-board 3D world-coordinate B2B/castellated pad-mating check
+pcbtwin hv-check     board.json scenario_final.json --hv-config hv_nets.json --grade basic
+pcbtwin cutout-check board.json scenario_final.json --min-cutout 0.50 --min-outline 0.50
+pcbtwin body-check   board.json --bodies-dir ./fp_bodies --clearance 0.254
+pcbtwin b2b-check    carrier_board.json core_board.json --pair CN1:CN3 CN2:CN2 --mount top-to-bottom
 
 # 8. Multi-layer GND pour simulation & opt-in island stitching solver (GND is protected by default!)
 pcbtwin gnd-solve board.json scenario_final.json --sim-only

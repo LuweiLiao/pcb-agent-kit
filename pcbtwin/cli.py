@@ -261,10 +261,12 @@ def _cmd_taper(args: argparse.Namespace) -> int:
 
 def _cmd_audit(args: argparse.Namespace) -> int:
     from pcbtwin.checks import render_net_montage, scan_craft_defects
+    from pcbtwin.checks._geom import apply_drop_ad
 
     board = _load_json(args.board)
     scen = _load_json(args.scenario)
     route, placements, _ = _unwrap_scenario(scen)
+    board, route = apply_drop_ad(board, route)
     skip = set(args.skip_nets) if args.skip_nets else None
     report = scan_craft_defects(
         board,
@@ -304,10 +306,12 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
 def _cmd_detour_audit(args: argparse.Namespace) -> int:
     from pcbtwin.checks import scan_detour_audit
+    from pcbtwin.checks._geom import apply_drop_ad
 
     board = _load_json(args.board)
     scen = _load_json(args.scenario) if args.scenario else {}
     route, placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
+    board, route = apply_drop_ad(board, route)
     skip = set(args.skip_nets) if args.skip_nets else None
     report = scan_detour_audit(
         board,
@@ -379,12 +383,48 @@ def _cmd_b2b_check(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 2
 
 
+def _cmd_cutout_check(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import check_cutouts
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario) if args.scenario else {}
+    route, _placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
+    skip = set(args.skip_nets) if args.skip_nets else None
+    report = check_cutouts(
+        board,
+        route,
+        min_cutout_clearance_mm=args.min_cutout,
+        min_outline_clearance_mm=args.min_outline,
+        check_outline=not args.no_outline,
+        only_new=args.only_new,
+        skip_nets=skip,
+    )
+    if args.output:
+        _save_json(args.output, report)
+    print(
+        json.dumps(
+            {
+                "ok": report["ok"],
+                "cutouts_checked": report["cutouts_checked"],
+                "severed_count": report["severed_count"],
+                "protrusion_count": report["protrusion_count"],
+                "clearance_count": report["clearance_count"],
+                "violation_count": report["violation_count"],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if report["ok"] else 2
+
+
 def _cmd_hv_check(args: argparse.Namespace) -> int:
     from pcbtwin.checks import check_hv_isolation
+    from pcbtwin.checks._geom import apply_drop_ad
 
     board = _load_json(args.board)
     scen = _load_json(args.scenario) if args.scenario else {}
     route, placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
+    board, route = apply_drop_ad(board, route)
     cfg = _load_json(args.hv_config)
     if isinstance(cfg, dict) and "hv_nets" in cfg:
         hv_nets = cfg["hv_nets"]
@@ -913,6 +953,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_b2b.add_argument("--centroid-tol", type=float, default=0.25, help="Maximum allowed inter-connector centroid drift in mm (default: 0.25)")
     p_b2b.add_argument("-o", "--output", default="")
     p_b2b.set_defaults(func=_cmd_b2b_check)
+
+    # cutout-check
+    p_cut = sub.add_parser(
+        "cutout-check",
+        help="Check internal board cutouts (ISBOARDCUTOUT/slots) severance and milling edge clearance",
+    )
+    p_cut.add_argument("board", help="board.json path")
+    p_cut.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
+    p_cut.add_argument("--min-cutout", type=float, default=0.50, help="Minimum copper-to-cutout margin in mm (default: 0.50)")
+    p_cut.add_argument("--min-outline", type=float, default=0.50, help="Minimum copper-to-outline margin in mm (default: 0.50)")
+    p_cut.add_argument("--no-outline", action="store_true", help="Skip outer board outline check (check internal cutouts only)")
+    p_cut.add_argument("--only-new", action="store_true", help="Inspect only newly added scenario copper")
+    p_cut.add_argument("--skip-nets", nargs="*", default=[])
+    p_cut.add_argument("-o", "--output", default="")
+    p_cut.set_defaults(func=_cmd_cutout_check)
 
     # hv-check
     p_hv = sub.add_parser("hv-check", help="Check IEC 60664-1 high-voltage creepage (around milled slots) and clearance")

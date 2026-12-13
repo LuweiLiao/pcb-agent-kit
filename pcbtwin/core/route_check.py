@@ -96,15 +96,28 @@ def copper(board, design):
     '''按网分好的段和孔：segs[net] = [(层, a, b, w)]，vias[net] = [(x, y, d)]。'''
     segs, vias = {}, {}
     skip = set((design or {}).get('replace_nets', []))   # 方案里重画的网：不计 AD 现有的铜
-    for t in board.get('tracks', []):
-        if t[1] not in skip:
+    drop = (design or {}).get('drop_ad', {})               # 只拆 AD 原有的部分对象（按 board.json 下标）
+    dt, da, dv = set(drop.get('tracks', [])), set(drop.get('arcs', [])), set(drop.get('vias', []))
+    dr = set(drop.get('regions', []))
+    for i, reg in enumerate(board.get('regions', [])):
+        lay, net, pts = reg[0], reg[1], reg[2]
+        if not net or net == 'GND' or net in skip or i in dr or len(pts) < 3:
+            continue
+        ring = list(pts) + [pts[0]]
+        for p0, p1 in zip(ring, ring[1:]):
+            segs.setdefault(net, []).append((lay, tuple(p0), tuple(p1), 0.10))
+        cx = sum(q[0] for q in pts) / len(pts); cy = sum(q[1] for q in pts) / len(pts)
+        for p0 in pts:
+            segs.setdefault(net, []).append((lay, (cx, cy), tuple(p0), 0.10))
+    for i, t in enumerate(board.get('tracks', [])):
+        if t[1] not in skip and i not in dt:
             segs.setdefault(t[1], []).append((t[0], (t[2], t[3]), (t[4], t[5]), t[6]))
-    for a in board.get('arcs', []):
-        if a[1] not in skip:
+    for i, a in enumerate(board.get('arcs', [])):
+        if a[1] not in skip and i not in da:
             for net, lay, p0, p1, w in _arc_segments(a):
                 segs.setdefault(net, []).append((lay, p0, p1, w))
-    for v in board.get('vias', []):
-        if v[4] not in skip:
+    for i, v in enumerate(board.get('vias', [])):
+        if v[4] not in skip and i not in dv:
             vias.setdefault(v[4], []).append((v[0], v[1], v[2]))
     for t in (design or {}).get('tracks', []):
         for a, b in zip(t['pts'], t['pts'][1:]):

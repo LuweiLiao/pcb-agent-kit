@@ -27,6 +27,40 @@ def unwrap_route(route: dict[str, Any] | None) -> dict[str, Any]:
     return route
 
 
+def apply_drop_ad(
+    board: dict[str, Any],
+    route: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Apply selective ``drop_ad`` baseline index removals idempotently.
+
+    Returns ``(filtered_board, route_without_drop_ad)`` so downstream geometry
+    auditors (``audit``, ``detour-audit``, ``cutout-check``, ``hv-check``) see
+    the exact retained baseline copper without mutating caller dicts or
+    double-dropping when a caller already pre-filtered ``board``.
+    """
+    if not route:
+        return board, route
+    rt = unwrap_route(route)
+    drop = rt.get("drop_ad")
+    if not isinstance(drop, dict) or not any(drop.get(k) for k in ("tracks", "arcs", "vias", "regions")):
+        return board, route
+
+    new_board = dict(board)
+    for key in ("tracks", "arcs", "vias", "regions"):
+        raw_idxs = drop.get(key)
+        if not raw_idxs or key not in new_board:
+            continue
+        idx_set = {int(i) for i in raw_idxs}
+        new_board[key] = [row for i, row in enumerate(new_board[key]) if i not in idx_set]
+
+    new_rt = {k: v for k, v in rt.items() if k != "drop_ad"}
+    if route is not rt and isinstance(route.get("route"), dict):
+        wrapped = dict(route)
+        wrapped["route"] = new_rt
+        return new_board, wrapped
+    return new_board, new_rt
+
+
 def board_layers(board: dict[str, Any]) -> list[str]:
     """Return ordered copper layer names from a board dictionary."""
     layers = board.get("layers")

@@ -40,8 +40,11 @@ python -I tools/twin_ctl.py start <board_dir>
 | `pt.py look NET..` | 查该组网的焊盘（层/坐标/尺寸）、AD 现有线孔、周围 2 mm 邻网/器件与分类依据 |
 | `pt.py new SC NET..` | 从 `work` 复制方案 `SC`，并把这些网标为“重画”（不再计 AD 原线） |
 | `pt.py tr SC NET LAYER W x,y x,y ..` | 画折线（端点 ≤0.05 mm 自动吸附焊盘/孔中心） |
-| `pt.py via SC NET x,y` | 打孔（落同网焊盘中心 = 盘中孔） |
-| `pt.py rm SC ID..` / `rm SC --net NET` | 删除指定对象或整网 |
+| `pt.py via SC NET x,y` | 打孔（落同网焊盘中心 = 盘中孔；板目录下放 `twin.json` 设 `{"via_d": 0.40, "via_h": 0.30}` 可按板覆盖默认孔径） |
+| `pt.py region SC NET LAYER x,y x,y x,y ..` | 画实心铜皮多边形（多脚并联/双孔换层包覆） |
+| `pt.py adobj NET..` | 列出原板既有线/弧/孔/铜区及其下标（`t# / a# / v# / r#`），供局部返工甄别保留或拆除 |
+| `pt.py drop SC t12 a3 v40 r7 .. [--undo]` | 按对象索引在方案中只拆指定原板旧铜（`drop_ad`），**多点电源网局部返工必用（严禁放进 `replace_nets` 误拆全板电源）** |
+| `pt.py rm SC ID..` / `rm SC --net NET` | 删除方案新增的指定对象或整网 |
 | `pt.py ls SC [NET..]` | 列出方案里的线和孔 |
 | `pt.py meas SC NET..` | 量线长、孔数、层、转角、问题转角、偏心线头、连通与组内长度差 |
 | `pt.py shot SC NET.. [--layer L]` | 截全组图 + 每个焊盘放大图（~6 s），打印路径并用 Read 看图 |
@@ -84,7 +87,7 @@ python -I tools/twin_ctl.py start <board_dir>
    - **Batch 3（分电压电源主干补强 + 实心 `Region` 铜皮精修）**：多排电源针/双孔换层全改居中齐边 VIPPO + 双层同位倒角实心 `Region` 铜皮，异宽线交接配 `C1` 相切渐变铜皮，推网页三审。
    - **Batch 4（全板逐网显微镜自查 + 去麻花拉直 + 派生圆弧 + 写回 EDA）**。
 2. **强校验与显微镜级全板自检**：
-   - **孪生校验器与跨板三维对插必查项**：确认校验器已动态叠加 `placements` 器件位移（防旧坐标盲区）；跑完欧氏间距、连通性后，额外运行**拐角/V 顶/假 90° 帽/短 Z 折/孤立长斜线/跨线段 45° Y-T 交汇角/组并排率**专项扫描，以及板级领域检查器（如高压 10 mm 绕槽+内层投影 `hvchk2`、真实 STEP 3D `bodycheck`、多板 B2B/邮票孔三维世界坐标逐针网络配对 `pcbtwin b2b-check`）。
+   - **孪生校验器、板内开槽与跨板三维对插必查项**：确认校验器已动态叠加 `placements` 器件位移（防旧坐标盲区）；跑完欧氏间距、连通性后，额外运行**拐角/V 顶/假 90° 帽/短 Z 折/孤立长斜线/跨线段 45° Y-T 交汇角/组并排率**专项扫描，以及板级领域检查器（如**板内机械铣槽截断与内外板边 `≥0.50 mm` 铣刀净空 `pcbtwin cutout-check`**、高压 10 mm 绕槽+内层投影 `hvchk2`、真实 STEP 3D `bodycheck`、多板 B2B/邮票孔三维世界坐标逐针网络配对 `pcbtwin b2b-check`）。局部 ECO 写回前，还须按母 `Polygon` 外轮廓扣全部异网固定铜+避让带并做 `RemoveNecks` 开运算预审，杜绝新增信号线或过孔把原有电源覆铜挤断成孤岛（`AP-41`、`RT-22`）。
    - **全板逐网单独高亮拼图**：对全板全部网络逐一生成单网高亮联排拼图，肉眼逐页过筛，先建红/黄圈编号缺陷台账，再回源脚本统一清零并出同坐标绿圈复核图。
    - **收敛后全局绕行比、U 型折返与短距“麻花线”审计（进 `padfix` 前必过门禁，`RT-20` / `RT-21`）**：全网走通后、派生圆弧或写回 EDA/云端前，必须运行 `pcbtwin detour-audit` 同时扫描：① 每网 `actual_length / pad_MST_length ≥ 1.65×` 且 `extra ≥ 6.0 mm` 的长绕行；② 同层高耸 U 型折返；③ **单层度-2 支线连续折返的短距 S 形“麻花线”（`PRETZEL`：`reversals ≥ 2` 且 `cum_turn_deg ≥ 225°`，或短枝 `segs ≥ 6` 且 `cum_turn_deg ≥ 225°`、`L/D ≥ 1.35`）**，将所有绕桩扭结拉直为干净单调平行走廊。
    - **独立 Fresh-Context 红笔视觉 Critic**：复杂整板在自我验收后，可派一个无历史包袱的全新只读 Critic Worker 逐层逐网审 30+ 张高清图册，专门猎杀 `>2×` 绕路、敏感模拟与高速数字长并行（压至 `≤1.5 mm`）、表层屏蔽地铜破碎等 DRC 看不见的病灶；全部 P0 清零后才允许进入派生后处理。
@@ -119,6 +122,7 @@ python -I tools/twin_ctl.py start <board_dir>
 | `pcbtwin audit <board.json> <scenario.json> [--montage-dir DIR]` | 全板 45° Y/T 酸阱、V 顶/Z 折、啃边过孔、鼓包扫描 + 逐网独立高亮拼图 |
 | `pcbtwin detour-audit <board.json> [scenario.json]` | 收敛后全局绕行比（`L/MST`）、高耸 U 型折返与短距 S 形“麻花线”（`PRETZEL` 单枝折返/累计转角）审计 |
 | `pcbtwin b2b-check <base.json> <mate.json> --pair CN1:CN3 ...` | 跨板 B2B / 邮票孔三维装配世界坐标逐针物理配对与单轴镜像 `5V↔GND` 死短路拦截 |
+| `pcbtwin cutout-check <board.json> [scenario.json]` | 板内机械开槽（`ISBOARDCUTOUT` / NPTH 槽）铣断拦截与内/外铣边 `≥0.50 mm` 净空检查 |
 | `pcbtwin hv-check` / `pcbtwin body-check` | IEC 60664-1 绕槽高压爬电校验 / 真实 3D 器件本体防撞校验 |
 | `pcbtwin gnd-solve [--sim-only \| --authorize-gnd]` | 多层 GND 铺铜孤岛仿真与细网格缝合求解（默认锁定，须显式 `--authorize-gnd` 解锁） |
 | `pcbtwin sync detect-overrides / plan / verify` | Altium 双向同步：冻结用户 AD 手改 → 生成原子写回清单（mil）→ 回读 `diff = (0, 0)` 签核 |

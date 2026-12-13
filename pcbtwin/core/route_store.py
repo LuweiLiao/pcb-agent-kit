@@ -12,6 +12,12 @@ import sys
 SNAP = 0.05
 W_DEF = 0.1              # 默认线宽 mm（信号线；电源线宽由 agent 自己给）
 VIA_D, VIA_H = 0.30, 0.15   # 全板一种孔：盘 0.30 / 孔 0.15（同 twin-core rgeom 11-23）
+# 板目录 twin.json 里的 via_d / via_h 覆盖默认（不同板孔径不同，例如 8 层载板 0.40/0.30 mm）
+try:
+    _tj = json.load(open(os.path.join(os.environ.get('PT_BOARD', ''), 'twin.json'), encoding='utf-8'))
+    VIA_D, VIA_H = float(_tj.get('via_d', VIA_D)), float(_tj.get('via_h', VIA_H))
+except Exception:
+    pass
 
 
 def empty_design():
@@ -82,6 +88,16 @@ def add_track(board, s, net, layer, pts, w=None):
     t = {'id': _nid(d, 't'), 'net': net, 'layer': layer, 'w': round(float(w) if w else W_DEF, 5), 'pts': pts}
     d['tracks'].append(t)
     return t
+
+
+def add_region(board, s, net, layer, pts):
+    '''实心铜皮（多边形，mm）。'''
+    d = design_of(s)
+    if len(pts) < 3:
+        raise ValueError('铜皮至少 3 个点')
+    r = {'id': _nid(d, 'r'), 'net': net, 'layer': layer, 'pts': [[round(float(x), 4), round(float(y), 4)] for x, y in pts]}
+    d['regions'].append(r)
+    return r
 
 
 def add_via(board, s, net, x, y, dia=None, hole=None, snap_pad=True):

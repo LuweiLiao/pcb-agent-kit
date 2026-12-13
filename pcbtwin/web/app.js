@@ -151,7 +151,8 @@ function draw(P) {
     if (cuShow[L]) {
       g.strokeStyle = col; g.fillStyle = col; g.globalAlpha = 0.5;
       const rep = new Set((d && d.replace_nets) || []);   // [pcbtwin] 方案里重画的网：不画 AD 原来的线
-      for (const t of board.tracks) if (t[0] === L && !rep.has(t[1])) { g.lineWidth = Math.max(1, t[6] * view.s); g.beginPath(); g.moveTo(...w2s(cv, t[2], t[3])); g.lineTo(...w2s(cv, t[4], t[5])); g.stroke(); }
+      const dropT = new Set(((d && d.drop_ad) || {}).tracks || []);   // [pcbtwin] 方案里拆掉的 AD 原线（按下标）
+      for (let ti = 0; ti < board.tracks.length; ti++) { const t = board.tracks[ti]; if (t[0] !== L || rep.has(t[1]) || dropT.has(ti)) continue; { g.lineWidth = Math.max(1, t[6] * view.s); g.beginPath(); g.moveTo(...w2s(cv, t[2], t[3])); g.lineTo(...w2s(cv, t[4], t[5])); g.stroke(); } }
       for (const rg of board.regions) if (rg[0] === L) { poly(rg[2]); g.fill(); }
       g.globalAlpha = 1;
     }
@@ -194,7 +195,7 @@ function draw(P) {
   }
   g.globalAlpha = 1;
   if (desOn && hiTrack) drawHiTrack(P, g, cv, line);
-  if (Object.values(cuShow).some((v) => v)) { g.strokeStyle = MULTI; g.lineWidth = 1; const repV = new Set((d && d.replace_nets) || []); for (const v of board.vias) { if (repV.has(v[4])) continue; const [X, Y] = w2s(cv, v[0], v[1]); g.beginPath(); g.arc(X, Y, Math.max(1.5, v[2] / 2 * view.s), 0, 7); g.stroke(); } }
+  if (Object.values(cuShow).some((v) => v)) { g.strokeStyle = MULTI; g.lineWidth = 1; const repV = new Set((d && d.replace_nets) || []); const dropV = new Set(((d && d.drop_ad) || {}).vias || []); for (let vi = 0; vi < board.vias.length; vi++) { const v = board.vias[vi]; if (repV.has(v[4]) || dropV.has(vi)) continue; const [X, Y] = w2s(cv, v[0], v[1]); g.beginPath(); g.arc(X, Y, Math.max(1.5, v[2] / 2 * view.s), 0, 7); g.stroke(); } }
   // 丝印：器件框 + 位号（远面先画）；可选按模块着色
   const modOn = $('showMod').checked;
   for (const side of [near === 'TOP' ? 'BOT' : 'TOP', near]) {

@@ -363,6 +363,8 @@ class Twin:
                 r = RS.add_track(self.board, s, d['net'], d['layer'], d['pts'], d.get('w'))
             elif op == 'via':
                 r = RS.add_via(self.board, s, d['net'], d['x'], d['y'], d.get('d'), d.get('h'))
+            elif op == 'region':
+                r = RS.add_region(self.board, s, d['net'], d['layer'], d['pts'])
             elif op == 'delete':
                 r = {'deleted': RS.delete(s, d['ids'])}
             elif op == 'delete_net':
@@ -372,6 +374,12 @@ class Twin:
             elif op == 'replace_nets':  # 声明这些网在方案里重画：检查和网页都不再计 AD 原来的线和孔
                 RS.design_of(s)['replace_nets'] = sorted(set(d.get('nets') or []))
                 r = {'replace_nets': RS.design_of(s)['replace_nets']}
+            elif op == 'drop_ad':      # 只拆 AD 原有的部分对象：{"tracks":[下标],"arcs":[..],"vias":[..]}，add=True 追加
+                dd = RS.design_of(s).setdefault('drop_ad', {'tracks': [], 'arcs': [], 'vias': [], 'regions': []})
+                for k in ('tracks', 'arcs', 'vias', 'regions'):
+                    cur = set(dd.get(k, [])) if d.get('add', True) else set()
+                    dd[k] = sorted(cur | set(int(i) for i in d.get(k, [])))
+                r = {'drop_ad': {k: len(v) for k, v in dd.items()}}
             elif op == 'replace':      # 整份替换（agent 离线算好一次推上来）
                 route = d.get('route', d)
                 for k, v in RS.empty_design().items():
