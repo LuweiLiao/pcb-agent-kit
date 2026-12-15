@@ -150,6 +150,12 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
 - **真·盘中孔全开、预切 `FILL` 安全开窗回填与按板区分盖油**：高密免费盘中孔板上 `≥0.35 mm` 贴片盘与调试圆盘强制居中打孔，`0.40/0.50 mm` 长脚 QFN 可采用焊盘内奇偶径向错位 VIPPO 消除表层外扇废狗腿；若大电流厚铜板采用预切实心 `FILL` 多边形挡住信号盘中孔，可对内层异网 `FILL` 做最小安全圆环开窗并同步回填废弃狗腿孔空洞（`LV-18`）。阻焊策略按每块板定：细密丝印控制板显式设 `topSolderMask=-1000, bottomSolderMask=-1000` 双面盖油护字，大电流厚铜板若指定塞树脂电镀平齐不盖油则保持不盖油；弹簧探针烧录圆盘设 `topPasteExpansion=-1000` 关闭 `GTP` 钢网（`LV-17`、`C-STAMP-05`）。
 - **原生 WebGPU 3D 视觉验收门禁与盖油盘中孔黑点渲染假象**：布线/ECO 收尾后、交付终审前，使用 JLCEDA Pro 原生 3D 视图（开启丝印，俯视 + 象限放大 + 斜视）独立验收单面占板宽松度（`≤60%`）、0 丝印裁切、3D 器件贴板姿态与 0 碰撞（`verification.md` 门禁 #3）。注意 WebGPU 3D 着色器即便对已显式双面盖油（`top/bottomSolderMask=-1000`、`GTS/GBS` 独立过孔开窗 `= 0`）的树脂塞孔电镀盖帽 VIPPO 仍会绘制钻孔黑点，高倍特写下看似压丝印笔画——须交叉核对真实 `GTS/GBS` 叠 `GTO/GBO` 交集为 `0` 以区分着色器假象与真开窗破字。
 
+#### 铺铜缺口和半孔提示的复查
+
+- 孔边出现双圈或偏心缺口时，分别显示全层、顶层、底层的禁铺对象，按中心和作用层与钻孔表对齐。核实用途后再决定是否清理，见 [AP-44](../playbook/anti-patterns.md#ap-44-安装孔已经对齐外层依旧出现偏心缺铜)。
+- 在 `Safe Spacing` 矩阵中按行、列名称找 `Board Outline` 与 `TH Pad`、`Hole` 的交叉项。三角矩阵中两项可能分属不同行，不能沿同一行按下标猜。对照 [C-STAMP-07](../playbook/circuits/邮票孔模块.md#c-stamp-07-邮票半孔与板框的间距例外只用于已确认的孔) 做单孔试验，保存后逐项比较局部与默认矩阵，并核对区域绑定的规则名。
+- 并列多个窗口时，先核实工程标识及当前 PCB 文档标识。保存后区分原画布回读、重新导出和独立会话重开。保留用户窗口，按约定恢复整板视图。
+
 ### 2.4 ODB++ 导出与工业级 EM / PDN / 热仿真对接避坑
 - 调用 `eda.pcb_ManufactureData.getOpenDatabaseDoublePlusFile()` 可直接导出标准 `.tgz` 格式 **ODB++** 制造数据库，对接 MATLAB RF PCB Toolbox、ANSYS SIwave / EDB 与 Icepak 等工业多物理场求解器。
 - **导入仿真前必须完成三项实证核修（否则 IR-Drop 与电热结果严重失真）**：
