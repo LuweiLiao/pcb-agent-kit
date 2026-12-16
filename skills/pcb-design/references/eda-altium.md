@@ -13,7 +13,7 @@
 ## 用户在 AD 里手改与物理备份
 
 - 用户会在两次写入之间手改。每次写之前先读回 AD 当前状态，和自己上次的回读比，找出用户改了什么，把这些改动冻结进自己的方案，再只写差异部分（增量写）。
-- **绝不轻信 `dry_run='true'`**（部分批量自由图元接口未真正拦截真板修改）：每次批量写入前必先 `pcb_save_copy_as` 做物理备份；不给只读查网表传 `force_recompile=true`（可能无条件触发 `SaveAllDirty` 刷盘原件）。
+- **绝不轻信 `dry_run='true'`**（部分批量自由图元接口未真正拦截真板修改）：每次批量写入前必先 `pcb_save_copy_as` 做物理备份；注意 AD 执行另存副本后可能将 `.PrjPcb` 工程文件内的当前 PCB 成员引用悄悄改指到备份路径，操作结束重开工程时必须核对并恢复 `.PrjPcb` 指向正式 `.PcbDoc`。不给只读查网表传 `force_recompile=true`（可能无条件触发 `SaveAllDirty` 刷盘原件）。
 
 ## 崩溃避坑与免人工自愈
 
@@ -54,7 +54,8 @@
 
 - **批量改多边形**：发 `P` 行后面必须跟完整 `s` 外框顶点行，只发 `P` 行会把下一行当顶点写坏外形并弹 `List index out of bounds` 挂死接口。
 - **ECO 后铺铜搁置（Shelved）**：大规模 ECO 后 AD 会将历史多边形置为搁置状态（原网名藏在 `RESTORENET`），普通 `pcb_repour_polygons` 不会恢复；须先调 `obj_run_process("PCB:ShelvePolygons", "")` 解除搁置再重灌。
-- **防 `Repour All` GND 吞噬同层正电源条带**：按默认顺序灌铜时整板 GND 会吞掉同层窄电源铜带；且 8 层一次全铺易 300s 超时或漏掉内层（`MidLayer5/6`）。标准工序：**先删整板 GND 多边形 → 重灌所有正电源铜带 → 建/恢复 GND 多边形 → 仅 `Repour Selected` 分层重灌 GND**（内层遗漏的按轮廓单块重铺并回读面积）。
+- **防 `Repour All` GND 吞噬同层正电源条带与小铜区面积阈值静默清空**：按默认顺序灌铜时整板 GND 会吞掉同层窄电源铜带；且 8 层一次全铺易 300s 超时或漏掉内层（`MidLayer5/6`）。标准工序：**先删整板 GND 多边形 → 重灌所有正电源铜带 → 建/恢复 GND 多边形 → 仅 `Repour Selected` 分层重灌 GND**（内层遗漏的按轮廓单块重铺并回读面积）。将电源走线批量转原生 Solid 铺铜时，须逐块核对保存重开后的非空状态：AD 默认按面积剔除小孤岛/死铜的选项可能把跨度较短的紧凑供电铜区整块静默清空，须单独关闭或调低该对象面积剔除阈值并确认旧电源线弧归零（`RT-24`）。
+- **不装件独立锡膏图元与内层零孔环投影**：① 预留不装（`DNP=Yes / Fitted=No`）器件关闭焊盘锡膏扩展后，还须检查并清除封装自带的独立 `Top/Bottom Paste Region` 图元，否则钢网仍会开孔印锡；② 部分多层板在内电层将普通穿孔的该层焊环置零，离线复核内层连通与异网间距时必须按各层实际孔环（置零层按钻孔外沿）计算，直接把外层全孔环投影到内层会制造假短路报警。
 - **规则框（Room vs `InRegionAbsolute`）与跨层误伤**：每次 ECO 默认勾选 `Remove Rooms` 会删掉 `U1_BGA` 等手工 Room；BGA 局部细线宽规则改用不依赖 Room 的 **`InRegionAbsolute(...)`**，并显式限定信号层，防止全层作用域误伤 `L6-PWR` 或 `BOT` 粗电源线！
 - **BGA `0.1 µm` 量化擦边**：`0.65 mm` 球距打 `0.30 mm` 孔走 `0.10 mm` 线时，理论余量 `0.1250 mm` 经 mil 定点量化变成 `4.917 < 4.921 mil` 爆百条 DRC；框内改用 `0.090~0.095 mm` 穿双孔通道，出框边界切段扩回 `≥0.100 mm`。
 - **真单层原生截图与高亮替代**：仅调 `pcb_set_layer_visibility` 不会触发画布重绘（拍出假单层图）；须保存 `pcb_get_layer_display` → 仅留目标铜层 + `MultiLayer` → 调 `obj_run_process("PCB:SetCurrentLayer", "LayerName=NextSignal")` 强制重绘 → 拍完恢复全彩 `fit`；单层模式下 `obj_highlight_net` 截图无像素变化，改用 `obj_select`（白色高亮）拍完立刻 `obj_deselect_all` + `obj_clear_highlights`。

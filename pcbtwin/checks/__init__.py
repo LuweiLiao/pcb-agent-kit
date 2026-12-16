@@ -6,10 +6,12 @@ Exports:
 - True 3D component body collision checker (``body_3d``)
 - 3D assembly world-coordinate B2B / castellated pad-mating verifier (``b2b_mate``)
 - Internal board cutout severance & milling keepout checker (``cutout``)
+- Raw-geometry pre-fab DFM & redundant signal trace loop checker (``fab_dfm``)
 - 11-rule schematic geometry collision auditor & red-pen annotator (``sch_audit``)
 """
 from pcbtwin.checks.b2b_mate import check_b2b_mate
 from pcbtwin.checks.cutout import check_cutouts
+from pcbtwin.checks.fab_dfm import check_fab_dfm
 from pcbtwin.checks.body_3d import (
     check_body_collisions,
     load_body_polygons,
@@ -46,6 +48,7 @@ __all__ = [
     "check_body_collisions",
     "check_b2b_mate",
     "check_cutouts",
+    "check_fab_dfm",
     "audit_schematic_page",
     "audit_schematic_geometry",
     "cluster_issues",

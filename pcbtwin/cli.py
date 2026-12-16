@@ -461,6 +461,40 @@ def _cmd_hv_check(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 2
 
 
+def _cmd_fab_check(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import check_fab_dfm
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario) if args.scenario else None
+    res = check_fab_dfm(
+        board,
+        scen,
+        min_hole_gap_mm=args.min_hole_gap,
+        min_mask_web_mm=args.min_mask_web,
+        default_mask_exp_mm=args.mask_exp,
+        min_pad_edge_mm=args.min_pad_edge,
+        skip_castellated=args.skip_castellated,
+        include_power_loops=args.include_power_loops,
+        skip_nets=set(args.skip_nets) if args.skip_nets else None,
+        power_nets=set(args.power_nets) if args.power_nets else None,
+    )
+    if args.output:
+        _save_json(args.output, res)
+    print(
+        json.dumps(
+            {
+                "ok": res["ok"],
+                "error_count": res["error_count"],
+                "warning_count": res["warning_count"],
+                "counts": res["counts"],
+                "violations": len(res["violations"]),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if res["ok"] else 2
+
+
 def _cmd_body_check(args: argparse.Namespace) -> int:
     from pcbtwin.checks import check_body_collisions, load_body_polygons
 
@@ -968,6 +1002,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_cut.add_argument("--skip-nets", nargs="*", default=[])
     p_cut.add_argument("-o", "--output", default="")
     p_cut.set_defaults(func=_cmd_cutout_check)
+
+    # fab-check
+    p_fab = sub.add_parser(
+        "fab-check",
+        help="Run raw-geometry pre-fab DFM (drill-to-drill, cross-net mask bridge, pad-to-edge/cutout) & redundant signal trace loop checks",
+    )
+    p_fab.add_argument("board", help="board.json path")
+    p_fab.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
+    p_fab.add_argument("--min-hole-gap", type=float, default=0.20, help="Minimum drill-edge to drill-edge distance in mm (default: 0.20)")
+    p_fab.add_argument("--min-mask-web", type=float, default=0.075, help="Minimum cross-net solder-mask bridge in mm (default: 0.075)")
+    p_fab.add_argument("--mask-exp", type=float, default=0.0508, help="Default per-side solder-mask expansion in mm (default: 0.0508 = 2 mil)")
+    p_fab.add_argument("--min-pad-edge", type=float, default=0.20, help="Minimum fixed-pad copper distance to board outline/cutouts in mm (default: 0.20)")
+    p_fab.add_argument("--skip-castellated", action="store_true", help="Skip outer-outline pad clearance check for edge-straddling castellated pads")
+    p_fab.add_argument("--include-power-loops", action="store_true", help="Also report single-layer trace cycles on power/ground nets")
+    p_fab.add_argument("--skip-nets", nargs="*", default=[])
+    p_fab.add_argument("--power-nets", nargs="*", default=[])
+    p_fab.add_argument("-o", "--output", default="")
+    p_fab.set_defaults(func=_cmd_fab_check)
 
     # hv-check
     p_hv = sub.add_parser("hv-check", help="Check IEC 60664-1 high-voltage creepage (around milled slots) and clearance")
