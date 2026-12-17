@@ -495,6 +495,37 @@ def _cmd_fab_check(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 2
 
 
+def _cmd_bom_audit(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import audit_bom_sync, load_bom_rows
+
+    board = _load_json(args.board)
+    bom_rows = load_bom_rows(args.bom) if args.bom else None
+    res = audit_bom_sync(
+        board,
+        bom_rows,
+        min_hole_clearance_mm=args.min_hole_clearance,
+        check_comment_automatch=not args.no_comment_check,
+        check_package_ceiling=not args.no_package_ceiling,
+    )
+    if args.output:
+        _save_json(args.output, res)
+    print(
+        json.dumps(
+            {
+                "ok": res["ok"],
+                "fitted_count": res["fitted_count"],
+                "dnp_count": res["dnp_count"],
+                "error_count": res["error_count"],
+                "warning_count": res["warning_count"],
+                "counts": res["counts"],
+                "violations": len(res["violations"]),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if res["ok"] else 2
+
+
 def _cmd_body_check(args: argparse.Namespace) -> int:
     from pcbtwin.checks import check_body_collisions, load_body_polygons
 
@@ -508,6 +539,9 @@ def _cmd_body_check(args: argparse.Namespace) -> int:
         body_db,
         placements=placements,
         clearance_mm=args.clearance,
+        pad_clearance_mm=args.pad_clearance,
+        tolerance_expand_mm=args.tolerance_expand,
+        skip_dnp=not args.include_dnp,
         exclude_refs=set(args.exclude) if args.exclude else None,
     )
     if args.output:
@@ -517,7 +551,10 @@ def _cmd_body_check(args: argparse.Namespace) -> int:
             {
                 "ok": res["ok"],
                 "checked_comps": res["checked_comps"],
+                "min_body_gap_mm": res["min_body_gap_mm"],
                 "collisions": len(res["collisions"]),
+                "body_pad_violations": len(res["body_pad_violations"]),
+                "skipped_dnp": len(res["skipped_dnp_refs"]),
             },
             ensure_ascii=False,
         )
@@ -1032,12 +1069,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_hv.add_argument("-o", "--output", default="")
     p_hv.set_defaults(func=_cmd_hv_check)
 
+    # bom-audit
+    p_bom = sub.add_parser(
+        "bom-audit",
+        help="Audit three-way BOM/PCB material parameter sync, DNP hygiene, EMS Comment auto-match risk, MLCC CV ceiling, and square-pin PTH holes",
+    )
+    p_bom.add_argument("board", help="board.json path")
+    p_bom.add_argument("--bom", default="", help="Optional single-board BOM (.csv or .json)")
+    p_bom.add_argument("--min-hole-clearance", type=float, default=0.08, help="Minimum PTH hole margin over square-pin diagonal in mm (default: 0.08)")
+    p_bom.add_argument("--no-comment-check", action="store_true", help="Disable EMS Comment auto-match ambiguity warnings")
+    p_bom.add_argument("--no-package-ceiling", action="store_true", help="Disable small-package MLCC capacitance/voltage ceiling check")
+    p_bom.add_argument("-o", "--output", default="")
+    p_bom.set_defaults(func=_cmd_bom_audit)
+
     # body-check
-    p_b3d = sub.add_parser("body-check", help="Check true 3D component body overhang collisions")
+    p_b3d = sub.add_parser("body-check", help="Check true 3D component body clearances, max-tolerance envelopes, and neighbor-pad overhangs")
     p_b3d.add_argument("board", help="board.json path")
     p_b3d.add_argument("--bodies-dir", required=True, help="Directory of footprint 3D body JSON files")
     p_b3d.add_argument("--scenario", default="", help="Optional scenario.json containing placement overrides")
-    p_b3d.add_argument("--clearance", type=float, default=0.254)
+    p_b3d.add_argument("--clearance", type=float, default=0.254, help="Minimum 3D body-to-body spacing in mm (default: 0.254)")
+    p_b3d.add_argument("--pad-clearance", type=float, default=0.0, help="Minimum 3D body-to-neighbor-exposed-pad spacing in mm (0 to disable)")
+    p_b3d.add_argument("--tolerance-expand", type=float, default=0.0, help="Per-body outward tolerance expansion in mm for worst-case max dimensions")
+    p_b3d.add_argument("--include-dnp", action="store_true", help="Include DNP / Not Fitted components instead of skipping them")
     p_b3d.add_argument("--exclude", nargs="*", default=[])
     p_b3d.add_argument("-o", "--output", default="")
     p_b3d.set_defaults(func=_cmd_body_check)

@@ -7,13 +7,16 @@ Exports:
 - 3D assembly world-coordinate B2B / castellated pad-mating verifier (``b2b_mate``)
 - Internal board cutout severance & milling keepout checker (``cutout``)
 - Raw-geometry pre-fab DFM & redundant signal trace loop checker (``fab_dfm``)
+- Pre-SMT three-way BOM / PCB parameter sync & manufacturability auditor (``bom_sync``)
 - 11-rule schematic geometry collision auditor & red-pen annotator (``sch_audit``)
 """
 from pcbtwin.checks.b2b_mate import check_b2b_mate
+from pcbtwin.checks.bom_sync import audit_bom_sync, load_bom_rows
 from pcbtwin.checks.cutout import check_cutouts
 from pcbtwin.checks.fab_dfm import check_fab_dfm
 from pcbtwin.checks.body_3d import (
     check_body_collisions,
+    is_component_dnp,
     load_body_polygons,
     transform_body_to_board,
 )
@@ -46,9 +49,12 @@ __all__ = [
     "load_body_polygons",
     "transform_body_to_board",
     "check_body_collisions",
+    "is_component_dnp",
     "check_b2b_mate",
     "check_cutouts",
     "check_fab_dfm",
+    "audit_bom_sync",
+    "load_bom_rows",
     "audit_schematic_page",
     "audit_schematic_geometry",
     "cluster_issues",
