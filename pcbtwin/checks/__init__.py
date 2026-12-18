@@ -15,7 +15,7 @@ Exports:
 - Offline schematic/board-to-firmware interface contract extractor & verifier (``sch_contract``)
 - Multi-agent PCB/CAD Skill & MCP consistency auditor/unifier & portfolio check (``toolchain_sync``)
 """
-from pcbtwin.checks.b2b_mate import check_b2b_mate
+from pcbtwin.checks.b2b_mate import check_b2b_mate, classify_b2b_gender
 from pcbtwin.checks.bom_sync import audit_bom_sync, load_bom_rows
 from pcbtwin.checks.cutout import check_cutouts
 from pcbtwin.checks.fab_dfm import check_fab_dfm
@@ -37,7 +37,15 @@ from pcbtwin.checks.hv_creepage import (
     iec60664_limits_mm,
     ipc2221_clearance_mm,
 )
-from pcbtwin.checks.mech_fit import audit_laser_dxf, audit_step_fit, load_step_solids
+from pcbtwin.checks.mech_fit import (
+    audit_drawing_pdf_dangling,
+    audit_laser_dxf,
+    audit_parasolid_xt,
+    audit_step_fit,
+    audit_xlsx_formulas,
+    load_step_solids,
+    parse_parasolid_schema_token,
+)
 from pcbtwin.checks.net_audit import (
     render_net_montage,
     scan_craft_defects,
@@ -79,6 +87,7 @@ __all__ = [
     "check_body_collisions",
     "is_component_dnp",
     "check_b2b_mate",
+    "classify_b2b_gender",
     "check_cutouts",
     "check_fab_dfm",
     "audit_bom_sync",
@@ -97,6 +106,10 @@ __all__ = [
     "load_step_solids",
     "audit_step_fit",
     "audit_laser_dxf",
+    "parse_parasolid_schema_token",
+    "audit_parasolid_xt",
+    "audit_drawing_pdf_dangling",
+    "audit_xlsx_formulas",
     "gerber_file_to_geometry",
     "load_excellon_drills",
     "audit_gerber_geometry",

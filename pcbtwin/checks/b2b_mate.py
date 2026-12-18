@@ -11,10 +11,54 @@ plastic housing interference checks completely miss:
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 _DEFAULT_GND_NETS = {"GND", "PGND", "AGND", "DGND", "HGND", "GNDA", "GNDPWR"}
 _EMPTY_NETS = {"", "NC", "NO_NET", "<NO_NET>", "UNCONNECTED"}
+
+_PLUG_MPN_RE = re.compile(
+    r"(?:\b(?:DF40|DF12|BM2\d|FH12|WP\d+)[A-Z0-9().-]*-\d+DP\b|\bAXK6[A-Z0-9-]+\b)",
+    re.IGNORECASE,
+)
+_RECEPTACLE_MPN_RE = re.compile(
+    r"(?:\b(?:DF40|DF12|BM2\d|FH12|WP\d+)[A-Z0-9().-]*-\d+DS\b|\bAXK5[A-Z0-9-]+\b)",
+    re.IGNORECASE,
+)
+_PLUG_WORD_RE = re.compile(r"\b(?:PLUG|HEADER)\b", re.IGNORECASE)
+_RECEPTACLE_WORD_RE = re.compile(r"\b(?:RECEPTACLE|SOCKET)\b", re.IGNORECASE)
+
+
+def classify_b2b_gender(comp: dict[str, Any]) -> str | None:
+    """Classify a B2B connector component dictionary as ``'plug'``, ``'receptacle'``, or ``None``."""
+    fields: list[str] = []
+    for k in ("gender", "mpn", "part", "manufacturer_part", "val", "value", "comment", "fp", "footprint", "package", "desc", "description"):
+        v = comp.get(k)
+        if isinstance(v, str) and v.strip():
+            fields.append(v.strip())
+    params = comp.get("params") or comp.get("properties")
+    if isinstance(params, dict):
+        for k, v in params.items():
+            if isinstance(v, str) and v.strip() and any(
+                tok in k.lower() for tok in ("part", "mpn", "comment", "value", "desc", "gender")
+            ):
+                fields.append(v.strip())
+    blob = " | ".join(fields)
+    if not blob:
+        return None
+    has_plug_mpn = bool(_PLUG_MPN_RE.search(blob))
+    has_rec_mpn = bool(_RECEPTACLE_MPN_RE.search(blob))
+    if has_plug_mpn and not has_rec_mpn:
+        return "plug"
+    if has_rec_mpn and not has_plug_mpn:
+        return "receptacle"
+    has_plug_w = bool(_PLUG_WORD_RE.search(blob))
+    has_rec_w = bool(_RECEPTACLE_WORD_RE.search(blob))
+    if has_plug_w and not has_rec_w:
+        return "plug"
+    if has_rec_w and not has_plug_w:
+        return "receptacle"
+    return None
 
 
 def _is_power_like(net: str, explicit_power: set[str]) -> bool:
@@ -149,6 +193,7 @@ def check_b2b_mate(
     pitch_tol_mm: float = 0.15,
     centroid_tol_mm: float = 0.25,
     include_mounting: bool = False,
+    check_gender: bool = True,
 ) -> dict[str, Any]:
     """Verify physical 3D world-coordinate pin-by-pin mating across two board twins.
 
@@ -214,6 +259,21 @@ def check_b2b_mate(
     max_centroid_err = 0.0
 
     for b_ref, m_ref, _bc, b_pads, b_ctr, _mc, m_pre_pads, m_ctr in pair_data:
+        b_gender = classify_b2b_gender(_bc)
+        m_gender = classify_b2b_gender(_mc)
+        if check_gender and b_gender is not None and m_gender is not None and b_gender == m_gender:
+            violations.append(
+                {
+                    "kind": "SAME_GENDER_B2B_PAIR",
+                    "pair": f"{b_ref}<->{m_ref}",
+                    "base_gender": b_gender,
+                    "mate_gender": m_gender,
+                    "detail": (
+                        f"Both mated B2B connectors resolve to the same gender ({b_gender!r} on {b_ref} "
+                        f"and {m_gender!r} on {m_ref}); physical mating requires one plug/header and one receptacle/socket."
+                    ),
+                }
+            )
         tx_ctr, ty_ctr = _to_base_frame(*m_ctr)
         c_err = math.hypot(tx_ctr - b_ctr[0], ty_ctr - b_ctr[1])
         max_centroid_err = max(max_centroid_err, c_err)
@@ -339,6 +399,8 @@ def check_b2b_mate(
             {
                 "base_ref": b_ref,
                 "mate_ref": m_ref,
+                "base_gender": b_gender,
+                "mate_gender": m_gender,
                 "base_pad_count": len(b_pads),
                 "mate_pad_count": len(m_tr),
                 "matched_pins": len(pin_links),

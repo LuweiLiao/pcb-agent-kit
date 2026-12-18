@@ -364,6 +364,7 @@ def _cmd_b2b_check(args: argparse.Namespace) -> int:
         require_identical_nets=args.identical_nets,
         pitch_tol_mm=args.pitch_tol,
         centroid_tol_mm=args.centroid_tol,
+        check_gender=not args.no_gender_check,
     )
     if args.output:
         _save_json(args.output, report)
@@ -925,10 +926,27 @@ def _cmd_stackup_audit(args: argparse.Namespace) -> int:
 
 
 def _cmd_mech_fit(args: argparse.Namespace) -> int:
-    from pcbtwin.checks import audit_laser_dxf, audit_step_fit
+    from pcbtwin.checks import (
+        audit_drawing_pdf_dangling,
+        audit_laser_dxf,
+        audit_parasolid_xt,
+        audit_step_fit,
+        audit_xlsx_formulas,
+    )
 
     z_offs = [float(z.strip()) for z in args.z_offsets.split(",") if z.strip()]
     report: dict[str, Any] = {}
+
+    def _merge_subreport(key: str, sub_rep: dict[str, Any]) -> None:
+        nonlocal report
+        if report:
+            if "ok" not in report:
+                report["ok"] = True
+            report[key] = sub_rep
+            report["ok"] = bool(report["ok"] and sub_rep["ok"])
+        else:
+            report = sub_rep
+
     if args.pcba_step and args.shell:
         report = audit_step_fit(
             args.pcba_step,
@@ -948,13 +966,20 @@ def _cmd_mech_fit(args: argparse.Namespace) -> int:
             required_layers=tuple(args.dxf_layers),
             expected_size_mm=exp_sz,
         )
-        if report:
-            report["laser_dxf"] = dxf_rep
-            report["ok"] = bool(report["ok"] and dxf_rep["ok"])
-        else:
-            report = dxf_rep
+        _merge_subreport("laser_dxf", dxf_rep)
+    if args.parasolid_xt:
+        xt_rep = audit_parasolid_xt(args.parasolid_xt, max_schema_version=args.xt_max_schema)
+        _merge_subreport("parasolid_xt", xt_rep)
+    if args.drawing_pdf:
+        pdf_rep = audit_drawing_pdf_dangling(args.drawing_pdf)
+        _merge_subreport("drawing_pdf", pdf_rep)
+    if args.fab_xlsx:
+        xlsx_rep = audit_xlsx_formulas(args.fab_xlsx)
+        _merge_subreport("fab_xlsx", xlsx_rep)
     if not report:
-        raise SystemExit("Provide --pcba-step + --shell, or --laser-dxf.")
+        raise SystemExit(
+            "Provide at least one check target: --pcba-step + --shell, --laser-dxf, --parasolid-xt, --drawing-pdf, or --fab-xlsx."
+        )
     if args.output:
         _save_json(args.output, report)
     print(json.dumps(report, ensure_ascii=False))
@@ -1300,6 +1325,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_b2b.add_argument("--identical-nets", action="store_true", help="Require exact net-name equality on every mated non-NC pin")
     p_b2b.add_argument("--pitch-tol", type=float, default=0.15, help="Maximum allowed physical pin pitch offset in mm (default: 0.15)")
     p_b2b.add_argument("--centroid-tol", type=float, default=0.25, help="Maximum allowed inter-connector centroid drift in mm (default: 0.25)")
+    p_b2b.add_argument("--no-gender-check", action="store_true", help="Disable B2B plug/receptacle gender complementarity check")
     p_b2b.add_argument("-o", "--output", default="")
     p_b2b.set_defaults(func=_cmd_b2b_check)
 
@@ -1510,6 +1536,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_mf.add_argument("--laser-dxf", default="", help="Optional 1:1 mm laser-marking or gasket DXF to verify")
     p_mf.add_argument("--dxf-layers", nargs="*", default=["MARK", "OUTLINE"], help="Required non-empty DXF layers")
     p_mf.add_argument("--dxf-expected-size", default="", help="Optional expected DXF extents 'W,H' in mm")
+    p_mf.add_argument("--parasolid-xt", nargs="*", default=[], help="Optional Parasolid .x_t files to verify against --xt-max-schema")
+    p_mf.add_argument("--xt-max-schema", type=float, default=34.0, help="Maximum allowed Parasolid schema version (default: 34.0 for SW 2022)")
+    p_mf.add_argument("--drawing-pdf", nargs="*", default=[], help="Optional engineering drawing PDFs to scan for #808000 dangling dimensions")
+    p_mf.add_argument("--fab-xlsx", nargs="*", default=[], help="Optional manufacturing/BOM .xlsx files to scan for accidental '=' prose formulas")
     p_mf.add_argument("-o", "--output", default="")
     p_mf.set_defaults(func=_cmd_mech_fit)
 

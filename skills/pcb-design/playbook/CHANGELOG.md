@@ -2,6 +2,14 @@
 
 每次合并写一段：日期、依据（哪块板 / 用户哪次要求）、改了哪些条目、覆盖率（读板时）。
 
+## 2026-12-18 晚间：B2B 公母同性防呆、共面散热面零穿孔与免改 JTAG 防变砖、外协 CAD 跨代交付门禁及嘉立创无头/深色导图避坑
+
+依据为三板套组 184 针 B2B 公头/母座料号纠偏与 19 个带锁扣对外接口三维朝向复核、上壳导光条逐灯功能丝印与顶盖方向箭头激光镭雕防反实践、外协旧版 SolidWorks `MBimport` 来图包深度复审与跨代 `Parasolid v33.0` / SW 2023 闭环交付、硬件仓库 `CAD/PCB` 分区与 `.MbaDoc` 瘦身，以及紧凑单板 50 A 三相 FOC 电调架构评审与嘉立创 EDA Pro `4.1.128` 无头鉴权/深色导图实测。以上结果覆盖三板原生批量 DRC `0/0`、OCP B-Rep 实体/矢量 PDF/DXF/Excel 磁盘回读与云端字节对账，不含新打样实物合装与满载电机台架温升实测。
+
+- [AP-53](anti-patterns.md) 记录 B2B 配对板两端同填母座料号（`DS ↔ DS`）且被克隆板继承、背面共面散热贴合区混入默认直插电容/排针穿孔，以及外协旧版 SW `MBimport` 绝对路径断链/未赋材质默认水密度/重链导出 `#808000` 橄榄黄悬空标注 PDF、高版本默认导出 `Parasolid v36.1` 超出 SW 2022 上限 `v34.0` 与发厂 `.xlsx` 前导 `=` 伪公式。
+- [C-B2B-08](circuits/板对板连接器扇出.md) 确立 B2B 配对公头/母座后缀互补核对（含克隆板溯源）与带锁扣线对板插座“正视插口且锁扣朝上时 `Pin 1` 统一居左”三维手性定律。[C-MCU-08](circuits/mcu.md) 补充无 `NRST` 紧凑封装避开复位默认 JTAG 脚（免写 `SW_JTAG_CFG` 根除误关 SWD 变砖）与主动泄放 LDO 冷启注入电流残压钳位核算。[C-DRV-12](circuits/半桥驱动.md) 明确细间距 QFN 与大电流功率共板采用“外层 `1 oz` + 四内层全 `2 oz`”对称叠层及背面共面散热区零穿孔规则。
+- 更新 [机电 3D 联合试装与发厂交付规范](../references/mech-cad-release.md)（补齐方向箭头四重锁定与 `REF_NOTCH_CHECK` 防打反层、外协 `MBimport` 来图审计、`Parasolid v33.0` 版本头与 `.xlsx` 公式门禁、`CAD/PCB` 分区及 `*.MbaDoc` 移出 Git 跟踪）、[嘉立创 EDA 专业版](../references/eda-easyeda-pro.md)（补齐无头 `getUserInfo()` 空对象判别、导出整本 PDF 前逐页提几何与深色主题黑底转纯白校验）、[pcbtwin](../references/eda-pcbtwin.md) 与 [演进脉络与全量踩坑档案](../references/history-and-pitfalls.md)；并在 `pcbtwin` 升级 `b2b-check`（新增 `SAME_GENDER_B2B_PAIR` 公母互补检查）与 `mech-fit`（新增 `--parasolid-xt`、`--drawing-pdf`、`--fab-xlsx` 三项发厂文件门禁）。
+
 ## 2026-12-18：高多层板错叠层离线审计、机电 3D 联合试装与激光镭雕规范、Gerber 极性合并/固件契约与多 Agent 工具链统一
 
 依据为 8 层飞控核心板扩删层遗留 `2.321 mm` 非对称错叠层纠偏与克隆姊妹板交叉核查、整机 CNC 铝壳公差改版与 1:1 激光镭雕/SW2022 降级交付实践、RS-274X Gerber 极性合并与硬件-固件接口契约验证实践，以及多 Agent 跨端 PCB/CAD Skill 与 MCP 统一升级治理要求。以上结果覆盖离线二进制叠层/原理图解析、OpenCascade B-Rep 几何验证、Gerber 极性合并与多端配置同步，不含实物压合上电与样机首飞实测。

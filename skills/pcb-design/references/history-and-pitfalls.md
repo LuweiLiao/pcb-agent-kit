@@ -115,4 +115,4 @@
 | **`lcsc-3d` MCP** | 立创 C 料号 3D STEP 检索、下载与**按焊盘编号自动拟合对齐** | 输出封装坐标系 mm STEP，`(0,0,0)` 直挂 AD；`warnings` 非空时人工核 Pin 1 |
 | **`solidworks` MCP** + `solidworks-usage` Skill + `pcbtwin mech-fit` | 铝壳/树脂壳、减震配重、PCBA 3D 干涉、无字光壳 STEP 与 1:1 激光打标 DXF | 详见 [mech-cad-release.md](mech-cad-release.md)；批量净距先跑离线 OCP，SW 严控文档数并保持最新统一版本 |
 | **`matlab` MCP** + `matlab-*-pcb-*` Skills + ANSYS | 射频微带/差分阻抗、过孔回流、PDN 直流 IR-Drop、天线 EM 与 3D 电热仿真 | 详见 [verification.md](verification.md#可选多物理场仿真验证spice--em--pdn--热仿真状态多引擎交叉实证--待进一步实板校准)；MATLAB 速算初筛 + ANSYS 精算 |
-| **`baidu-netdisk` MCP**（只读核验） | 发厂 CAD/PCB 交付包云盘归档核验与目录对账 | 全端统一配置只读权限，凭据本机加密保存不入仓 |
+| **`baidu-netdisk` MCP**（DPAPI 加密读写同步） | 发厂 CAD/PCB 原始目录云盘备份、增量上传与字节级对账 | 凭据由本机系统加密存储不入仓，彻底替代中转命令行与明文临时令牌文件 |

@@ -334,3 +334,122 @@ def test_easyeda_sync_and_polish_auto_fit_window():
     sch_js = build_sch_polish_js()
     assert "zoomToAllPrimitives" in sch_js
 
+
+def test_b2b_gender_complementarity_check():
+    from pcbtwin.checks.b2b_mate import check_b2b_mate, classify_b2b_gender
+
+    assert classify_b2b_gender({"mpn": "DF40C-100DP-0.4V(51)"}) == "plug"
+    assert classify_b2b_gender({"comment": "DF40HC(3.0)-50DS-0.4V(51)"}) == "receptacle"
+    assert classify_b2b_gender({"val": "CN1"}) is None
+
+    def _make_board(mpn: str) -> dict:
+        pads = [
+            {"pin": "1", "ax": 0.0, "ay": 0.5, "net": "GND"},
+            {"pin": "2", "ax": 0.0, "ay": -0.5, "net": "+5V"},
+            {"pin": "3", "ax": 0.4, "ay": 0.5, "net": "SIG1"},
+            {"pin": "4", "ax": 0.4, "ay": -0.5, "net": "SIG2"},
+            {"pin": "5", "ax": 0.8, "ay": 0.5, "net": "GND"},
+            {"pin": "6", "ax": 0.8, "ay": -0.5, "net": "+3V3"},
+        ]
+        return {"comps": {"CN1": {"mpn": mpn, "rot": 0.0, "pads": pads}}}
+
+    # Same-gender receptacle <-> receptacle must fail even when 6/6 pads align
+    bad = check_b2b_mate(_make_board("DF40C-6DS-0.4V(51)"), _make_board("DF40HC(3.0)-6DS-0.4V(51)"), [("CN1", "CN1")])
+    assert not bad["ok"]
+    assert any(v["kind"] == "SAME_GENDER_B2B_PAIR" for v in bad["violations"])
+
+    # Complementary receptacle <-> plug must pass cleanly
+    good = check_b2b_mate(_make_board("DF40HC(3.0)-6DS-0.4V(51)"), _make_board("DF40C-6DP-0.4V(51)"), [("CN1", "CN1")])
+    assert good["ok"], good
+    assert good["pairs"][0]["base_gender"] == "receptacle"
+    assert good["pairs"][0]["mate_gender"] == "plug"
+
+
+def test_cad_release_parasolid_pdf_dangling_and_xlsx_formulas(tmp_path: Path):
+    import zipfile
+    import zlib
+    from pcbtwin.checks.mech_fit import (
+        audit_drawing_pdf_dangling,
+        audit_parasolid_xt,
+        audit_xlsx_formulas,
+        parse_parasolid_schema_token,
+    )
+
+    assert parse_parasolid_schema_token("3601228") == 36.1
+    assert parse_parasolid_schema_token("3300253") == 33.0
+
+    # 1. Parasolid .x_t schema check
+    xt_ok = tmp_path / "part_v33.x_t"
+    xt_bad = tmp_path / "part_v361.x_t"
+    xt_ok.write_text("**PART1;\nSCH_3300253_33000\n**END_OF_HEADER**\n", encoding="latin-1")
+    xt_bad.write_text("**PART1;\nSCH_3601228_36001\n**END_OF_HEADER**\n", encoding="latin-1")
+
+    assert audit_parasolid_xt([xt_ok], max_schema_version=34.0)["ok"]
+    rep_xt_bad = audit_parasolid_xt([xt_ok, xt_bad], max_schema_version=34.0)
+    assert not rep_xt_bad["ok"]
+    assert rep_xt_bad["findings"][0]["code"] == "XT_SCHEMA_TOO_NEW"
+
+    # 2. Vector drawing PDF olive-yellow (#808000) dangling dimension check
+    def _wrap_pdf_stream(content: bytes) -> bytes:
+        comp = zlib.compress(content)
+        return b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + comp + b"\nendstream\nendobj\n%%EOF\n"
+
+    pdf_clean = tmp_path / "clean_drw.pdf"
+    pdf_dangling = tmp_path / "dangling_drw.pdf"
+    pdf_clean.write_bytes(_wrap_pdf_stream(b"q 0 0 0 RG 10 10 m 100 10 l S Q"))
+    pdf_dangling.write_bytes(_wrap_pdf_stream(b"q 0.50196 0.50196 0 RG 10 20 m 80 20 l S 0.502 0.502 0 rg Q"))
+
+    assert audit_drawing_pdf_dangling([pdf_clean])["ok"]
+    rep_pdf = audit_drawing_pdf_dangling([pdf_dangling])
+    assert not rep_pdf["ok"]
+    assert rep_pdf["findings"][0]["code"] == "PDF_DANGLING_ANNOTATION_COLOR"
+    assert rep_pdf["findings"][0]["dangling_color_hits"] == 2
+
+    # 3. Manufacturing .xlsx accidental '=' prose formula check
+    def _write_minimal_xlsx(path: Path, sheet_xml: str) -> None:
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+    xlsx_clean = tmp_path / "clean_list.xlsx"
+    xlsx_bad = tmp_path / "bad_list.xlsx"
+    _write_minimal_xlsx(
+        xlsx_clean,
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData><row r="2"><c r="D2"><f>SUM(C2:C10)</f><v>16</v></c></row></sheetData></worksheet>',
+    )
+    _write_minimal_xlsx(
+        xlsx_bad,
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData><row r="20"><c r="C20"><f> 0（全程零削顶）</f></c>'
+        '<c r="D20" t="e"><f>BAD_FN()</f><v>#NAME?</v></c></row></sheetData></worksheet>',
+    )
+
+    assert audit_xlsx_formulas([xlsx_clean])["ok"]
+    rep_xlsx = audit_xlsx_formulas([xlsx_bad])
+    assert not rep_xlsx["ok"]
+    codes = {f["code"] for f in rep_xlsx["findings"]}
+    assert "XLSX_ACCIDENTAL_PROSE_FORMULA" in codes
+    assert "XLSX_FORMULA_ERROR_VALUE" in codes
+
+    # 4. CLI integration check via `python -m pcbtwin mech-fit`
+    cli_ok = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pcbtwin",
+            "mech-fit",
+            "--parasolid-xt",
+            str(xt_ok),
+            "--xt-max-schema",
+            "34.0",
+            "--drawing-pdf",
+            str(pdf_clean),
+            "--fab-xlsx",
+            str(xlsx_clean),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert cli_ok.returncode == 0, cli_ok.stderr
+
+

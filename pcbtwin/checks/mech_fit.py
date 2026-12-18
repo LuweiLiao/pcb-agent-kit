@@ -15,6 +15,10 @@ Evaluates true 3D B-Rep geometry completely offline without opening SolidWorks:
 from __future__ import annotations
 
 import math
+import re
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -356,6 +360,237 @@ def audit_laser_dxf(
         "entity_count": sum(layer_counts.values()),
         "layer_counts": layer_counts,
         "size_xy_mm": size_xy,
+        "error_count": err_count,
+        "findings": findings,
+    }
+
+
+_XT_SCH_RE = re.compile(r"\bSCH_(\d{4,9})(?:_\d+)?\b")
+
+
+def parse_parasolid_schema_token(token: str) -> float | None:
+    """Decode a Parasolid ``SCH_<digits>`` token (e.g. ``'3601228' -> 36.1``, ``'3300253' -> 33.0``)."""
+    if not token or not token.isdigit() or len(token) < 4:
+        return None
+    major = int(token[:2])
+    # Modern Parasolid tokens use 2-digit minor (e.g. 3601xxx -> 36.1, 3300xxx -> 33.0);
+    # older 5-digit tokens (e.g. 13006 -> 13.0) use 1-digit minor.
+    if len(token) >= 6:
+        minor = int(token[2:4])
+    else:
+        minor = int(token[2:3])
+    return round(major + minor / 10.0, 2)
+
+
+def audit_parasolid_xt(
+    xt_paths: list[str | Path],
+    *,
+    max_schema_version: float = 34.0,
+) -> dict[str, Any]:
+    """Audit Parasolid ``.x_t`` headers against a target CAD max schema version (e.g. ``34.0`` for SW 2022)."""
+    findings: list[dict[str, Any]] = []
+    files_checked: list[dict[str, Any]] = []
+
+    for raw_p in xt_paths:
+        p = Path(raw_p)
+        head = p.read_bytes()[:8192].decode("latin-1", errors="replace")
+        m = _XT_SCH_RE.search(head)
+        if not m:
+            findings.append(
+                {
+                    "code": "XT_HEADER_MISSING",
+                    "severity": "error",
+                    "file": str(p),
+                    "message": f"Parasolid header token SCH_<digits> not found in {p.name}.",
+                }
+            )
+            files_checked.append({"file": str(p), "schema_token": None, "schema_version": None})
+            continue
+
+        tok = m.group(1)
+        ver = parse_parasolid_schema_token(tok)
+        files_checked.append({"file": str(p), "schema_token": f"SCH_{tok}", "schema_version": ver})
+        if ver is None or ver > max_schema_version + 1e-9:
+            findings.append(
+                {
+                    "code": "XT_SCHEMA_TOO_NEW",
+                    "severity": "error",
+                    "file": str(p),
+                    "schema_token": f"SCH_{tok}",
+                    "schema_version": ver,
+                    "max_schema_version": max_schema_version,
+                    "message": (
+                        f"{p.name} uses Parasolid schema v{ver} (SCH_{tok}), exceeding target limit "
+                        f"v{max_schema_version} (e.g. SolidWorks 2022 supports <= v34.0; export v33.0)."
+                    ),
+                }
+            )
+
+    err_count = sum(1 for f in findings if f["severity"] == "error")
+    return {
+        "ok": err_count == 0,
+        "file_count": len(files_checked),
+        "max_schema_version": max_schema_version,
+        "files": files_checked,
+        "error_count": err_count,
+        "findings": findings,
+    }
+
+
+_PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
+_PDF_RGB_OP_RE = re.compile(
+    r"(?:^|[\s\[\]])(0?\.\d+|0|1(?:\.0+)?)\s+(0?\.\d+|0|1(?:\.0+)?)\s+(0?\.\d+|0|1(?:\.0+)?)\s+(rg|RG|sc|SC|scn|SCN)\b"
+)
+
+
+def _iter_pdf_decoded_streams(raw_pdf: bytes) -> list[str]:
+    texts: list[str] = []
+    for m in _PDF_STREAM_RE.finditer(raw_pdf):
+        chunk = m.group(1)
+        decoded: bytes | None = None
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                decoded = zlib.decompress(chunk, wbits)
+                break
+            except zlib.error:
+                continue
+        buf = decoded if decoded is not None else chunk
+        if any(op in buf for op in (b" rg", b" RG", b" sc", b" SC")):
+            texts.append(buf.decode("latin-1", errors="ignore"))
+    return texts
+
+
+def audit_drawing_pdf_dangling(
+    pdf_paths: list[str | Path],
+    *,
+    target_rgb: tuple[float, float, float] = (128.0 / 255.0, 128.0 / 255.0, 0.0),
+    color_tol: float = 0.025,
+) -> dict[str, Any]:
+    """Scan vector engineering-drawing PDFs for SolidWorks olive-yellow (``#808000``) dangling dimensions."""
+    findings: list[dict[str, Any]] = []
+    files_checked: list[dict[str, Any]] = []
+    tr, tg, tb = target_rgb
+
+    for raw_p in pdf_paths:
+        p = Path(raw_p)
+        streams = _iter_pdf_decoded_streams(p.read_bytes())
+        hit_count = 0
+        sample_ops: list[str] = []
+        for st in streams:
+            for m in _PDF_RGB_OP_RE.finditer(st):
+                r, g, b = float(m.group(1)), float(m.group(2)), float(m.group(3))
+                if abs(r - tr) <= color_tol and abs(g - tg) <= color_tol and abs(b - tb) <= color_tol:
+                    hit_count += 1
+                    if len(sample_ops) < 5:
+                        sample_ops.append(m.group(0).strip())
+        files_checked.append({"file": str(p), "stream_count": len(streams), "dangling_color_hits": hit_count})
+        if hit_count > 0:
+            findings.append(
+                {
+                    "code": "PDF_DANGLING_ANNOTATION_COLOR",
+                    "severity": "error",
+                    "file": str(p),
+                    "dangling_color_hits": hit_count,
+                    "sample_operators": sample_ops,
+                    "message": (
+                        f"{p.name} contains {hit_count} olive-yellow (#808000) vector color operator(s), "
+                        "indicating unresolved SolidWorks dangling dimensions/callouts."
+                    ),
+                }
+            )
+
+    err_count = sum(1 for f in findings if f["severity"] == "error")
+    return {
+        "ok": err_count == 0,
+        "file_count": len(files_checked),
+        "files": files_checked,
+        "error_count": err_count,
+        "findings": findings,
+    }
+
+
+_EXCEL_ERR_VALUES = {"#NAME?", "#REF!", "#VALUE!", "#DIV/0!", "#NUM!", "#NULL!", "#N/A", "#ERR!"}
+_QUOTED_STR_RE = re.compile(r'"(?:""|[^"])*"')
+_PROSE_NON_FORMULA_RE = re.compile(r"[\u4e00-\u9fff\uff00-\uffef]")
+
+
+def audit_xlsx_formulas(xlsx_paths: list[str | Path]) -> dict[str, Any]:
+    """Audit ``.xlsx`` workbooks for accidental leading-``=`` prose serialized as ``<f>`` formulas or formula errors."""
+    findings: list[dict[str, Any]] = []
+    files_checked: list[dict[str, Any]] = []
+
+    for raw_p in xlsx_paths:
+        p = Path(raw_p)
+        formula_cells = 0
+        bad_cells = 0
+        with zipfile.ZipFile(p, "r") as zf:
+            sheet_names = sorted(
+                n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+            )
+            for sname in sheet_names:
+                root = ET.fromstring(zf.read(sname))
+                for cell in root.iter():
+                    if not cell.tag.endswith("}c") and cell.tag != "c":
+                        continue
+                    cell_ref = cell.attrib.get("r", "")
+                    cell_type = cell.attrib.get("t", "")
+                    f_text: str | None = None
+                    v_text: str | None = None
+                    for child in cell:
+                        if child.tag.endswith("}f") or child.tag == "f":
+                            f_text = child.text or ""
+                        elif child.tag.endswith("}v") or child.tag == "v":
+                            v_text = (child.text or "").strip()
+
+                    if f_text is not None:
+                        formula_cells += 1
+                        stripped_quotes = _QUOTED_STR_RE.sub("", f_text).strip()
+                        is_prose = bool(_PROSE_NON_FORMULA_RE.search(stripped_quotes)) or (
+                            bool(stripped_quotes)
+                            and not re.search(r"[A-Za-z0-9_+\-*/^&<>=()!:]", stripped_quotes)
+                        )
+                        if is_prose:
+                            bad_cells += 1
+                            findings.append(
+                                {
+                                    "code": "XLSX_ACCIDENTAL_PROSE_FORMULA",
+                                    "severity": "error",
+                                    "file": str(p),
+                                    "sheet": Path(sname).stem,
+                                    "cell": cell_ref,
+                                    "formula": f_text,
+                                    "message": (
+                                        f"{p.name}:{Path(sname).stem}!{cell_ref} contains prose inside an Excel <f> "
+                                        f"formula tag ({f_text!r}); escape leading '=' as plain text."
+                                    ),
+                                }
+                            )
+                            continue
+
+                    if cell_type == "e" or (v_text in _EXCEL_ERR_VALUES):
+                        bad_cells += 1
+                        findings.append(
+                            {
+                                "code": "XLSX_FORMULA_ERROR_VALUE",
+                                "severity": "error",
+                                "file": str(p),
+                                "sheet": Path(sname).stem,
+                                "cell": cell_ref,
+                                "formula": f_text,
+                                "value": v_text,
+                                "message": (
+                                    f"{p.name}:{Path(sname).stem}!{cell_ref} evaluates to Excel error {v_text!r}."
+                                ),
+                            }
+                        )
+
+        files_checked.append({"file": str(p), "formula_cells": formula_cells, "bad_cells": bad_cells})
+
+    err_count = sum(1 for f in findings if f["severity"] == "error")
+    return {
+        "ok": err_count == 0,
+        "file_count": len(files_checked),
+        "files": files_checked,
         "error_count": err_count,
         "findings": findings,
     }

@@ -78,7 +78,7 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
   1. 先校验 `res.ok`（失败直接抛错，不继续往下写）；
   2. **读磁盘 / 切会话 / 交接 `.eprj3` 前**：等待 `await eda.sch_SourceDocument.waitForPersistReady({ projectId })`（云端工程返回 `{ notApplicable: true }` 视为通过；遇 `PERSIST_TIMEOUT` 可放大 `timeoutMs` 至最大 `120000` 重试，遇 `PERSIST_FAILED` 按真实失败处理）；
   3. **导出网表 / 跑 DRC / 查飞线 / 截图前**：等待 `await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 })`。
-- **云端单画布锁与会话复用**：当用户桌面 GUI 已经打开同一云端工程时，新开 `--headless` 会话会被云端画布锁阻塞；先跑 `lceda-pro session list`，若已有对应工程的 `origin: user` 会话则直接复用该 `sessionId` 原地操作，且**严禁关闭用户桌面会话**。无头打开云端工程时，先等待并预热 `eda.dmt_Team.getAllInvolvedTeamInfo()` / `eda.dmt_Project.getAllProjectsUuid(teamUuid)` 再 `openProject(projectUuid)`。
+- **云端单画布锁、会话复用与无头未登录静默失败判别**：当用户桌面 GUI 已经打开同一云端工程时，新开 `--headless` 会话会被云端画布锁阻塞；先跑 `lceda-pro session list`，若已有对应工程的 `origin: user` 会话则直接复用该 `sessionId` 原地操作，且**严禁关闭用户桌面会话**。无头会话调用 `openProject(projectUuid)` 若静默返回 `false`，**先调 `await eda.sys_Environment.getUserInfo()` 检查是否返回空对象 `{}`（客户端未登录账号）**，严禁误判为工程损坏或擅自拉起前台登录弹窗；确认已登录后再预热 `eda.dmt_Team.getAllInvolvedTeamInfo()` / `eda.dmt_Project.getAllProjectsUuid(teamUuid)` 打开工程。
 - **Source 写入是字面精确的**：不会自动吸附、合并或清理旧图元——导线必须水平/垂直且端点与引脚精确重合（穿过引脚不算连接，十字交叉默认不连）；`properties` 中禁止传内部保留键（`Symbol`、`Device`、`Footprint`、`Unique ID` 等，否则报 `PARAM_INVALID`）。
 
 ### 1.5 Windows PowerShell 捕获输出必避大坑
@@ -119,8 +119,9 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
 - **红色显示文字 ≠ 电气连接**：严禁只放文本冒充网络标签；必须使用带 `net` 的导线或真实网络标签/网络标志，并经网表导出复核电气连通性。
 - **删器件不会自动删其扇出网络标签与导线**：修改或替换原理图器件前，必须先按引脚/坐标邻域清理旧导线与旧网络标签，避免残留孤立网络标签造成隐性短接。
 - **同极导通器件防短路**：四脚轻触开关（如 TS-1187A）内部 `1=2`、`3=4` 同极导通，绝不可给同极两脚赋不同网络。
-- **高清导图与 `invoke` 防超时**：
+- **高清导图、深色主题黑底修复与 `invoke` 防超时**：
   - 导出原理图 2× PNG 使用 `await eda.sch_ManufactureData.getPngFile('xxx.png', false, 2)`（**无** `getExportImageFile` 方法）；
+  - **必须先逐页保存并提取画布几何快照，最后再跑整本 PDF/SVG 导出**：批量调用 `getExportDocumentFile(..., 'PDF', undefined, 'All Schematic')` 可能切换当前活动页上下文，因此逐页 `zoomToAllPrimitives()`、`save()` 与 `sch_Primitive*.getAll()` 几何快照必须在导出 PDF 之前完成；且当客户端处于深色画布主题时，导出的 SVG/PDF 流会注入全画布黑色/深灰背景填充块（如 `0 0 0 rg ... re f` 或 `#gridPattern`），出图后必须校验四角背景像素为纯白 `RGB=(255, 255, 255)`（若为深色则将画布底色矩形替换为纯白 `#ffffff` 重渲染）；
   - 多页大图导出不要与大批量写图塞在同一次 `invoke` 里（易触发 `120s` 超时）；先存盘再独立导出，把 `Uint8Array` 暂存 `globalThis` 按 `3 MB` 分块 `btoa` 回传 Python 解压；大 JS 脚本一律走 `--code-file <tmp.js>`。
 - **原理图零碰撞闭环命令（接入 `pcbtwin`）**：
   ```bash
