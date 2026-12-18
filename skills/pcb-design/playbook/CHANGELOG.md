@@ -10,6 +10,7 @@
 - [LV-22](patterns/层与过孔.md) 确立 `≥6` 层板改层/导 3D STEP/克隆新板/发板前的离线叠层对称性、标称板厚与高速阻抗交叉复核及克隆姊妹板溯源规则。
 - 新增 [机电 3D 联合试装与发厂交付规范](../references/mech-cad-release.md)（联动 `solidworks-usage`），系统固化“先查板厚再改外壳”、离线 OCP 批量净距与板厚公差 Z 扫查、CNC 无字光壳 STEP 与 1:1 激光镭雕 DXF 隔离、弹性件自由态/装配态双文件分离及 SW2024/2025 → SW2022 降级交付包规范。
 - 更新 [SKILL.md](../SKILL.md)、[EDA 工具使用](../references/eda-tools.md)、[pcbtwin](../references/eda-pcbtwin.md)、[验证与交付](../references/verification.md)（补全阶段 9 叠层/Gerber/契约/机电门禁与 MATLAB/ANSYS/SPICE 多物理场仿真路由表）与 [演进脉络与全量踩坑档案](../references/history-and-pitfalls.md)；并在 `pcbtwin` 新增 6 大通用子命令：`stackup-audit`、`mech-fit`、`gerber-audit`、`sch-contract`、`toolchain-sync`、`portfolio-check`。
+- 收紧反程序化布线口径（[SKILL.md](../SKILL.md)、[routing.md](../references/routing.md)、[eda-pcbtwin.md](../references/eda-pcbtwin.md)、[RT-19](patterns/走线模式.md)、[AP-26](anti-patterns.md)）：明文点名禁止 A\* / PathFinder / Freerouting / `route_job` / `eda_agent.layout.route` 及任何自写寻路算法产出交付走线，明确“AI 手画”即由 AI 看图后逐束逐根显式写出 `(x, y)` 折点坐标并逐层逐网放大肉眼审图，脚本仅限只读硬质检与不改路径的圆弧/实心铜收尾。
 
 ## 2026-12-17 晚间：现货封装容量与方针孔径防呆、三方物料同步与贴片自动匹配避坑、极简电源多边形及全板三维微间距复核
 

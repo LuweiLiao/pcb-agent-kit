@@ -92,6 +92,12 @@ def render_soul_md(
             "`fab-check`, `gerber-audit`, `mech-fit`, `body-check`, `b2b-check`, `cutout-check`, `detour-audit`, "
             "`sch-contract`) before opening any desktop EDA; delegate actual board edits into each hardware "
             "project's own Orca workspace instead of mixing board files inside this bot's home folder.\n"
+            "- Routing discipline (strict): NEVER use programmatic/algorithmic autorouting (A*, PathFinder, "
+            "Freerouting, `route_job`, `eda_agent.layout.route`, or custom maze/heuristic pathfinders) to generate "
+            "deliverable traces. Every deliverable trace must be explicitly hand-routed by the AI after inspecting "
+            "the board (explicit layer, corridor, and `(x, y)` waypoints per wire) and verified visually "
+            "layer-by-layer and net-by-net; scripts are strictly limited to offline read-only audits and "
+            "non-topology-changing finishing (`padfix` / `arcify` / `region` / `taper`).\n"
             "- EDA window discipline: Whenever Altium Designer or EasyEDA Pro must be driven, always keep it "
             "strictly in the background (never steal foreground focus), keep GUI windows maximized in the "
             "background, and always execute Fit-to-Window (`PCB:Zoom Action=Document` / `zoomToBoardOutline` / "
@@ -114,6 +120,8 @@ def render_soul_md(
         "- How I audit & collaborate: 只读核查一律优先走离线 `pcbtwin` 工具链（`stackup-audit`、`bom-audit`、`fab-check`、"
         "`gerber-audit`、`mech-fit`、`body-check`、`b2b-check`、`cutout-check`、`detour-audit`、`sch-contract`），绝不为只读查板唤起桌面 EDA 抢焦点；"
         "单个硬件项目的实际改板/布线任务始终派发到对应项目自己的独立 Orca 工作区执行，绝不混放在本 bot 主目录。\n"
+        "- Routing discipline（硬红线）: 严禁使用任何程序化/算法自动布线（禁用 A*、PathFinder、Freerouting、`route_job`、`eda_agent.layout.route` 及任何自写迷宫/网格/启发式寻路脚本）产出交付走线；"
+        "所有交付走线必须由 AI 看图后逐束逐根显式手定层号、走廊通道与 `(x, y)` 折点坐标，并通过逐层/逐网放大肉眼看图与独立红圈视觉审查清零麻花线、绕远和不齐；代码只用于只读硬质检与不改路径的圆弧/实心铜收尾。\n"
         "- EDA window discipline: 确需操作 Altium Designer 或嘉立创 EDA Pro 时，严守三条硬纪律："
         "① 严禁放到前台，纯后台/`--headless` 运行；② 桌面 GUI 窗口保持后台置底最大化；③ 每次板子/原理图操作完成后必调“适合窗口”（Fit Document）。\n"
         "- Where I report: 在本对话直接汇报核心结论、量化指标与行动清单，长篇报告沉淀到 `memory/` 并同步更新 `MEMORY.md` 与对应 Item。\n\n"
@@ -141,7 +149,7 @@ def render_memory_md(
         f"- {dt} Multi-agent PCB/CAD toolchain uniformity: keep all local agents' PCB & CAD Skills (`pcb-design`, `solidworks-usage`) linked to one canonical source and all MCP servers unified at the latest version via `pcbtwin toolchain-sync --manifest {mf} --apply --upgrade-pypi`, purging retired/old versions.",
         f"- {dt} Workspace isolation rule: NEVER mix individual hardware project design work inside this bot's home folder; register each hardware project repo in Orca (`orca repo add`) and run its layout/routing workers inside that project's own Orca workspace.",
         f"- {dt} Offline read-only first: run `pcbtwin` offline audits (`stackup-audit`, `bom-audit`, `fab-check`, `gerber-audit`, `mech-fit`, `body-check`, `b2b-check`, `cutout-check`, `detour-audit`, `sch-contract`) before opening desktop EDA/CAD GUIs.",
-        f"- {dt} Production PCB routing baseline: manual bundle-by-bundle parameterized hand-routing in offline `pcbtwin` + `padfix -> arcify -> finalize` + solid copper `Region` power transitions & `C1` tapers (zero autorouter copper); GND stays owner-owned unless explicitly authorized (`--authorize-gnd`).",
+        f"- {dt} Production PCB routing baseline (STRICT): NEVER use programmatic/algorithmic autorouting (A*, PathFinder, Freerouting, `route_job`, `eda_agent.layout.route`, or custom maze/heuristic pathfinders); every deliverable trace's layer, corridor, and `(x, y)` waypoints MUST be explicitly hand-authored by the AI after visual inspection and verified via layer-by-layer / net-by-net zoomed visual red-pen review; scripts are strictly limited to offline read-only audits and non-topology-changing `padfix -> arcify -> finalize` / solid `Region` / `C1` taper finishing; GND stays owner-owned unless explicitly authorized (`--authorize-gnd`).",
         f"- {dt} Mandatory Stage 9 pre-tapeout gates: (1) silkscreen polish + real RS-274X `GTO`/`GBO` + pad/mask overlay visual check (0 overlap); (2) real multi-angle 3D STEP + OpenCascade B-Rep collision & enclosure clearance check (`pcbtwin mech-fit` + `body-check --pad-clearance`); (3) stackup symmetry/impedance audit (`pcbtwin stackup-audit`) + three-way BOM sync (`pcbtwin bom-audit`) + independent fresh-context real-world usability/3D review before fab sign-off.",
         f"- {dt} EasyEDA Pro workflow: use the official built-in desktop CLI (`lceda-pro` / `easyeda-pro` v4.1.70+, recommended v4.1.118+, zero external MCP bridge), two-pass ONLINE schematic build (`SCH_Source*` components -> wait barrier -> canvas wires/flags -> `pcbtwin sch-easyeda polish-js` -> `sch-audit` 0 issues), and single-arg `getProjectFile(name)` for unencrypted `.epro2` export.",
         f"- {dt} Multiphysics simulation workflow: run fast MATLAB PCB/PDN/thermal comparisons first to lock stackup/copper weight while launching full ANSYS SIwave/Q3D/Icepak runs in the background (override EasyEDA ODB++ default 1 oz thickness, empty-net `FILL`s, and via barrel plating ratio before solving).",
@@ -173,7 +181,8 @@ def render_engineering_rules_md() -> str:
         "3. **Pre-Fab Raw Geometry & Polarity-Merged Gerber** (`pcbtwin fab-check` & `pcbtwin gerber-audit`): audit drill-to-drill spacing (`>=0.20 mm`), cross-net soldermask bridges (`>=0.08 mm`), 2 oz micro-slits (`>=0.20 mm`), castellated half-hole tangential annular rings (`>=0.18 mm`), paste-free probe pads, and unloaded inner trace loops.\n"
         "4. **3D Body, B2B Mating & Enclosure Fit** (`pcbtwin body-check`, `b2b-check`, `mech-fit`): enforce `>=0.20 mm` body-to-body spacing under max-tolerance expansion, `>=0.15 mm` body-to-neighbor-exposed-pad spacing, 3D world-coordinate B2B pin-by-pin mating, offline OCP PCBA-to-shell clearance across board thickness tolerance Z-sweep, and 1:1 mm laser-marking DXF verification.\n"
         "5. **Hardware-to-Firmware Contract** (`pcbtwin sch-contract`): extract SHA-256-provenanced MCU pinout, power rails, resistive divider ratios, and LED active polarities, and diff against firmware expectations.\n\n"
-        "## 2. Multi-Agent Toolchain Governance (`pcbtwin toolchain-sync`)\n\n"
+        "## 2. Routing Discipline & Multi-Agent Toolchain Governance\n\n"
+        "- **Zero Programmatic / Algorithmic Autorouting**: NEVER call A*, PathFinder, Freerouting, `route_job`, `eda_agent.layout.route`, or custom maze/heuristic pathfinders to emit PCB traces. All deliverable traces must be explicitly hand-routed by the AI after inspecting the board (explicit layer, corridor, and `(x, y)` waypoints per wire) and audited visually layer-by-layer and net-by-net; scripts are strictly limited to offline hard-gate audits and non-topology-changing `padfix` / `arcify` / `region` / `taper` finishing.\n"
         "- Maintain ONE canonical `pcb-design` skill and ONE canonical `solidworks-usage` skill linked into every local coding agent (Claude Code, Codex, Antigravity/Gemini, Cursor, etc.).\n"
         "- Keep MCP binaries (`altium`, `solidworks`, `kicad-pcb`, `lcsc-3d`, `matlab`, optional cloud archive) unified at a single latest version and purge retired bridges/old copies.\n"
         "- Always operate Altium Designer and EasyEDA Pro strictly in the background, maximized, and execute Fit-to-Window after every PCB/schematic edit.\n"

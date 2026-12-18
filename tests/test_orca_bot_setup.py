@@ -70,9 +70,12 @@ def test_find_and_hydrate_orca_bot_home_preserves_orca_owned_files(tmp_path: Pat
     assert (bot_home / "bot.json").read_text(encoding="utf-8") == orig_bot_json
     assert (bot_home / "AGENTS.md").read_text(encoding="utf-8") == orig_agents_md
 
-    # Verify SOUL.md enforces background + maximized + fit-to-window rule
+    # Verify SOUL.md enforces background + maximized + fit-to-window rule AND anti-programmatic hand-routing rule
     soul = (bot_home / "SOUL.md").read_text(encoding="utf-8")
     assert "后台" in soul and "最大化" in soul and "适合窗口" in soul
+    assert "route_job" in soul and "手定" in soul and "肉眼" in soul
+    mem = (bot_home / "MEMORY.md").read_text(encoding="utf-8")
+    assert "route_job" in mem and "explicitly hand-authored by the AI" in mem
 
     # Verify generated local manifest is valid JSON pointing to kit canonical skill
     mf_path = Path(res["manifest_path"])
@@ -104,7 +107,9 @@ def test_find_and_hydrate_orca_bot_home_preserves_orca_owned_files(tmp_path: Pat
         force=True,
     )
     assert res3["manifest_written"] is True
-    assert "Fit-to-Window" in (bot_home / "SOUL.md").read_text(encoding="utf-8")
+    en_soul = (bot_home / "SOUL.md").read_text(encoding="utf-8")
+    assert "Fit-to-Window" in en_soul
+    assert "route_job" in en_soul and "explicitly hand-routed by the AI" in en_soul
 
 
 def test_export_orca_bot_package_matches_bot_package_v1_schema(tmp_path: Path):
