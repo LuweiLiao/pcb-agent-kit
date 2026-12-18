@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     One-click Windows installer for pcb-agent-kit (Skill + pcbtwin CLI + EDA MCP servers).
 
@@ -11,6 +11,7 @@
 .EXAMPLE
     .\install.ps1 -Platform altium
     .\install.ps1 -Platform all -Clients claude,codex,antigravity -WithLcsc3d
+    .\install.ps1 -Platform altium -CreateOrcaBot
 #>
 param(
     [ValidateSet("altium", "easyeda", "kicad", "all")]
@@ -18,6 +19,8 @@ param(
     [string[]]$Clients = @("claude", "codex", "antigravity"),
     [switch]$WithLcsc3d = $true,
     [switch]$WithDualAltium,
+    [switch]$CreateOrcaBot,
+    [string]$OrcaBotName = "硬件pcb助手",
     [string]$PythonExe = "python",
     [string]$VenvDir = ""
 )
@@ -177,3 +180,11 @@ Write-Host "`nDone! Next steps:" -ForegroundColor Green
 Write-Host "  1. Merge $OutCfg into your AI client MCP config (Claude / Codex / Antigravity)."
 Write-Host "  2. Test CLI: `"$VenvPy`" -m pcbtwin --help"
 Write-Host "  3. For Altium Designer 26, attach: mcps\altium\scripts\altium\Altium_API.PrjScr (see docs\setup-altium.md)."
+
+if ($CreateOrcaBot) {
+    Write-Host "`n[Bonus] Setting up Orca Hardware PCB Assistant ('$OrcaBotName')..." -ForegroundColor Cyan
+    $BotScript = Join-Path $RepoRoot "scripts\create-orca-pcb-bot.ps1"
+    & $BotScript -Name $OrcaBotName -PythonExe $VenvPy -SyncToolchain
+} else {
+    Write-Host "  4. Optional: spin up an identical Orca PCB Assistant bot via .\scripts\create-orca-pcb-bot.ps1 (see docs\setup-orca-bot.md)."
+}

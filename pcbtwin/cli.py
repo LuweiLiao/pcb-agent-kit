@@ -1073,6 +1073,86 @@ def _cmd_portfolio_check(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 2
 
 
+def _cmd_init_orca_bot(args: argparse.Namespace) -> int:
+    from pcbtwin.bot_setup import (
+        default_kit_dir,
+        export_orca_bot_package,
+        find_orca_bot_home,
+        hydrate_orca_bot_home,
+        parse_hhmm,
+        register_daily_patrol_automation,
+    )
+    from pcbtwin.checks import audit_toolchain
+
+    kit = Path(args.kit_dir).resolve() if args.kit_dir else default_kit_dir()
+    hh, mm = parse_hhmm(args.patrol_time)
+
+    if args.export_package:
+        exp = export_orca_bot_package(
+            args.export_package,
+            bot_name=args.name,
+            agent_hint=args.agent,
+            kit_dir=kit,
+            patrol_hour=hh,
+            patrol_minute=mm,
+            timezone=args.timezone,
+            lang=args.lang,
+        )
+        print(json.dumps(exp, ensure_ascii=False))
+        return 0
+
+    home = Path(args.home_dir).resolve() if args.home_dir else Path.home()
+    bot_home = Path(args.bot_dir).resolve() if args.bot_dir else find_orca_bot_home(args.name, home_dir=home)
+    if bot_home is None:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "orca_bot_not_found",
+                    "bot_name": args.name,
+                    "next_step": (
+                        f"Create the bot named {args.name!r} in Orca first (Bots -> + New Bot, or run "
+                        f"`orca bot create --offer --name '{args.name}' --agent {args.agent}` from an Orca bot chat), "
+                        "then re-run `pcbtwin init-orca-bot` (or pass `--bot-dir <path>` / `--export-package <file.zip>`)."
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 2
+
+    res = hydrate_orca_bot_home(
+        bot_home,
+        bot_name=args.name,
+        kit_dir=kit,
+        hw_roots=args.hw_roots or [],
+        manifest_path=args.manifest or None,
+        lang=args.lang,
+        force=args.force,
+        home_dir=home,
+    )
+
+    if args.sync_toolchain:
+        mf = _load_json(res["manifest_path"])
+        res["toolchain_sync"] = audit_toolchain(mf, home_dir=home, apply=True, upgrade_pypi=args.upgrade_pypi)
+
+    if args.enable_patrol:
+        res["automation"] = register_daily_patrol_automation(
+            bot_name=args.name,
+            bot_home=bot_home,
+            kit_dir=kit,
+            manifest_path=res["manifest_path"],
+            hw_roots=args.hw_roots or [],
+            patrol_time=args.patrol_time,
+            timezone=args.timezone,
+            enabled=not args.patrol_disabled,
+            allow_git_push=args.allow_git_push,
+        )
+
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res.get("ok") else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="pcbtwin",
@@ -1471,6 +1551,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_pc.add_argument("--max-depth", type=int, default=3, help="Directory scan depth per project (default: 3)")
     p_pc.add_argument("-o", "--output", default="")
     p_pc.set_defaults(func=_cmd_portfolio_check)
+
+    # init-orca-bot
+    p_ob = sub.add_parser(
+        "init-orca-bot",
+        help="Hydrate an Orca Hardware PCB Assistant bot (SOUL.md, MEMORY.md, patrol-log, Skill link, toolchain manifest, daily automation) or export a shareable Orca Bot Package ZIP",
+    )
+    p_ob.add_argument("--name", default="硬件pcb助手", help="Orca bot display name (default: '硬件pcb助手')")
+    p_ob.add_argument("--agent", default="antigravity", help="Preferred Orca agent hint (antigravity/claude/codex/cursor)")
+    p_ob.add_argument("--lang", choices=["zh", "en"], default="zh", help="Language for generated SOUL.md (default: zh)")
+    p_ob.add_argument("--bot-dir", default="", help="Explicit Orca bot home directory (default: auto-detect under ~/.orca/bots/)")
+    p_ob.add_argument("--kit-dir", default="", help="Path to pcb-agent-kit repository (default: auto-detect)")
+    p_ob.add_argument("--hw-roots", nargs="*", default=[], help="Local hardware project parent directories for read-only patrol")
+    p_ob.add_argument("--manifest", default="", help="Output path for local pcb-toolchain-manifest.json")
+    p_ob.add_argument("--home-dir", default="", help="Optional override for user home directory")
+    p_ob.add_argument("--force", action="store_true", help="Overwrite existing SOUL.md, MEMORY.md, and manifest")
+    p_ob.add_argument("--sync-toolchain", action="store_true", help="Immediately unify all local agents' PCB/CAD Skills & MCPs")
+    p_ob.add_argument("--upgrade-pypi", action="store_true", help="Also check & upgrade canonical MCP PyPI packages during --sync-toolchain")
+    p_ob.add_argument("--enable-patrol", action="store_true", help="Register the daily hardware patrol & toolchain-sync Orca automation")
+    p_ob.add_argument("--patrol-disabled", action="store_true", help="Create the daily patrol automation paused (--disabled)")
+    p_ob.add_argument("--patrol-time", default="23:30", help="Daily patrol local time HH:MM (default: 23:30)")
+    p_ob.add_argument("--timezone", default="Asia/Shanghai", help="IANA timezone for daily patrol (default: Asia/Shanghai)")
+    p_ob.add_argument("--allow-git-push", action="store_true", help="Allow daily patrol prompt to push verified kit updates to git remote")
+    p_ob.add_argument("--export-package", default="", help="Export a portable Orca Bot Package v1 ZIP instead of modifying local bot home")
+    p_ob.set_defaults(func=_cmd_init_orca_bot)
 
     return ap
 

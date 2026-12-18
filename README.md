@@ -23,12 +23,16 @@
 
 ```text
 pcb-agent-kit/
-├── install.ps1                        # One-click Windows setup (venv + pcbtwin + MCPs + Skill symlinks)
+├── install.ps1                        # One-click Windows setup (venv + pcbtwin + MCPs + Skill symlinks + optional Orca bot)
+├── scripts/
+│   ├── create-orca-pcb-bot.ps1        # One-click Windows Orca Hardware PCB Assistant creator & Bot Package v1 exporter
+│   └── create-orca-pcb-bot.sh         # One-click macOS/Linux/Git Bash Orca Hardware PCB Assistant creator & exporter
 ├── pyproject.toml                     # Python package & `pcbtwin` CLI entry point
 ├── skills/
 │   └── pcb-design/                    # Single canonical AI PCB skill (SKILL.md, references/, playbook/, scripts/)
 ├── pcbtwin/                           # Offline PCB digital twin & hand-craftsmanship CLI
-│   ├── cli.py                         # Unified CLI: parse / serve / pt / check / padfix / arcify / finalize / region / taper / audit / detour-audit / b2b-check / cutout-check / fab-check / bom-audit / stackup-audit / gerber-audit / mech-fit / sch-contract / toolchain-sync / portfolio-check / gnd-solve / hv-check / body-check / sync / sync-easyeda / sch-audit / sch-easyeda
+│   ├── cli.py                         # Unified CLI: parse / serve / pt / check / padfix / arcify / finalize / region / taper / audit / detour-audit / b2b-check / cutout-check / fab-check / bom-audit / stackup-audit / gerber-audit / mech-fit / sch-contract / toolchain-sync / portfolio-check / init-orca-bot / gnd-solve / hv-check / body-check / sync / sync-easyeda / sch-audit / sch-easyeda
+│   ├── bot_setup.py                   # Portable Orca Hardware PCB Assistant bot hydrator, manifest builder & Bot Package v1 exporter
 │   ├── core/                          # Offline OLE .PcbDoc & EasyEDA Pro (.eprj3/.epro2/.epcb2) parsers, board builder, web server, pt CLI
 │   ├── web/                           # Dark-theme interactive Web review workbench (SSE + 4-stage sign-off + 3D preview)
 │   ├── craft/                         # padfix, concentric arcify, zone finalize, solid Region + C1 tangent taper, opt-in multi-layer GND island solver
@@ -71,6 +75,7 @@ The installer:
 - **#1 Altium Designer 26 (Recommended)**: [docs/setup-altium.md](docs/setup-altium.md)
 - **#2 EasyEDA Pro**: [docs/setup-easyeda.md](docs/setup-easyeda.md)
 - **#3 KiCad 10.99**: [docs/setup-kicad.md](docs/setup-kicad.md)
+- **Orca Hardware PCB Assistant Bot（一键复刻同款 Orca 硬件 PCB 助手）**: [docs/setup-orca-bot.md](docs/setup-orca-bot.md)
 - **End-to-End 8-Layer BGA Flight-Controller SOP**: [docs/workflow-flight-controller.md](docs/workflow-flight-controller.md)
 
 ---
@@ -136,6 +141,10 @@ pcbtwin mech-fit       --pcba-step pcba.step --shell top_lid.step bottom_cover.s
 pcbtwin sch-contract   board.json --expected firmware_contract.json
 pcbtwin toolchain-sync --manifest toolchain-manifest.json --apply --upgrade-pypi
 pcbtwin portfolio-check ./hardware_projects
+
+# 12. Spin up an identical Orca Hardware PCB Assistant bot (hydrate local bot home or export shareable Bot Package v1 ZIP)
+pcbtwin init-orca-bot --name "硬件pcb助手" --hw-roots ./hardware_projects --sync-toolchain --enable-patrol
+pcbtwin init-orca-bot --export-package ./hardware-pcb-assistant.orcabot.zip
 ```
 
 ---
