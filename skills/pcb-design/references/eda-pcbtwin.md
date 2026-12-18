@@ -69,8 +69,8 @@ python -I tools/twin_ctl.py start <board_dir>
 - **晶振**：两根形状镜像、长度差极小、尽量不换层、不缩颈；负载电容紧挨晶振且连线对称；晶振区正下方相邻层不走异网。
 - **SPI / SDMMC / 高速总线**：同组并排同层、等间距、少换层；时钟线最短并拉开邻线间距；串阻贴近驱动端；等长组给实测长度差。
 - **I2C / UART / GPIO / LED（低速）**：可绕、可多孔，主动给高速线与电源主干让路；上拉电阻贴近 MCU 或总线中点。
-- **差分（USB / CAN / ETH）**：两根全程并排同层、对称等距、等长、少换层；换层两根同时对称换；参考平面连续不跨分割。
-- **电源**：主干一层到底，负载短 T 接；去耦先过电容再到脚；多脚并联与双孔换层用居中 VIPPO + 双层同位实心 `Region`，异宽交接用齐平 T 口 + `C1` 相切渐变（无啃边孔、无圆头鼓包）。
+- **差分（USB / CAN / ETH / HDMI / MIPI / LVDS）**：两根全程并排同层、出盘后按目标差分阻抗紧耦合收拢（如常规 4 层板 5/5 mil ~ 90Ω/100Ω）、对内偏斜超预算时主动做紧凑蛇形等长（如 USB 2.0 `≤0.5 mm`、USB 3.x/HDMI `≤0.15 mm`）、换层两根同时同孔数对称换、参考平面连续不跨分割、走廊两侧留/布 GND 屏蔽过孔墙。
+- **电源**：布信号前先算主功率轨载流与换层过孔阵（单孔 0.20–0.30 mm 约 0.8–1.2 A，含 `≥2×` 裕量），必要时先让相邻高速束外扩留出中央大电流孔阵与铜皮走廊；主干一层到底，大电流分支用 `45°` 倒角/斜 T 平顺分叉避免 `90°` 硬 T 口；去耦先过电容再到脚；多脚并联与双孔换层用居中 VIPPO + 双层同位实心 `Region`，异宽交接用齐平 T 口 + `C1` 相切渐变（无啃边孔、无圆头鼓包）。
 
 ---
 
@@ -107,6 +107,19 @@ python -I tools/twin_ctl.py start <board_dir>
 
 ---
 
+### 终盘交付文件本体零信任审计门禁
+
+> **强制铁律（`check ≠ DRC`）**：`pcbtwin check` 默认只验证同网连通与飞线（输出 `drc_checked: false`），**绝不检查异网铜箔短路或净距**！严禁仅凭 `pcbtwin check` 的 `err: 0` 或中间态 `scenario.json` 宣布完工。
+
+所有格式导出、坐标舍入或合并生成**最终交付文件本体（如 `final_board.json`）**之后，必须直接在最终文件本体上实跑以下四道门禁并全部归零/通过才算完工：
+
+1. **全层全网（含 `GND` 与通孔穿透）铜箔净距与短路核验**：运行 `pcbtwin clearance-check <final_board.json> --min-clearance <limit>`（或 `pcbtwin check <final_board.json> --with-clearance`），确认全铜层（`TOP/L2/.../BOT`）异网对象（含 `GND` 及通孔在所有穿经层上的焊环）**`0` 短路**、**`0` `< min_clearance` 违规**，并记录全局最小异网净距（含/不含 `GND`）。
+2. **单文件工艺缺陷审计**：直接运行单文件 `pcbtwin audit <final_board.json>`（无需再手工拼接 `scenario.json`），确认导出舍入后**`0` 工艺缺陷**（`ACUTE_JUNCTION = 0`、`DEGENERATE_SEG = 0`、`TINY_SEG = 0`、`BAD_CORNER = 0`、`NIBBLING_VIA = 0`、`ASYMMETRIC_DUAL_VIA = 0`）。
+3. **制板原始几何与绕行审计**：运行 `pcbtwin fab-check <final_board.json>` 确认**`0` 新增 Error**（钻孔边到边 `≥0.20 mm`、无信号闭环），并运行 `pcbtwin detour-audit <final_board.json>` 确认无单线无意义大绕行、U 型折返或麻花线（多脚并联直通电源母线已自动归类为 `parallel_power_bus_info` 不误报）。
+4. **分层高清 PNG 肉眼审图**：渲染并逐层打开查看 `TOP/L2/.../BOT/ALL` 高清图，核对参考平面完整、弧束流畅、无视觉瑕疵与隐蔽碰撞。
+
+---
+
 ## 五、统一 CLI 入口速查（`pcb-agent-kit` 内置 `pcbtwin`）
 
 在新机器安装 `pcb-agent-kit` 后，上述全套离线解析、网页审签、工艺派生、显微镜审计、安规校核与增量同步均已统一封装为 `pcbtwin`（或 `python -m pcbtwin`）子命令，无需按板重造轮子：
@@ -116,10 +129,11 @@ python -I tools/twin_ctl.py start <board_dir>
 | `pcbtwin parse <board.PcbDoc\|project.eprj3\|board.epro2> <board.json>` | 离线解析 Altium `.PcbDoc` 或嘉立创 `.eprj3`/`.epro2`/`.epcb2`（含焊盘/走线/圆弧/铜区/板内铣槽与叠层） |
 | `pcbtwin parse-easyeda <source> <board.json>` | 显式解析嘉立创 `.eprj3`/`.epro2`/`.epcb2`/实时快照 JSON 为标准 `board.json` |
 | `pcbtwin serve <board_dir> [--port 8796]` | 启动深色交互网页数字孪生审签台 |
-| `pcbtwin check <board.json> <scenario.json>` | 连通性与飞线核对（动态叠加器件移位 `placements`） |
+| `pcbtwin check <board.json> [scenario.json] [--with-clearance]` | 连通性与飞线核对（动态叠加器件移位 `placements`；默认 `drc_checked: false`，加 `--with-clearance` 联动全层净距 DRC） |
+| `pcbtwin clearance-check <board.json> [scenario.json] [--min-clearance 0.10]` | **全层全网（含 `GND` 与通孔穿透）欧氏铜箔短路与最小净距核验**，输出含/不含 `GND` 全局最小净距 |
 | `pcbtwin padfix / arcify / finalize` | 垂直出盘 → 同心递增原生圆弧 → BGA 微区边界切段扩宽三件套 |
 | `pcbtwin region` / `pcbtwin taper` | 生成双层齐边实心 `Region` 铜皮与 `C1` 相切渐变防鼓包铜皮 |
-| `pcbtwin audit <board.json> <scenario.json> [--montage-dir DIR]` | 全板 45° Y/T 酸阱、V 顶/Z 折、啃边过孔、鼓包扫描 + 逐网独立高亮拼图 |
+| `pcbtwin audit <board.json> [scenario.json] [--montage-dir DIR]` | 单文件或双文件全板 45° Y/T 酸阱、`DEGENERATE_SEG` 舍入微段、V 顶/Z 折、啃边过孔、鼓包扫描 + 逐网独立高亮拼图 |
 | `pcbtwin detour-audit <board.json> [scenario.json]` | 收敛后全局绕行比（`L/MST`）、高耸 U 型折返与短距 S 形“麻花线”（`PRETZEL` 单枝折返/累计转角）审计 |
 | `pcbtwin b2b-check <base.json> <mate.json> --pair CN1:CN3 ...` | 跨板 B2B / 邮票孔三维装配世界坐标逐针物理配对、单轴镜像 `5V↔GND` 死短路拦截与公母料号互补校验（`SAME_GENDER_B2B_PAIR`） |
 | `pcbtwin cutout-check <board.json> [scenario.json]` | 板内机械开槽（`ISBOARDCUTOUT` / NPTH 槽）铣断拦截与内/外铣边 `≥0.50 mm` 净空检查 |

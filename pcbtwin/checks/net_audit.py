@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import collections
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -233,6 +234,28 @@ def scan_craft_defects(
                 return ("pad", p["id"])
         return None
 
+    def _inside_smd_pad(net: str, layer: str, geom: Any) -> bool:
+        for p in net_pads[net]:
+            if not p["th"] and layer in p["layers"] and p["g"].buffer(1e-3).contains(geom):
+                return True
+        return False
+
+    def _bend_inside_smd_pad(
+        net: str,
+        layer: str,
+        seg_a: tuple[tuple[float, float], float, tuple[float, float], tuple[float, float]],
+        seg_b: tuple[tuple[float, float], float, tuple[float, float], tuple[float, float]],
+    ) -> bool:
+        v_pt = Point(seg_a[3])
+        ls_a = LineString([seg_a[2], seg_a[3]])
+        ls_b = LineString([seg_b[2], seg_b[3]])
+        for p in net_pads[net]:
+            if not p["th"] and layer in p["layers"]:
+                pg = p["g"].buffer(1e-3)
+                if pg.contains(v_pt) and (pg.contains(ls_a) or pg.contains(ls_b)):
+                    return True
+        return False
+
     kink_lim = max(short_seg_mm * 1.4, short_seg_mm)
     vpeak_lim = max(0.8, short_seg_mm * 3.2)
 
@@ -251,19 +274,29 @@ def scan_craft_defects(
             segs: list[tuple[tuple[float, float], float, tuple[float, float], tuple[float, float]]] = []
             for a, b in raw_segs:
                 u, length = _vec(a, b)
-                if length > 1e-5:
-                    segs.append((u, length, a, b))
-                    by_layer[layer].append(
-                        {
-                            "a": a,
-                            "b": b,
-                            "u": u,
-                            "len": length,
-                            "tid": tid,
-                            "w": w,
-                            "ls": LineString([a, b]),
-                        }
+                if length <= 1e-3:
+                    add_finding(
+                        net,
+                        layer,
+                        "DEGENERATE_SEG",
+                        "HIGH",
+                        ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0),
+                        [tid],
+                        f"degenerate micro/zero-length segment {length:.6f}mm <= 0.0010mm",
                     )
+                    continue
+                segs.append((u, length, a, b))
+                by_layer[layer].append(
+                    {
+                        "a": a,
+                        "b": b,
+                        "u": u,
+                        "len": length,
+                        "tid": tid,
+                        "w": w,
+                        "ls": LineString([a, b]),
+                    }
+                )
 
             # Only run consecutive-turn polyline checks when track has no arc seg breaks
             has_arcs = bool(t.get("segs") and any(sg and sg[0] == "A" for sg in t["segs"]))
@@ -295,7 +328,7 @@ def scan_craft_defects(
                                 [tid],
                                 f"sharp diagonal V-spike bend {td:.1f}deg",
                             )
-                        else:
+                        elif not _bend_inside_smd_pad(net, layer, segs[i], segs[i + 1]):
                             add_finding(
                                 net,
                                 layer,
@@ -371,6 +404,8 @@ def scan_craft_defects(
 
             for _u, length, a, b in segs:
                 if 0.015 < length < 0.08:
+                    if _inside_smd_pad(net, layer, LineString([a, b])):
+                        continue
                     add_finding(
                         net,
                         layer,
@@ -1287,11 +1322,211 @@ def _detect_pretzel_branches(
     return hits
 
 
+_POWER_NET_RE = re.compile(
+    r"^(?:[+-]?\d+(?:\.\d+)?V\d*|"
+    r"V(?:BUS|DD|CC|BAT|IN|OUT|SYS|MOT|PWR|CAP|REF|ANA|DIG|CORE|IO|AUX|DRV|REG|SUP)|"
+    r"(?:AVDD|DVDD|PVDD|PVCC|AVCC|DVCC|DCBUS|PWR|POWER|PGND|AGND)(?:$|[_0-9A-Z]))",
+    re.IGNORECASE,
+)
+
+
+def _is_power_net_name(net: str) -> bool:
+    return bool(_POWER_NET_RE.match(str(net or "").strip()))
+
+
+def _extract_layer_carrier_branches(
+    tracks: list[dict[str, Any]],
+    arcs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract simple per-layer routing branches (from tracks + arcs) for parallel-bus analysis."""
+    by_layer: dict[str, list[tuple[tuple[float, float], tuple[float, float]]]] = collections.defaultdict(list)
+    for t in tracks:
+        lay = str(t.get("layer", ""))
+        for a, b in _track_straight_segments(t):
+            if math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-4:
+                by_layer[lay].append((a, b))
+    for arc in arcs:
+        lay = str(arc.get("layer", ""))
+        apts = arc_polyline(arc["cx"], arc["cy"], arc["r"], arc["sa"], arc["ea"], steps_per_90=4)
+        for a, b in zip(apts, apts[1:]):
+            if math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-4:
+                by_layer[lay].append((a, b))
+
+    def _key(pt: tuple[float, float]) -> tuple[float, float]:
+        return (round(float(pt[0]), 3), round(float(pt[1]), 3))
+
+    branches: list[dict[str, Any]] = []
+    for lay, segs in sorted(by_layer.items()):
+        adj: dict[tuple[float, float], list[tuple[tuple[float, float], int]]] = collections.defaultdict(list)
+        for idx, (a, b) in enumerate(segs):
+            ka, kb = _key(a), _key(b)
+            if ka == kb:
+                continue
+            adj[ka].append((kb, idx))
+            adj[kb].append((ka, idx))
+
+        used: set[int] = set()
+        paths: list[list[tuple[float, float]]] = []
+        starts = [v for v, nb in adj.items() if len(nb) != 2]
+        for s in starts:
+            for nxt, eidx in adj[s]:
+                if eidx in used:
+                    continue
+                used.add(eidx)
+                path = [s, nxt]
+                cur = nxt
+                while len(adj[cur]) == 2:
+                    advanced = False
+                    for nn, ne in adj[cur]:
+                        if ne not in used:
+                            used.add(ne)
+                            cur = nn
+                            path.append(cur)
+                            advanced = True
+                            break
+                    if not advanced:
+                        break
+                paths.append(path)
+
+        for idx, (a, b) in enumerate(segs):
+            if idx in used:
+                continue
+            ka, kb = _key(a), _key(b)
+            if ka == kb:
+                continue
+            used.add(idx)
+            path = [ka, kb]
+            cur = kb
+            while True:
+                advanced = False
+                for nn, ne in adj[cur]:
+                    if ne not in used:
+                        used.add(ne)
+                        cur = nn
+                        path.append(cur)
+                        advanced = True
+                        break
+                if not advanced:
+                    break
+            paths.append(path)
+
+        for path in paths:
+            total_len = sum(math.dist(p0, p1) for p0, p1 in zip(path, path[1:]))
+            if total_len < 2.0:
+                continue
+            p0, p1 = path[0], path[-1]
+            chord = math.dist(p0, p1)
+            if chord < 1.5 or (chord / total_len) < 0.65:
+                continue
+            branches.append(
+                {
+                    "layer": lay,
+                    "length": total_len,
+                    "chord": chord,
+                    "p0": p0,
+                    "p1": p1,
+                    "u": ((p1[0] - p0[0]) / chord, (p1[1] - p0[1]) / chord),
+                    "mid": ((p0[0] + p1[0]) / 2.0, (p0[1] + p1[1]) / 2.0),
+                }
+            )
+    return branches
+
+
+def _classify_parallel_power_bus(
+    net: str,
+    pad_count: int,
+    tracks: list[dict[str, Any]],
+    arcs: list[dict[str, Any]],
+    u_turns: list[dict[str, Any]],
+    pretzels: list[dict[str, Any]],
+    *,
+    actual: float,
+    mst: float,
+    min_ratio: float,
+    min_extra_mm: float,
+) -> dict[str, Any] | None:
+    """Identify legitimate multi-branch parallel high-current power buses (not single-wire detours)."""
+    if not _is_power_net_name(net) or u_turns or pretzels or pad_count < 4 or mst <= 1e-6:
+        return None
+    branches = _extract_layer_carrier_branches(tracks, arcs)
+    if len(branches) < 2:
+        return None
+
+    parallel_idxs: set[int] = set()
+    for i in range(len(branches)):
+        bi = branches[i]
+        ui = bi["u"]
+        for j in range(i + 1, len(branches)):
+            bj = branches[j]
+            uj = bj["u"]
+            dot = ui[0] * uj[0] + ui[1] * uj[1]
+            if abs(dot) < 0.85:
+                continue
+            uj_al = uj if dot >= 0.0 else (-uj[0], -uj[1])
+            ax_x, ax_y = ui[0] + uj_al[0], ui[1] + uj_al[1]
+            ax_n = math.hypot(ax_x, ax_y)
+            if ax_n <= 1e-9:
+                continue
+            ux, uy = ax_x / ax_n, ax_y / ax_n
+            pi0 = bi["p0"][0] * ux + bi["p0"][1] * uy
+            pi1 = bi["p1"][0] * ux + bi["p1"][1] * uy
+            if pi0 > pi1:
+                pi0, pi1 = pi1, pi0
+            pj0 = bj["p0"][0] * ux + bj["p0"][1] * uy
+            pj1 = bj["p1"][0] * ux + bj["p1"][1] * uy
+            if pj0 > pj1:
+                pj0, pj1 = pj1, pj0
+            overlap = min(pi1, pj1) - max(pi0, pj0)
+            min_span = min(pi1 - pi0, pj1 - pj0)
+            if overlap < max(2.0, 0.50 * min_span):
+                continue
+            if bi["layer"] == bj["layer"]:
+                nx, ny = -uy, ux
+                lat_sep = abs(
+                    (bj["mid"][0] - bi["mid"][0]) * nx
+                    + (bj["mid"][1] - bi["mid"][1]) * ny
+                )
+                if lat_sep < 0.15:
+                    continue
+            parallel_idxs.add(i)
+            parallel_idxs.add(j)
+
+    if len(parallel_idxs) < 2:
+        return None
+
+    p_branches = [branches[i] for i in sorted(parallel_idxs)]
+    p_total_len = sum(b["length"] for b in p_branches)
+    longest_branch = max(b["length"] for b in p_branches)
+    eff_single_len = max(0.0, actual - (p_total_len - longest_branch))
+    eff_extra = max(0.0, eff_single_len - mst)
+    eff_ratio = eff_single_len / mst
+    if eff_ratio >= min_ratio and eff_extra >= min_extra_mm:
+        return None
+
+    return {
+        "net": net,
+        "kind": "PARALLEL_POWER_BUS",
+        "severity": "INFO",
+        "parallel_branches": len(p_branches),
+        "parallel_layers": sorted({b["layer"] for b in p_branches}),
+        "actual_length_mm": round(actual, 3),
+        "pad_mst_mm": round(mst, 3),
+        "detour_ratio": round(actual / mst, 3),
+        "effective_single_length_mm": round(eff_single_len, 3),
+        "effective_detour_ratio": round(eff_ratio, 3),
+        "note": (
+            f"Multi-branch parallel high-current power bus ({len(p_branches)} parallel trunks "
+            f"across {','.join(sorted({b['layer'] for b in p_branches}))}); exempt from DETOUR_RATIO failure"
+        ),
+    }
+
+
 def scan_detour_audit(
     board: dict[str, Any],
     route: dict[str, Any] | None,
     *,
     skip_nets: set[str] | None = None,
+    skip_power: bool = False,
     placements: dict[str, Any] | None = None,
     min_ratio: float = 1.65,
     min_extra_mm: float = 6.0,
@@ -1328,8 +1563,11 @@ def scan_detour_audit(
             net_vias[v["net"]].append(v)
 
     routed_nets = sorted(set(net_tracks.keys()) | set(net_arcs.keys()) | set(net_vias.keys()))
+    if skip_power:
+        routed_nets = [n for n in routed_nets if not _is_power_net_name(n)]
     net_rows: list[dict[str, Any]] = []
     flagged: list[dict[str, Any]] = []
+    parallel_power_bus_info: list[dict[str, Any]] = []
     total_length = 0.0
     total_mst = 0.0
     total_vias = 0
@@ -1353,8 +1591,24 @@ def scan_detour_audit(
         )
 
         reasons: list[str] = []
+        pbus_info: dict[str, Any] | None = None
         if ratio is not None and ratio >= min_ratio and extra >= min_extra_mm:
-            reasons.append("DETOUR_RATIO")
+            pbus_info = _classify_parallel_power_bus(
+                net,
+                len(net_pads[net]),
+                net_tracks[net],
+                net_arcs[net],
+                u_turns,
+                pretzels,
+                actual=actual,
+                mst=mst,
+                min_ratio=min_ratio,
+                min_extra_mm=min_extra_mm,
+            )
+            if pbus_info is None:
+                reasons.append("DETOUR_RATIO")
+            else:
+                parallel_power_bus_info.append(pbus_info)
         if u_turns:
             reasons.append("U_TURN")
         if pretzels:
@@ -1371,6 +1625,7 @@ def scan_detour_audit(
             "pretzels": pretzels,
             "flagged": bool(reasons),
             "reasons": reasons,
+            "parallel_power_bus": pbus_info is not None,
         }
         net_rows.append(row)
         total_length += actual
@@ -1391,6 +1646,8 @@ def scan_detour_audit(
     return {
         "ok": len(flagged) == 0,
         "flagged_count": len(flagged),
+        "parallel_power_bus_count": len(parallel_power_bus_info),
+        "parallel_power_bus_info": parallel_power_bus_info,
         "total_nets": len(net_rows),
         "total_length_mm": round(total_length, 3),
         "total_mst_mm": round(total_mst, 3),

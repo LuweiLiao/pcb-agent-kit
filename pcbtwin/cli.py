@@ -135,10 +135,19 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
     board = _load_json(args.board)
     scen = _load_json(args.scenario) if args.scenario else {}
-    route, placements, _ = _unwrap_scenario(scen)
-    ck = route_check.check(board, route, placements=placements)
+    route, placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
+    ck = route_check.check(
+        board,
+        route,
+        placements=placements,
+        with_clearance=bool(args.with_clearance),
+        min_clearance_mm=args.min_clearance,
+        exclude_gnd=bool(args.exclude_gnd),
+    )
     out = {
         "summary": ck["summary"],
+        "drc_checked": ck["drc_checked"],
+        "drc_note": ck["drc_note"],
         "open_signal_rats": len(ck["rats"]),
         "open_gnd_rats": len(ck["rats_gnd"]),
         "sec": ck["sec"],
@@ -146,7 +155,45 @@ def _cmd_check(args: argparse.Namespace) -> int:
     if args.output:
         _save_json(args.output, ck)
     print(json.dumps(out, ensure_ascii=False))
+    if args.with_clearance and ck["summary"]["err"] > 0:
+        return 2
     return 0
+
+
+def _cmd_clearance_check(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import check_clearance
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario) if args.scenario else {}
+    route, placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
+    report = check_clearance(
+        board,
+        route,
+        placements=placements,
+        min_clearance_mm=args.min_clearance,
+        exclude_gnd=bool(args.exclude_gnd),
+        include_same_comp_pads=bool(args.include_same_comp_pads),
+    )
+    if args.output:
+        _save_json(args.output, report)
+    print(
+        json.dumps(
+            {
+                "ok": report["ok"],
+                "min_clearance_mm": report["min_clearance_mm"],
+                "exclude_gnd": report["exclude_gnd"],
+                "short_count": report["short_count"],
+                "clearance_violation_count": report["clearance_violation_count"],
+                "violation_count": report["violation_count"],
+                "global_min_clearance_with_gnd_mm": report["global_min_clearance_with_gnd_mm"],
+                "global_min_clearance_no_gnd_mm": report["global_min_clearance_no_gnd_mm"],
+                "per_layer_min_clearance_mm": report["per_layer_min_clearance_mm"],
+                "violations": report["violations"][:20],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if report["ok"] else 2
 
 
 def _cmd_padfix(args: argparse.Namespace) -> int:
@@ -264,8 +311,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     from pcbtwin.checks._geom import apply_drop_ad
 
     board = _load_json(args.board)
-    scen = _load_json(args.scenario)
-    route, placements, _ = _unwrap_scenario(scen)
+    scen = _load_json(args.scenario) if args.scenario else {}
+    route, placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
     board, route = apply_drop_ad(board, route)
     skip = set(args.skip_nets) if args.skip_nets else None
     report = scan_craft_defects(
@@ -317,6 +364,7 @@ def _cmd_detour_audit(args: argparse.Namespace) -> int:
         board,
         route,
         skip_nets=skip,
+        skip_power=bool(args.skip_power),
         placements=placements,
         min_ratio=args.min_ratio,
         min_extra_mm=args.min_extra,
@@ -332,10 +380,14 @@ def _cmd_detour_audit(args: argparse.Namespace) -> int:
             {
                 "ok": report["ok"],
                 "flagged_count": report["flagged_count"],
+                "parallel_power_bus_count": report.get("parallel_power_bus_count", 0),
                 "total_nets": report["total_nets"],
                 "total_length_mm": report["total_length_mm"],
                 "total_vias": report["total_vias"],
                 "flagged_nets": [r["net"] for r in report["flagged"][:20]],
+                "parallel_power_bus_nets": [
+                    r["net"] for r in report.get("parallel_power_bus_info", [])[:20]
+                ],
             },
             ensure_ascii=False,
         )
@@ -1211,11 +1263,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_pt.set_defaults(func=_cmd_pt)
 
     # check
-    p_chk = sub.add_parser("check", help="Check net connectivity and ratsnest")
+    p_chk = sub.add_parser("check", help="Check net connectivity and ratsnest (optionally with full-layer clearance DRC)")
     p_chk.add_argument("board", help="board.json path")
     p_chk.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
+    p_chk.add_argument("--with-clearance", action="store_true", help="Also run full-layer all-net clearance-check and populate err/items")
+    p_chk.add_argument("--min-clearance", type=float, default=0.10, help="Minimum foreign-net copper clearance in mm when --with-clearance is set (default: 0.10)")
+    p_chk.add_argument("--exclude-gnd", action="store_true", help="Exclude GND pairs from clearance violations when --with-clearance is set")
     p_chk.add_argument("-o", "--output", default="", help="Optional full JSON report output")
     p_chk.set_defaults(func=_cmd_check)
+
+    # clearance-check
+    p_clr = sub.add_parser(
+        "clearance-check",
+        help="Full-layer all-net (including GND & through-via penetration) Euclidean copper short and clearance check",
+    )
+    p_clr.add_argument("board", help="board.json path")
+    p_clr.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
+    p_clr.add_argument("--min-clearance", type=float, default=0.10, help="Minimum foreign-net copper clearance in mm (default: 0.10)")
+    p_clr.add_argument("--exclude-gnd", action="store_true", help="Exclude pairs involving GND from reported violations")
+    p_clr.add_argument("--include-same-comp-pads", action="store_true", help="Also inspect fixed pad-to-pad clearance within the same component")
+    p_clr.add_argument("-o", "--output", default="", help="Optional full JSON report output")
+    p_clr.set_defaults(func=_cmd_clearance_check)
 
     # padfix
     p_pf = sub.add_parser("padfix", help="Ensure perpendicular SMD pad exits")
@@ -1278,7 +1346,7 @@ def build_parser() -> argparse.ArgumentParser:
     # audit
     p_aud = sub.add_parser("audit", help="Scan craftsmanship defects and optionally render per-net highlight montages")
     p_aud.add_argument("board", help="board.json path")
-    p_aud.add_argument("scenario", help="scenario.json / route.json path")
+    p_aud.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json path")
     p_aud.add_argument("--montage-dir", default="", help="Optional directory to write per-net PNG contact sheets")
     p_aud.add_argument("--skip-nets", nargs="*", default=["GND"])
     p_aud.add_argument("--bulge-ratio", type=float, default=1.6)
@@ -1297,6 +1365,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_det.add_argument("board", help="board.json path")
     p_det.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
     p_det.add_argument("--skip-nets", nargs="*", default=["GND"])
+    p_det.add_argument("--skip-power", action="store_true", help="Skip power-rail nets during detour-ratio auditing")
     p_det.add_argument("--min-ratio", type=float, default=1.65, help="Flag detour ratio >= threshold (default: 1.65)")
     p_det.add_argument("--min-extra", type=float, default=6.0, help="Flag extra length >= mm (default: 6.0)")
     p_det.add_argument("--min-u-turn", type=float, default=2.0, help="Flag same-layer U-turn leg depth >= mm (default: 2.0)")

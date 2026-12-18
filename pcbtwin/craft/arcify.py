@@ -27,6 +27,9 @@ from ._geom import (
 _T_KEEP = 0.08
 _D_MERGE = 1.0
 _BUNDLE_GAP = 1.5
+_MERGE_EPS = 1e-3
+_MAX_TANGENT_FRAC = 0.90
+_MIN_BRIDGE_MM = 0.085
 
 
 def _unit(
@@ -307,8 +310,9 @@ def arcify_route(
             ta = tn[j] if a_int else 0.0
             tb = tn[j + 1] if b_int else 0.0
             if a_int and b_int and ta + tb > 0:
-                la = length * ta / (ta + tb)
-                lb = length * tb / (ta + tb)
+                budget = min(length * _MAX_TANGENT_FRAC, max(0.0, length - _MIN_BRIDGE_MM))
+                la = budget * ta / (ta + tb)
+                lb = budget * tb / (ta + tb)
             elif a_int:
                 la, lb = length - end_straight, 0.0
             elif b_int:
@@ -395,7 +399,8 @@ def arcify_route(
             C = (A[0] + nrm[0] * r, A[1] + nrm[1] * r)
             a0 = math.atan2(A[1] - C[1], A[0] - C[0])
             sweep = thi if left else -thi
-            if math.dist(cur, A) > 1e-6:
+            fwd_a = (A[0] - cur[0]) * u[0] + (A[1] - cur[1]) * u[1]
+            if fwd_a > 1e-4:
                 segs.append(["L", cur[0], cur[1], A[0], A[1]])
                 pts.append(A)
             steps = max(2, int(math.ceil(abs(math.degrees(thi)) / 6.0)))
@@ -417,9 +422,12 @@ def arcify_route(
                 spandrels.append(sp_poly)
             segs.append(["A", C[0], C[1], r, a0, a0 + sweep])
             cur = B
-        if n >= 2 and math.dist(cur, P[-1]) > 1e-6:
-            segs.append(["L", cur[0], cur[1], P[-1][0], P[-1][1]])
-            pts.append(P[-1])
+        if n >= 2:
+            u_end, _ = _unit(P[-2], P[-1])
+            fwd_end = (P[-1][0] - cur[0]) * u_end[0] + (P[-1][1] - cur[1]) * u_end[1]
+            if fwd_end > 1e-4:
+                segs.append(["L", cur[0], cur[1], P[-1][0], P[-1][1]])
+                pts.append(P[-1])
         return [[round(x, 5), round(y, 5)] for x, y in pts], segs, spandrels
 
     def setup(t: dict[str, Any]) -> None:
@@ -593,29 +601,54 @@ def arcify_route(
         r_clamped = r_val if r_val >= min_radius_mm - 1e-9 else 0.0
         r_rad[tid][i - 1] = (r_rad[tid][i - 1][0], r_clamped)
 
+    def relax_tangents(target_tracks: list[dict[str, Any]] | None = None) -> None:
+        """Relax corner tangent budgets so consecutive arcs never overshoot or leave micro stubs."""
+        scan = tracks if target_tracks is None else target_tracks
+        for _ in range(80):
+            changed = False
+            for t in scan:
+                tid = t["id"]
+                rad_list = r_rad.get(tid, [])
+                tn_list = tns.get(tid, [])
+                for j, (length, both) in enumerate(segi.get(tid, [])):
+                    ra = rad_list[j - 1][1] if j >= 1 and (j - 1) < len(rad_list) else 0.0
+                    rb = rad_list[j][1] if j < len(rad_list) else 0.0
+                    ta = tn_list[j] if j < len(tn_list) else 0.0
+                    tb = tn_list[j + 1] if (j + 1) < len(tn_list) else 0.0
+                    t_sum = ra * ta + rb * tb
+                    if t_sum <= 1e-9:
+                        continue
+                    if both:
+                        max_t = min(length * _MAX_TANGENT_FRAC, max(0.0, length - _MIN_BRIDGE_MM))
+                        if t_sum <= max_t + 1e-7:
+                            continue
+                        if max_t <= 1e-7:
+                            if ta > 0 and ra > 0:
+                                set_r(tid, j, 0.0)
+                            if tb > 0 and rb > 0:
+                                set_r(tid, j + 1, 0.0)
+                        else:
+                            scale = (max_t / t_sum) * 0.999
+                            if ta > 0 and ra > 0:
+                                set_r(tid, j, ra * scale)
+                            if tb > 0 and rb > 0:
+                                set_r(tid, j + 1, rb * scale)
+                        changed = True
+                    else:
+                        rem = length - t_sum
+                        if t_sum > length - 1e-6 or (0.015 < rem < _MIN_BRIDGE_MM and length > _MIN_BRIDGE_MM):
+                            max_t = max(0.0, length - _MIN_BRIDGE_MM)
+                            scale = (max_t / t_sum) * 0.999 if max_t > 1e-7 else 0.0
+                            if j >= 1 and ta > 0 and ra > 0:
+                                set_r(tid, j, ra * scale)
+                            if j < len(rad_list) and tb > 0 and rb > 0:
+                                set_r(tid, j + 1, rb * scale)
+                            changed = True
+            if not changed:
+                break
+
     # Relax adjacent corner tangent budgets so consecutive arcs never overlap on a leg.
-    for _ in range(80):
-        changed = False
-        for t in tracks:
-            tid = t["id"]
-            for j, (length, both) in enumerate(segi.get(tid, [])):
-                if not both:
-                    continue
-                ra = r_rad[tid][j - 1][1]
-                rb = r_rad[tid][j][1]
-                ta = tns[tid][j]
-                tb = tns[tid][j + 1]
-                t_sum = ra * ta + rb * tb
-                if t_sum <= length + 1e-6:
-                    continue
-                scale = (length / t_sum) * 0.999
-                if ta > 0 and ra > 0:
-                    set_r(tid, j, ra * scale)
-                if tb > 0 and rb > 0:
-                    set_r(tid, j + 1, rb * scale)
-                changed = True
-        if not changed:
-            break
+    relax_tangents()
 
     for t in tracks:
         tid = t["id"]
@@ -731,6 +764,7 @@ def arcify_route(
             for gk in {group_of[k] for k in list(group_of) if k[0] == tid}:
                 dissolve(gk)
             setup(t)
+            relax_tangents([t])
             geo[tid] = build_geom(t, pp[tid], r_rad[tid], srci[tid])
             return
 
@@ -760,6 +794,7 @@ def arcify_route(
                     for gk in {group_of[k] for k in list(group_of) if k[0] == tid}:
                         dissolve(gk)
                     setup(t)
+                    relax_tangents([t])
                     geo[tid] = build_geom(t, pp[tid], r_rad[tid], srci[tid])
                     done.add(tid)
                     continue
@@ -810,9 +845,25 @@ def arcify_route(
         line_run: list[list[float]] = []
         used_orig_id = False
 
+        def _clean_run(pts_in: list[list[float]]) -> list[list[float]]:
+            if len(pts_in) < 2:
+                return []
+            cleaned: list[list[float]] = [pts_in[0]]
+            for pt in pts_in[1:]:
+                if math.hypot(pt[0] - cleaned[-1][0], pt[1] - cleaned[-1][1]) > _MERGE_EPS:
+                    cleaned.append(pt)
+            # Preserve exact snapped final endpoint if it was within _MERGE_EPS of previous point
+            if len(cleaned) >= 2:
+                last_orig = pts_in[-1]
+                if math.hypot(last_orig[0] - cleaned[-1][0], last_orig[1] - cleaned[-1][1]) > 0.0:
+                    if math.hypot(last_orig[0] - cleaned[-2][0], last_orig[1] - cleaned[-2][1]) > _MERGE_EPS:
+                        cleaned[-1] = last_orig
+            return cleaned if len(cleaned) >= 2 else []
+
         def flush_run() -> None:
             nonlocal line_run, used_orig_id
-            if len(line_run) >= 2:
+            cleaned = _clean_run(line_run)
+            if len(cleaned) >= 2:
                 t_piece = dict(t)
                 t_piece.pop("segs", None)
                 if not used_orig_id:
@@ -820,7 +871,7 @@ def arcify_route(
                     used_orig_id = True
                 else:
                     t_piece["id"] = alloc_id(new_route, "t", used_ids)
-                t_piece["pts"] = line_run
+                t_piece["pts"] = cleaned
                 out_tracks.append(t_piece)
             line_run = []
 
@@ -828,14 +879,15 @@ def arcify_route(
             if sg[0] == "L":
                 p0 = [round(float(sg[1]), 5), round(float(sg[2]), 5)]
                 p1 = [round(float(sg[3]), 5), round(float(sg[4]), 5)]
-                if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 1e-6:
+                if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) <= _MERGE_EPS:
                     continue
                 if not line_run:
                     line_run = [p0, p1]
                 else:
-                    if math.hypot(line_run[-1][0] - p0[0], line_run[-1][1] - p0[1]) > 1e-5:
+                    if math.hypot(line_run[-1][0] - p0[0], line_run[-1][1] - p0[1]) > _MERGE_EPS:
                         line_run.append(p0)
-                    line_run.append(p1)
+                    if math.hypot(line_run[-1][0] - p1[0], line_run[-1][1] - p1[1]) > _MERGE_EPS:
+                        line_run.append(p1)
             else:
                 _, cx, cy, r_val, a0_rad, a1_rad = sg
                 cx_r = round(float(cx), 5)
@@ -852,7 +904,10 @@ def arcify_route(
                     p_exit = _arc_pt(cx_r, cy_r, r_r, sa_deg)
 
                 if line_run:
-                    line_run[-1] = [p_enter[0], p_enter[1]]
+                    if len(line_run) == 1 and math.hypot(line_run[0][0] - p_enter[0], line_run[0][1] - p_enter[1]) <= _MERGE_EPS:
+                        line_run = []
+                    else:
+                        line_run[-1] = [p_enter[0], p_enter[1]]
                 flush_run()
 
                 new_arcs.append(

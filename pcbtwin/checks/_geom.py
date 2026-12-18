@@ -515,22 +515,28 @@ def collect_copper(
     route: dict[str, Any] | None,
     *,
     placements: dict[str, Any] | None = None,
+    arc_steps_per_90: int = 8,
 ) -> list[dict[str, Any]]:
     """Collect all copper polygons (pads, tracks, arcs, vias, regions) with layers."""
     layers_all = set(board_layers(board))
     objs: list[dict[str, Any]] = []
 
     for p in effective_pad_geoms(board, placements):
+        pad_g = p["g"]
+        if p["th"] and p["hole"] > max(p["w"], p["h"]) + 1e-6:
+            pad_g = pad_g.union(Point(p["c"]).buffer(p["hole"] / 2.0, quad_segs=16))
         objs.append(
             {
                 "kind": "pad",
                 "id": p["id"],
                 "net": p["net"],
                 "layers": p["layers"],
-                "g": p["g"],
+                "g": pad_g,
                 "c": p["c"],
                 "ref": p["ref"],
                 "pin": p["pin"],
+                "th": p["th"],
+                "hole": p["hole"],
             }
         )
 
@@ -546,6 +552,7 @@ def collect_copper(
                         "net": str(cr.get("net") or ""),
                         "layers": {str(cr["layer"])},
                         "g": poly,
+                        "ref": str(cr.get("ref", "")),
                     }
                 )
 
@@ -564,7 +571,14 @@ def collect_copper(
             )
 
     for a in arcs:
-        pts = arc_polyline(a["cx"], a["cy"], a["r"], a["sa"], a["ea"])
+        pts = arc_polyline(
+            a["cx"],
+            a["cy"],
+            a["r"],
+            a["sa"],
+            a["ea"],
+            steps_per_90=arc_steps_per_90,
+        )
         if len(pts) >= 2:
             g = LineString(pts).buffer(max(a["w"], 1e-4) / 2.0, quad_segs=8)
             objs.append(

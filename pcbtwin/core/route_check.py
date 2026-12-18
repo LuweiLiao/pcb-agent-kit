@@ -204,7 +204,7 @@ def net_rats(pads, S, V):
     return groups, out
 
 
-def check(board, design, placements=None):
+def check(board, design, placements=None, *, with_clearance=False, min_clearance_mm=0.10, exclude_gnd=False):
     '''前端 /design/check 的格式：summary + items + rats；另加 net_map（每网状态，网络树用）和 rats_gnd。'''
     t0 = time.time()
     segs, vias = copper(board, design)
@@ -226,9 +226,56 @@ def check(board, design, placements=None):
             else:
                 sig_mm += L
     cnt = {k: sum(1 for v in state.values() if v == k) for k in ('done', 'part', 'none', 'single')}
-    return {'summary': {'net_state': cnt, 'open_connections': len(rats) + len(rats_gnd), 'err': 0, 'warn': 0, 'by_kind': {},
-                        'signal_ratsnest_mm': round(sig_mm, 2), 'power_ratsnest_mm': round(pwr_mm, 2)},
-            'items': [], 'rats': rats, 'rats_gnd': rats_gnd, 'net_map': state, 'sec': round(time.time() - t0, 3)}
+    summary = {
+        'net_state': cnt,
+        'open_connections': len(rats) + len(rats_gnd),
+        'err': 0,
+        'warn': 0,
+        'by_kind': {},
+        'signal_ratsnest_mm': round(sig_mm, 2),
+        'power_ratsnest_mm': round(pwr_mm, 2),
+        'drc_checked': False,
+        'drc_note': 'check() only verifies connectivity/ratsnest; run clearance-check for copper shorts and spacing',
+    }
+    items = []
+    out = {
+        'summary': summary,
+        'items': items,
+        'rats': rats,
+        'rats_gnd': rats_gnd,
+        'net_map': state,
+        'drc_checked': False,
+        'drc_note': summary['drc_note'],
+    }
+    if with_clearance:
+        from pcbtwin.checks.clearance import check_clearance
+
+        clr = check_clearance(
+            board,
+            design,
+            placements=placements,
+            min_clearance_mm=min_clearance_mm,
+            exclude_gnd=exclude_gnd,
+        )
+        by_kind = {}
+        if clr['short_count']:
+            by_kind['SHORT'] = clr['short_count']
+        if clr['clearance_violation_count']:
+            by_kind['CLEARANCE'] = clr['clearance_violation_count']
+        summary['err'] = clr['violation_count']
+        summary['by_kind'] = by_kind
+        summary['drc_checked'] = True
+        summary['drc_note'] = (
+            f"full-layer clearance-check executed (min_clearance={min_clearance_mm:.3f}mm, exclude_gnd={exclude_gnd})"
+        )
+        summary['global_min_clearance_with_gnd_mm'] = clr['global_min_clearance_with_gnd_mm']
+        summary['global_min_clearance_no_gnd_mm'] = clr['global_min_clearance_no_gnd_mm']
+        out['items'] = clr['violations']
+        out['drc_checked'] = True
+        out['drc_note'] = summary['drc_note']
+        out['clearance'] = clr
+    out['sec'] = round(time.time() - t0, 3)
+    return out
 
 
 def metrics(ck):

@@ -1,6 +1,7 @@
 """Generalized PCB & schematic digital-twin verification and audit checks.
 
 Exports:
+- Full-layer all-net copper clearance & short checker (``clearance``)
 - Craftsmanship defect scanner & single-net montage renderer (``net_audit``)
 - High-voltage IPC-2221B / IEC 60664-1 clearance & slot-aware creepage checker (``hv_creepage``)
 - True 3D component body collision checker (``body_3d``)
@@ -17,6 +18,7 @@ Exports:
 """
 from pcbtwin.checks.b2b_mate import check_b2b_mate, classify_b2b_gender
 from pcbtwin.checks.bom_sync import audit_bom_sync, load_bom_rows
+from pcbtwin.checks.clearance import check_clearance
 from pcbtwin.checks.cutout import check_cutouts
 from pcbtwin.checks.fab_dfm import check_fab_dfm
 from pcbtwin.checks.gerber_audit import (
@@ -75,6 +77,7 @@ from pcbtwin.checks.stackup import (
 from pcbtwin.checks.toolchain_sync import audit_portfolio, audit_toolchain
 
 __all__ = [
+    "check_clearance",
     "scan_craft_defects",
     "scan_detour_audit",
     "render_net_montage",
