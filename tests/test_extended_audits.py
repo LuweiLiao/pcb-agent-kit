@@ -323,3 +323,14 @@ def test_cli_help_includes_new_commands():
     r = subprocess.run([sys.executable, "-m", "pcbtwin", "--help"], capture_output=True, text=True, check=True)
     for cmd in ("stackup-audit", "mech-fit", "gerber-audit", "sch-contract", "toolchain-sync", "portfolio-check"):
         assert cmd in r.stdout
+
+
+def test_easyeda_sync_and_polish_auto_fit_window():
+    from pcbtwin.sync import build_invoke_writeback_js, build_sch_polish_js
+
+    pcb_js = build_invoke_writeback_js({"add_lines": [], "add_arcs": [], "add_vias": [], "add_fills": []})
+    assert "zoomToBoardOutline" in pcb_js
+    assert "zoomToAllPrimitives" in pcb_js
+    sch_js = build_sch_polish_js()
+    assert "zoomToAllPrimitives" in sch_js
+

@@ -1,6 +1,7 @@
-"""Background daemon that launches Altium Designer minimized (never stealing focus),
-attaches the DelphiScript MCP bridge, and keeps running so X2.EXE is not terminated by
-shell job-object cleanup.
+"""Background daemon that launches Altium Designer in the background (maximized to the
+monitor work area at the bottom of Z-order, NEVER stealing foreground focus), attaches the
+DelphiScript MCP bridge, and keeps running so X2.EXE is not terminated by shell job-object
+cleanup.
 
 Usage:
     python launch_ad_bg.py --ad-exe "C:/Program Files/Altium/AD26/X2.EXE" \\
@@ -38,25 +39,54 @@ def main_hwnd(pid: int) -> int | None:
     return None
 
 
+def _work_area_rect() -> tuple[int, int, int, int]:
+    """Return primary monitor usable work area (left, top, width, height) excluding taskbar."""
+    u = ctypes.windll.user32
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    rc = _RECT()
+    if u.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0):  # SPI_GETWORKAREA
+        return int(rc.left), int(rc.top), int(rc.right - rc.left), int(rc.bottom - rc.top)
+    return 0, 0, int(u.GetSystemMetrics(0)), int(u.GetSystemMetrics(1))
+
+
+def bg_maximize_no_activate(hwnd: int | None) -> None:
+    """Keep the EDA window full-work-area maximized strictly in the background (HWND_BOTTOM, no focus)."""
+    if not hwnd:
+        return
+    u = ctypes.windll.user32
+    HWND_BOTTOM = 1
+    SW_SHOWNOACTIVATE = 4
+    SWP_NOACTIVATE = 0x0010
+    SWP_NOOWNERZORDER = 0x0200
+    SWP_NOMOVE = 0x0002
+    SWP_NOSIZE = 0x0001
+    if u.IsZoomed(hwnd):
+        # Already natively maximized — just keep it strictly behind foreground windows without activating
+        u.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+        return
+    x, y, w, h = _work_area_rect()
+    u.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+    u.SetWindowPos(hwnd, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+
+
+# Backward-compatible alias kept for callers expecting the previous name
 def min_no_activate(hwnd: int | None) -> None:
-    if hwnd:
-        ctypes.windll.user32.ShowWindow(hwnd, 7)  # SW_SHOWMINNOACTIVE
+    bg_maximize_no_activate(hwnd)
 
 
 def capture_bg(pid: int, out_png: str | Path) -> None:
     h = main_hwnd(pid)
     if not h:
         raise RuntimeError(f"No Altium main hwnd for PID {pid}")
-    u = ctypes.windll.user32
-    u.SetWindowPos(h, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)  # HWND_BOTTOM, no activate
-    u.ShowWindow(h, 4)  # SW_SHOWNOACTIVATE
-    time.sleep(0.6)
-    sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
-    u.SetWindowPos(h, 1, 0, 0, sw, sh, 0x0010)
+    bg_maximize_no_activate(h)
     time.sleep(1.2)
     Path(out_png).parent.mkdir(parents=True, exist_ok=True)
     ocr.capture_png(h, str(out_png))
-    u.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE
+    # Remain background-maximized (never steal focus, never shrink back)
+    bg_maximize_no_activate(h)
 
 
 def default_ad_exe() -> str:

@@ -5,7 +5,7 @@
 ## 实例和文档身份
 
 - 一台电脑上可能开着几个 Altium，各自连着不同的工程和接口通道（如 `altium` vs `altium-core` 独立 `EDA_AGENT_WORKSPACE` 与 `pointer.txt`）。每次开工都执行三重验身：**工作区路径 → PID/HWND → 活动文档完整路径**；PID 重启就变，不能沿用。
-- **防多实例文件锁冲突与抢前台**：`X2.EXE -R` 会随机转交已有进程；改脚本必须另拷新目录（AD 不重编译已打开的同名 `.PrjScr`），入口校验 `attach_target.txt` PID 自卫，并通过独立无自动恢复的后台守护进程（或 Win32 UIA 后台菜单）挂载，**绝不抢用户前台焦点**。写板前遍历所有 `X2.EXE` 窗口标题查重，防止另一实例因“自动恢复上次工程”静默占锁导致保存时爆 `Cannot Write to Read-Only File`。
+- **防多实例文件锁冲突、后台最大化与操作后适合窗口**：`X2.EXE -R` 会随机转交已有进程；改脚本必须另拷新目录（AD 不重编译已打开的同名 `.PrjScr`），入口校验 `attach_target.txt` PID 自卫，并通过独立无自动恢复的后台守护进程（`launch_ad_bg.py` 使用 `SW_SHOWNOACTIVATE` + `HWND_BOTTOM` + 全屏工作区 `SPI_GETWORKAREA`）在**后台保持窗口最大化运行，绝不放到前台抢占用户焦点**。写板前遍历所有 `X2.EXE` 窗口标题查重，防止另一实例因“自动恢复上次工程”静默占锁导致保存时爆 `Cannot Write to Read-Only File`。**每次板子/原理图文件操作完成后，必须执行“适合窗口”**（PCB 调 `obj_run_process("PCB:Zoom", "Action=Document")` 或 `obj_zoom("fit")`，原理图调 `obj_run_process("SCH:Zoom", "Action=Document")`），恢复全彩 2D 全图视图后再保存交接。
 - **共享锁纪律**：多模块共享同一 AD 实例时，互斥锁严禁带超时强拆他人锁（Lease Theft 会引发双写竞态）；持锁窗口压缩为“激活文档 → 写一小步 → 回读+单层截图 → 仅保存目标单文档（严禁 `Save All`）→ 恢复全彩 fit → 立刻放锁”。
 - 操作前把目标文档设为活动文档并读回核对文件名；做完切回用户原来的活动文档。PCB 库文件在前台时，板级查询会报"没有活动 PCB"，要先切回板子。
 - **隔离桌面（`WinSta0\exebox`）边界**：受隔离会话无法直接附着用户可见桌面的 AD 时，起独立后台 `X2.EXE` 守护进程自动加载 `StartMCPServer`，写完存盘立刻退出释放文件锁，用户在自己前台 AD 点 Reload 即可。

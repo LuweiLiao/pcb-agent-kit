@@ -564,6 +564,14 @@ for (const f of PLAN.add_fills) {{
   }}
 }}
 
+try {{
+  if (eda.pcb_Document?.zoomToBoardOutline) {{
+    await eda.pcb_Document.zoomToBoardOutline();
+  }} else if (eda.dmt_EditorControl?.zoomToAllPrimitives) {{
+    await eda.dmt_EditorControl.zoomToAllPrimitives();
+  }}
+}} catch (_) {{}}
+
 return created;
 """
 

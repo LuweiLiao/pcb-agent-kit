@@ -438,6 +438,7 @@ for (const sch of __selected) {{
     if (tab) await eda.dmt_EditorControl.waitForDocumentReady(tab);
     await eda.sch_Document.waitForAllDocsConsistent({{ timeoutMs: 8000 }});
     const pol = await polishPageTypographyAndLabels(__opts);
+    try {{ await eda.dmt_EditorControl.zoomToAllPrimitives(tab); }} catch (_) {{}}
     {save_js}
     const clean = await auditPageCleanliness();
     __report.push({{

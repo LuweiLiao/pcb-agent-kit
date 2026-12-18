@@ -250,7 +250,7 @@
 - 为什么错：常规 PCB DRC 不校核叠层对称性、总板厚是否匹配标称值及线宽与实际介质厚度是否自洽；若结构工程师未先查叠层真伪而盲目切低外壳凸台或抬高装配间隙，会掩盖致命电气与压合缺陷。
 - 怎么查：任何 `≥6` 层板在导 3D STEP、外壳试装或发板前，以及凡是从旧板克隆出的新工程，必须先离线运行 `pcbtwin stackup-audit <board.PcbDoc> --nominal-thickness 1.60 --check-trace ...`（见 [LV-22](patterns/层与过孔.md#lv-22-高多层板叠层对称性标称板厚与高速阻抗离线复核含克隆姊妹板溯源) 与 [mech-cad-release.md](../references/mech-cad-release.md)），拦截总厚超差、镜像介质不对称、默认 `12.6 mil` 残留与阻抗失配。
 
-### AP-52 只读查板盲调前台 GUI 耦合 MCP 抢焦点，以及多 Agent 残留旧版 Skill/MCP 分裂漂移
-- 现象：仅需读取器件参数、叠层、焊盘或网络清单时直接调用桌面 EDA MCP，导致 EDA 主窗口被弹到用户前台抢占键盘鼠标焦点；同时不同 Agent 客户端（Claude Code / Codex / Antigravity / Cursor 等）各自残留不同时期的 Skill 副本、退役桥接 MCP 或旧版二进制，导致同一套规则在一个 Agent 生效、换一个 Agent 却退回一周前的旧行为。
-- 为什么错：只读检查完全可通过离线二进制/JSON 解析在毫秒级无打扰完成；多端 Skill/MCP 分裂会让已沉淀的防呆规则与补丁静默失效。
-- 怎么查：所有只读分析优先调用 `pcbtwin` 离线命令（`parse`、`stackup-audit`、`bom-audit`、`fab-check`、`gerber-audit`、`mech-fit`、`sch-contract`），仅在确需实板交互写回或原生导出时后台调用 EDA 接口（见 [eda-tools.md](../references/eda-tools.md)）；定期运行 `pcbtwin toolchain-sync --manifest <manifest.json> --apply` 将全部 Agent 的 PCB/CAD Skill（Junction/软链单源）与 MCP 统一升级为唯一最新版并清除旧版残留。
+### AP-52 操作 AD/嘉立创抢前台或缩窗不复原、只读盲调 GUI MCP，以及多 Agent 残留旧版 Skill/MCP 分裂漂移
+- 现象：操作 Altium Designer 或嘉立创 EDA Pro 时将窗口拉到前台抢占用户键鼠焦点，或以小窗/最小化运行导致截图裁切，且板子/原理图改完后停留在局部放大角落未做“适合窗口”；仅需读取器件参数、叠层、焊盘或网络清单时直接调用桌面 EDA MCP 干扰用户；同时不同 Agent 客户端（Claude Code / Codex / Antigravity / Cursor 等）各自残留不同时期的 Skill 副本、退役桥接 MCP 或旧版二进制，导致同一套规则换一个 Agent 就退回旧行为。
+- 为什么错：打断用户前台工作且留下难看/裁切画布；只读检查完全可通过离线二进制/JSON 解析毫秒级完成；多端 Skill/MCP 分裂会让已沉淀的防呆规则与补丁静默失效。
+- 怎么查：① 所有只读分析优先调用 `pcbtwin` 离线命令（`parse`、`stackup-audit`、`bom-audit`、`fab-check`、`gerber-audit`、`mech-fit`、`sch-contract`）；② 确需操作 AD / 嘉立创时严格遵守三条红线（[eda-tools.md](../references/eda-tools.md#不占用前台)）：**全程后台运行绝不放到前台 + 窗口保持后台最大化（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM` + `SPI_GETWORKAREA`）+ 板子/原理图操作完成后必调“适合窗口”**（AD 调 `PCB:Zoom Action=Document` / `SCH:Zoom Action=Document`，嘉立创 PCB 调 `eda.pcb_Document.zoomToBoardOutline()`、原理图调 `eda.dmt_EditorControl.zoomToAllPrimitives(tabId)`）；③ 定期运行 `pcbtwin toolchain-sync --manifest <manifest.json> --apply` 统一升级全部 Agent 的 PCB/CAD Skill 与 MCP 并清退旧版。

@@ -94,8 +94,9 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
 
 ## 二、实战避坑清单（原理图 / PCB / 工程交付通用）
 
-### 2.1 后台无干扰与可视化核验
-- **严禁抢前台**：禁止调用 `activate` 拉起前台窗口或做全局键鼠模拟；优先用 `--headless` 会话、后台 API 与导出物（Gerber / BOM / 网表 / PNG 截图）自行回读核验。
+### 2.1 后台最大化运行、零抢前台与操作后适合窗口
+- **严禁放到前台，纯后台运行 + 窗口最大化**：禁止调用 `activate` 拉起前台窗口或做全局键鼠模拟；纯后台任务优先用 `--headless` 会话；使用桌面 GUI 会话时保持窗口在**后台置底最大化**（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM` + 主屏工作区尺寸，绝不抢占用户焦点或缩成小窗），通过后台 API 与导出物（Gerber / BOM / 网表 / PNG 截图）自行回读核验。
+- **板子/原理图文件操作完毕必做“适合窗口”**：每次修改、铺铜或审查结束、保存前后，PCB 必须执行 `await eda.pcb_Document.zoomToBoardOutline()`（兜底 `await eda.dmt_EditorControl.zoomToAllPrimitives()`），原理图必须执行 `await eda.dmt_EditorControl.zoomToAllPrimitives(tabId)`（`pcbtwin sync-easyeda` 与 `sch-easyeda polish-js` 已内置自动执行），确保用户切回时整板/整页完整居中显示。
 - **以实测回读为准，不信外层成功提示**：每次关键修改后执行保存、等待对应屏障、再做新回读或导出截图；原生 `DRC` 存在未解决违规即判失败。
 
 ### 2.2 原理图风格、排版碰撞与 API 陷阱（必读）
