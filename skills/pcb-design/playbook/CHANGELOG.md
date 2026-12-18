@@ -2,6 +2,15 @@
 
 每次合并写一段：日期、依据（哪块板 / 用户哪次要求）、改了哪些条目、覆盖率（读板时）。
 
+## 2026-12-18：高多层板错叠层离线审计、机电 3D 联合试装与激光镭雕规范、Gerber 极性合并/固件契约与多 Agent 工具链统一
+
+依据为 8 层飞控核心板扩删层遗留 `2.321 mm` 非对称错叠层纠偏与克隆姊妹板交叉核查、整机 CNC 铝壳公差改版与 1:1 激光镭雕/SW2022 降级交付实践、RS-274X Gerber 极性合并与硬件-固件接口契约验证实践，以及多 Agent 跨端 PCB/CAD Skill 与 MCP 统一升级治理要求。以上结果覆盖离线二进制叠层/原理图解析、OpenCascade B-Rep 几何验证、Gerber 极性合并与多端配置同步，不含实物压合上电与样机首飞实测。
+
+- [AP-51、AP-52](anti-patterns.md) 记录 `6 → 10 → 8` 层扩删层遗留默认 `12.6 mil` 非对称介质导致假板厚与高速差分阻抗跑偏且被克隆板继承，以及只读查板盲调前台 GUI MCP 抢焦点与多 Agent 残留旧版 Skill/MCP 分裂漂移。
+- [LV-22](patterns/层与过孔.md) 确立 `≥6` 层板改层/导 3D STEP/克隆新板/发板前的离线叠层对称性、标称板厚与高速阻抗交叉复核及克隆姊妹板溯源规则。
+- 新增 [机电 3D 联合试装与发厂交付规范](../references/mech-cad-release.md)（联动 `solidworks-usage`），系统固化“先查板厚再改外壳”、离线 OCP 批量净距与板厚公差 Z 扫查、CNC 无字光壳 STEP 与 1:1 激光镭雕 DXF 隔离、弹性件自由态/装配态双文件分离及 SW2024/2025 → SW2022 降级交付包规范。
+- 更新 [SKILL.md](../SKILL.md)、[EDA 工具使用](../references/eda-tools.md)、[pcbtwin](../references/eda-pcbtwin.md)、[验证与交付](../references/verification.md)（补全阶段 9 叠层/Gerber/契约/机电门禁与 MATLAB/ANSYS/SPICE 多物理场仿真路由表）与 [演进脉络与全量踩坑档案](../references/history-and-pitfalls.md)；并在 `pcbtwin` 新增 6 大通用子命令：`stackup-audit`、`mech-fit`、`gerber-audit`、`sch-contract`、`toolchain-sync`、`portfolio-check`。
+
 ## 2026-12-17 晚间：现货封装容量与方针孔径防呆、三方物料同步与贴片自动匹配避坑、极简电源多边形及全板三维微间距复核
 
 依据为八层高速接口载板 `329` 个实装位与 `6` 个默认不装位的贴片备料整改、原理图/PCB/贴片平台三方物料同步核对、`159` 块非地电源铺铜顶点简化记录，以及全板正反面 `20` 分区三维装配间距地毯式筛查与联动移件复核报告。以上结果覆盖存盘重开回读的物料参数、钻孔与铜形单岛连通及内嵌三维实体净距，不含批量原生 DRC 终跑、整机外壳合装与样板回流上电实测。

@@ -28,7 +28,7 @@ pcb-agent-kit/
 ├── skills/
 │   └── pcb-design/                    # Single canonical AI PCB skill (SKILL.md, references/, playbook/, scripts/)
 ├── pcbtwin/                           # Offline PCB digital twin & hand-craftsmanship CLI
-│   ├── cli.py                         # Unified CLI: parse / serve / pt / check / padfix / arcify / finalize / region / taper / audit / detour-audit / b2b-check / cutout-check / fab-check / bom-audit / gnd-solve / hv-check / body-check / sync / sync-easyeda / sch-audit / sch-easyeda
+│   ├── cli.py                         # Unified CLI: parse / serve / pt / check / padfix / arcify / finalize / region / taper / audit / detour-audit / b2b-check / cutout-check / fab-check / bom-audit / stackup-audit / gerber-audit / mech-fit / sch-contract / toolchain-sync / portfolio-check / gnd-solve / hv-check / body-check / sync / sync-easyeda / sch-audit / sch-easyeda
 │   ├── core/                          # Offline OLE .PcbDoc & EasyEDA Pro (.eprj3/.epro2/.epcb2) parsers, board builder, web server, pt CLI
 │   ├── web/                           # Dark-theme interactive Web review workbench (SSE + 4-stage sign-off + 3D preview)
 │   ├── craft/                         # padfix, concentric arcify, zone finalize, solid Region + C1 tangent taper, opt-in multi-layer GND island solver
@@ -128,6 +128,14 @@ pcbtwin sch-easyeda engine-js -o sch_engine.js
 pcbtwin sch-easyeda polish-js -o sch_polish.js
 pcbtwin sch-easyeda dump-js   -o sch_dump.js
 pcbtwin sch-audit sch_geom.json -o sch_audit.json --png-dir ./renders/sch --redpen-dir ./renders/audit_redpen
+
+# 11. Offline stackup symmetry & impedance, polarity-merged Gerber/DRL, OCP 3D enclosure & laser DXF, firmware contract & multi-agent toolchain unification
+pcbtwin stackup-audit  board.PcbDoc --nominal-thickness 1.60 --check-trace BOT:0.145:0.150:90
+pcbtwin gerber-audit   ./fab_gerbers --copper-oz 2.0 --min-drill-gap 0.20 --min-castellated-ring 0.18
+pcbtwin mech-fit       --pcba-step pcba.step --shell top_lid.step bottom_cover.step --z-offsets -0.16,0,0.16 --laser-dxf marking.dxf
+pcbtwin sch-contract   board.json --expected firmware_contract.json
+pcbtwin toolchain-sync --manifest toolchain-manifest.json --apply --upgrade-pypi
+pcbtwin portfolio-check ./hardware_projects
 ```
 
 ---

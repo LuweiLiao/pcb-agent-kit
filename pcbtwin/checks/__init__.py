@@ -9,11 +9,22 @@ Exports:
 - Raw-geometry pre-fab DFM & redundant signal trace loop checker (``fab_dfm``)
 - Pre-SMT three-way BOM / PCB parameter sync & manufacturability auditor (``bom_sync``)
 - 11-rule schematic geometry collision auditor & red-pen annotator (``sch_audit``)
+- Offline stackup symmetry, thickness & impedance auditor (``stackup``)
+- Offline OpenCascade (OCP) PCBA-to-enclosure 3D B-Rep & laser-DXF auditor (``mech_fit``)
+- Polarity-merged RS-274X Gerber + Excellon DRL pre-fab auditor (``gerber_audit``)
+- Offline schematic/board-to-firmware interface contract extractor & verifier (``sch_contract``)
+- Multi-agent PCB/CAD Skill & MCP consistency auditor/unifier & portfolio check (``toolchain_sync``)
 """
 from pcbtwin.checks.b2b_mate import check_b2b_mate
 from pcbtwin.checks.bom_sync import audit_bom_sync, load_bom_rows
 from pcbtwin.checks.cutout import check_cutouts
 from pcbtwin.checks.fab_dfm import check_fab_dfm
+from pcbtwin.checks.gerber_audit import (
+    audit_gerber_dir,
+    audit_gerber_geometry,
+    gerber_file_to_geometry,
+    load_excellon_drills,
+)
 from pcbtwin.checks.body_3d import (
     check_body_collisions,
     is_component_dnp,
@@ -26,6 +37,7 @@ from pcbtwin.checks.hv_creepage import (
     iec60664_limits_mm,
     ipc2221_clearance_mm,
 )
+from pcbtwin.checks.mech_fit import audit_laser_dxf, audit_step_fit, load_step_solids
 from pcbtwin.checks.net_audit import (
     render_net_montage,
     scan_craft_defects,
@@ -37,6 +49,22 @@ from pcbtwin.checks.sch_audit import (
     cluster_issues,
     render_redpen_overlay,
 )
+from pcbtwin.checks.sch_contract import (
+    extract_board_contract,
+    parse_altium_schdoc,
+    parse_ohms,
+    verify_contract,
+)
+from pcbtwin.checks.stackup import (
+    audit_stackup,
+    calc_diff_microstrip_zdiff,
+    calc_diff_stripline_zdiff,
+    calc_microstrip_z0,
+    calc_stripline_z0,
+    load_stackup,
+    parse_altium_stackup,
+)
+from pcbtwin.checks.toolchain_sync import audit_portfolio, audit_toolchain
 
 __all__ = [
     "scan_craft_defects",
@@ -59,4 +87,24 @@ __all__ = [
     "audit_schematic_geometry",
     "cluster_issues",
     "render_redpen_overlay",
+    "parse_altium_stackup",
+    "load_stackup",
+    "audit_stackup",
+    "calc_microstrip_z0",
+    "calc_diff_microstrip_zdiff",
+    "calc_stripline_z0",
+    "calc_diff_stripline_zdiff",
+    "load_step_solids",
+    "audit_step_fit",
+    "audit_laser_dxf",
+    "gerber_file_to_geometry",
+    "load_excellon_drills",
+    "audit_gerber_geometry",
+    "audit_gerber_dir",
+    "parse_ohms",
+    "parse_altium_schdoc",
+    "extract_board_contract",
+    "verify_contract",
+    "audit_toolchain",
+    "audit_portfolio",
 ]

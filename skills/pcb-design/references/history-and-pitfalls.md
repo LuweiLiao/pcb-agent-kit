@@ -109,9 +109,10 @@
 
 | 工具 / MCP / 平台 | 适用场景与定位 | 核心注意事项 |
 |---|---|---|
-| **`altium` / `altium-core` MCP** + **`pcbtwin`** | **主力生产体系**（AD26 建库/原理图/读规则/终盘原子写回与 DRC + 离线孪生逐束手画与网页审签） | 详见 [eda-altium.md](eda-altium.md) 与 [eda-pcbtwin.md](eda-pcbtwin.md)；双实例物理隔离，严禁抢焦点 |
+| **`altium` MCP** + **`pcbtwin`** | **主力生产体系**（AD26 建库/原理图/读规则/终盘原子写回与 DRC + 离线孪生逐束手画、叠层/Gerber/BOM/3D/机电/契约全量离线审计） | 详见 [eda-altium.md](eda-altium.md) 与 [eda-pcbtwin.md](eda-pcbtwin.md)；只读检查优先走 `pcbtwin` 离线解析禁抢焦点，双板并编按需启用双实例脚本 |
 | **`kicad-pcb` MCP**（KiCad 10.99 定制 PNS） | **KiCad 阶段门与警告账本硬执法**（新板布线、30 ms PNS 试布、3 秒 `gnd_stitch` 地孔与 `fab.sh`） | 详见 [eda-kicad.md](eda-kicad.md)；单 Agent 串行写板，GND 第 8 阶段由工具批打 |
-| **嘉立创 EDA Pro 原生 CLI**（`lceda-pro` / `easyeda-pro` V4.1.70+，零 MCP） | **嘉立创 EDA Pro 维护与中小板全流程**（内置 `open`/`session`/`invoke`/`doc`/Source API/导出，无需外部桥接） | 详见 [eda-easyeda-pro.md](eda-easyeda-pro.md)；推荐 V4.1.118+，严守双等待屏障与 PowerShell 输出捕获避坑；V4.1.60 旧版可退回 `easyeda-agent` |
+| **嘉立创 EDA Pro 原生 CLI**（`lceda-pro` / `easyeda-pro` V4.1.70+，零 MCP） | **嘉立创 EDA Pro 维护与中小板全流程**（内置 `open`/`session`/`invoke`/`doc`/Source API/导出，已彻底淘汰旧 Node 桥接 MCP） | 详见 [eda-easyeda-pro.md](eda-easyeda-pro.md)；推荐 V4.1.118+，严守双等待屏障与输出捕获避坑 |
 | **`lcsc-3d` MCP** | 立创 C 料号 3D STEP 检索、下载与**按焊盘编号自动拟合对齐** | 输出封装坐标系 mm STEP，`(0,0,0)` 直挂 AD；`warnings` 非空时人工核 Pin 1 |
-| **`solidworks` MCP** + `solidworks-usage` Skill | 铝壳/树脂壳、减震配重、PCBA 3D 干涉、浅刻字与激光打标 DXF | 严控文档数防低内存崩溃；单件加工额外补跑射线薄壁与倒扣/铣刀扫掠 |
-| **`matlab` MCP** + `matlab-*-pcb-*` Skills | 射频微带/差分阻抗、过孔回流、PDN 直流 IR-Drop 与天线 EM 仿真 | 专职数值/电磁仿真，不替代高密数字板交互几何布线 |
+| **`solidworks` MCP** + `solidworks-usage` Skill + `pcbtwin mech-fit` | 铝壳/树脂壳、减震配重、PCBA 3D 干涉、无字光壳 STEP 与 1:1 激光打标 DXF | 详见 [mech-cad-release.md](mech-cad-release.md)；批量净距先跑离线 OCP，SW 严控文档数并保持最新统一版本 |
+| **`matlab` MCP** + `matlab-*-pcb-*` Skills + ANSYS | 射频微带/差分阻抗、过孔回流、PDN 直流 IR-Drop、天线 EM 与 3D 电热仿真 | 详见 [verification.md](verification.md#可选多物理场仿真验证spice--em--pdn--热仿真状态多引擎交叉实证--待进一步实板校准)；MATLAB 速算初筛 + ANSYS 精算 |
+| **`baidu-netdisk` MCP**（只读核验） | 发厂 CAD/PCB 交付包云盘归档核验与目录对账 | 全端统一配置只读权限，凭据本机加密保存不入仓 |

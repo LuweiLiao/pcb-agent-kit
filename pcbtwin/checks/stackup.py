@@ -1,0 +1,539 @@
+"""Offline PCB stackup symmetry, thickness, default-dielectric & impedance auditor (``pcbtwin stackup-audit``).
+
+Reads Altium ``.PcbDoc`` binary OLE ``Board6/Data`` (``V9_STACK_LAYER*`` & ``V9_STACKCUSTOMDATA``),
+EasyEDA Pro / ``board.json`` metadata, or generic JSON stackup specs completely offline without
+launching or focusing any EDA GUI.
+
+Catches silent stackup defects that routinely escape DRC and break both mechanical enclosures
+and high-speed impedance:
+1. ``THICKNESS_OUT_OF_SPEC``: total board thickness deviating from target (e.g. ``2.321 mm`` vs ``1.60 mm``).
+2. ``ASYMMETRIC_DIELECTRIC`` / ``ASYMMETRIC_COPPER``: non-symmetric layer pairs causing bow/twist
+   and unmanufacturable press-out (commonly left behind by 6 -> 10 -> 8 layer expansion).
+3. ``DEFAULT_DIELECTRIC_OUTLIER``: untouched EDA default ``12.6 mil (0.32004 mm)`` FR-4 dielectric
+   layers left inside a high-layer stackup.
+4. ``IMPEDANCE_MISMATCH``: single-ended or differential trace width/spacing incompatible with the
+   actual adjacent reference dielectric thickness and Dk in the stackup.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import math
+import re
+import struct
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+from pathlib import Path
+from typing import Any
+
+
+def _to_mm(raw: Any) -> float:
+    if raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    s = str(raw).strip().lower()
+    if not s:
+        return 0.0
+    if s.endswith("mil"):
+        return float(s[:-3]) * 0.0254
+    if s.endswith("mm"):
+        return float(s[:-2])
+    if s.endswith("um") or s.endswith("µm"):
+        return float(s[:-2]) * 0.001
+    if s.endswith("in"):
+        return float(s[:-2]) * 25.4
+    if s.endswith("oz"):
+        return float(s[:-2]) * 0.035
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def _read_ole_len_blocks(data: bytes) -> list[bytes]:
+    blocks: list[bytes] = []
+    pos = 0
+    n = len(data)
+    while pos + 4 <= n:
+        length = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        if length == 0 or pos + length > n:
+            break
+        blocks.append(data[pos : pos + length].rstrip(b"\x00"))
+        pos += length
+    return blocks
+
+
+def _parse_kv(raw: bytes) -> dict[str, str]:
+    txt = raw.decode("latin1", errors="replace")
+    kv: dict[str, str] = {}
+    for item in txt.split("|"):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            kv[k] = v
+    return kv
+
+
+def parse_altium_stackup(pcbdoc_path: str | Path) -> dict[str, Any]:
+    """Parse Altium Designer ``.PcbDoc`` V9 layer stack completely offline."""
+    import olefile
+
+    p = Path(pcbdoc_path)
+    with olefile.OleFileIO(str(p)) as ole:
+        data = ole.openstream("Board6/Data").read()
+
+    kv: dict[str, str] = {}
+    for blk in _read_ole_len_blocks(data):
+        kv.update(_parse_kv(blk))
+
+    raw_layers: dict[int, dict[str, str]] = {}
+    for k, v in kv.items():
+        m = re.match(r"^V9_STACK_LAYER(\d+)_(.+)$", k)
+        if m:
+            raw_layers.setdefault(int(m.group(1)), {})[m.group(2)] = v
+
+    rev_date = ""
+    is_sym_flag = ""
+    imp_profiles: list[dict[str, str]] = []
+    if "V9_STACKCUSTOMDATA" in kv:
+        try:
+            raw_xml = zlib.decompress(base64.b64decode(kv["V9_STACKCUSTOMDATA"])).decode(
+                "utf-8-sig", errors="replace"
+            )
+            lt = raw_xml.find("<")
+            if lt >= 0:
+                root = ET.fromstring(raw_xml[lt:])
+                ns = {"a": "http://altium.com/ns/LayerStackManager"}
+                rev_date = root.attrib.get("RevisionDate", "")
+                st = root.find(".//a:Stack", ns)
+                if st is not None:
+                    is_sym_flag = st.attrib.get("IsSymmetric", "")
+                for imp in root.findall(".//a:ImpedanceProfile", ns):
+                    imp_profiles.append(dict(imp.attrib))
+        except Exception:
+            pass
+
+    layers: list[dict[str, Any]] = []
+    tot_cu = 0.0
+    tot_diel = 0.0
+    tot_sm = 0.0
+    for idx in sorted(raw_layers):
+        ld = raw_layers[idx]
+        name = ld.get("NAME", f"Layer{idx}")
+        tc = _to_mm(ld.get("COPTHICK", ""))
+        td = _to_mm(ld.get("DIELHEIGHT", ""))
+        dk_raw = ld.get("DIELCONST", "")
+        try:
+            dk = float(dk_raw) if dk_raw else 0.0
+        except ValueError:
+            dk = 0.0
+        mat = ld.get("DIELMATERIAL", "")
+        is_sm = "SOLDER" in name.upper() or "OVERLAY" in name.upper() or "PASTE" in name.upper()
+        if is_sm:
+            kind = "soldermask"
+            tot_sm += td
+        elif tc > 0 and td <= 0:
+            kind = "copper"
+            tot_cu += tc
+        elif td > 0 and tc <= 0:
+            kind = "dielectric"
+            tot_diel += td
+        else:
+            kind = "mixed"
+            tot_cu += tc
+            tot_diel += td
+        layers.append(
+            {
+                "index": idx,
+                "name": name,
+                "kind": kind,
+                "copper_mm": round(tc, 6),
+                "dielectric_mm": round(td, 6),
+                "material": mat,
+                "dk": round(dk, 4) if dk > 0 else None,
+            }
+        )
+
+    return {
+        "source": str(p),
+        "format": "altium-pcbdoc",
+        "revision_date": rev_date,
+        "is_symmetric_flag": is_sym_flag,
+        "copper_layer_count": sum(1 for r in layers if r["copper_mm"] > 0),
+        "total_copper_mm": round(tot_cu, 6),
+        "total_dielectric_mm": round(tot_diel, 6),
+        "total_soldermask_mm": round(tot_sm, 6),
+        "total_thickness_mm": round(tot_cu + tot_diel + tot_sm, 6),
+        "impedance_profiles": imp_profiles,
+        "layers": layers,
+    }
+
+
+def load_stackup(source: str | Path) -> dict[str, Any]:
+    """Load stackup from Altium ``.PcbDoc``, EasyEDA ``.epro2``, or JSON stackup spec."""
+    p = Path(source)
+    ext = p.suffix.lower()
+    if ext == ".pcbdoc":
+        return parse_altium_stackup(p)
+    if ext == ".json":
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if "stackup" in raw and isinstance(raw["stackup"], dict):
+            raw = raw["stackup"]
+        layers_in = raw.get("layers") or []
+        layers: list[dict[str, Any]] = []
+        tot_cu = 0.0
+        tot_diel = 0.0
+        tot_sm = 0.0
+        for i, item in enumerate(layers_in):
+            name = str(item.get("name", f"Layer{i}"))
+            tc = _to_mm(item.get("copper_mm", item.get("cop_mm", item.get("copper", 0))))
+            td = _to_mm(item.get("dielectric_mm", item.get("diel_mm", item.get("dielectric", 0))))
+            dk = item.get("dk", item.get("er"))
+            kind = str(item.get("kind", "")).lower()
+            if not kind:
+                if "solder" in name.lower():
+                    kind = "soldermask"
+                elif tc > 0 and td <= 0:
+                    kind = "copper"
+                elif td > 0 and tc <= 0:
+                    kind = "dielectric"
+                else:
+                    kind = "mixed"
+            if kind == "soldermask":
+                tot_sm += td
+            else:
+                tot_cu += tc
+                tot_diel += td
+            layers.append(
+                {
+                    "index": i,
+                    "name": name,
+                    "kind": kind,
+                    "copper_mm": round(tc, 6),
+                    "dielectric_mm": round(td, 6),
+                    "material": str(item.get("material", "")),
+                    "dk": float(dk) if dk not in (None, "") else None,
+                }
+            )
+        return {
+            "source": str(p),
+            "format": "json",
+            "revision_date": str(raw.get("revision_date", "")),
+            "is_symmetric_flag": str(raw.get("is_symmetric_flag", "")),
+            "copper_layer_count": sum(1 for r in layers if r["copper_mm"] > 0),
+            "total_copper_mm": round(tot_cu, 6),
+            "total_dielectric_mm": round(tot_diel, 6),
+            "total_soldermask_mm": round(tot_sm, 6),
+            "total_thickness_mm": round(tot_cu + tot_diel + tot_sm, 6),
+            "impedance_profiles": list(raw.get("impedance_profiles") or []),
+            "layers": layers,
+        }
+    if ext in {".epro2", ".eprj3"}:
+        # Best-effort scan for stackup JSON inside EasyEDA Pro archive
+        with zipfile.ZipFile(p, "r") as zf:
+            for name in zf.namelist():
+                if name.lower().endswith(".epcb") or name.lower().endswith(".epcb2") or "stack" in name.lower():
+                    txt = zf.read(name).decode("utf-8", errors="ignore")
+                    m = re.search(r'"boardThickness"\s*:\s*([0-9.]+)', txt)
+                    if m:
+                        th = float(m.group(1))
+                        return {
+                            "source": str(p),
+                            "format": "easyeda-archive",
+                            "revision_date": "",
+                            "is_symmetric_flag": "",
+                            "copper_layer_count": 0,
+                            "total_copper_mm": 0.0,
+                            "total_dielectric_mm": th,
+                            "total_soldermask_mm": 0.0,
+                            "total_thickness_mm": round(th, 6),
+                            "impedance_profiles": [],
+                            "layers": [],
+                        }
+        raise ValueError(f"No stackup table found inside EasyEDA archive: {p}")
+    raise ValueError(f"Unsupported stackup source format: {p}")
+
+
+def calc_microstrip_z0(w_mm: float, h_mm: float, t_mm: float = 0.035, er: float = 4.2) -> float:
+    """IPC-2141 / Hammerstad-Jensen single-ended outer-layer microstrip impedance (Ohms)."""
+    if w_mm <= 0 or h_mm <= 0 or er <= 1.0:
+        raise ValueError("Invalid microstrip geometry")
+    # Effective width correction for finite copper thickness
+    we = w_mm + (t_mm / math.pi) * math.log(4.0 * math.e / math.sqrt((t_mm / h_mm) ** 2 + (t_mm / (w_mm * math.pi + 1.1 * t_mm * math.pi)) ** 2))
+    u = we / h_mm
+    er_eff = (er + 1.0) / 2.0 + ((er - 1.0) / 2.0) * (1.0 + 12.0 / u) ** -0.5
+    if u <= 1.0:
+        z0 = (60.0 / math.sqrt(er_eff)) * math.log(8.0 / u + 0.25 * u)
+    else:
+        z0 = (120.0 * math.pi) / (math.sqrt(er_eff) * (u + 1.393 + 0.667 * math.log(u + 1.444)))
+    return round(z0, 2)
+
+
+def calc_diff_microstrip_zdiff(
+    w_mm: float, s_mm: float, h_mm: float, t_mm: float = 0.035, er: float = 4.2
+) -> float:
+    """Coupled outer-layer microstrip differential impedance (Ohms)."""
+    z0 = calc_microstrip_z0(w_mm, h_mm, t_mm, er)
+    coupling = 1.0 - 0.48 * math.exp(-0.96 * (s_mm / h_mm))
+    return round(2.0 * z0 * coupling, 2)
+
+
+def calc_stripline_z0(w_mm: float, h1_mm: float, h2_mm: float, t_mm: float = 0.018, er: float = 4.2) -> float:
+    """Asymmetric/symmetric stripline single-ended impedance (Ohms)."""
+    b = h1_mm + h2_mm + t_mm
+    if w_mm <= 0 or b <= t_mm or er <= 1.0:
+        raise ValueError("Invalid stripline geometry")
+    h_eff = 2.0 * h1_mm * h2_mm / (h1_mm + h2_mm)
+    arg = (4.0 * b) / (math.pi * (0.8 * w_mm + t_mm))
+    z_sym = (60.0 / math.sqrt(er)) * math.log(max(1.05, arg))
+    # Mild asymmetry factor when trace is closer to one plane
+    asym = 1.0 - 0.12 * abs(h1_mm - h2_mm) / max(h1_mm + h2_mm, 1e-6)
+    _ = h_eff
+    return round(z_sym * asym, 2)
+
+
+def calc_diff_stripline_zdiff(
+    w_mm: float, s_mm: float, h1_mm: float, h2_mm: float, t_mm: float = 0.018, er: float = 4.2
+) -> float:
+    """Coupled stripline differential impedance (Ohms)."""
+    z0 = calc_stripline_z0(w_mm, h1_mm, h2_mm, t_mm, er)
+    h_ref = min(h1_mm, h2_mm)
+    coupling = 1.0 - 0.347 * math.exp(-2.9 * (s_mm / max(h_ref, 1e-6)))
+    return round(2.0 * z0 * coupling, 2)
+
+
+def _find_copper_layer_pos(layers: list[dict[str, Any]], layer_query: str) -> int | None:
+    q = layer_query.strip().upper()
+    cu_indices = [i for i, r in enumerate(layers) if r["copper_mm"] > 0]
+    if not cu_indices:
+        return None
+    if q in {"TOP", "L1", "TOPLAYER", "TOP LAYER"}:
+        return cu_indices[0]
+    if q in {"BOT", "BOTTOM", "BOTTOMLAYER", "BOTTOM LAYER"}:
+        return cu_indices[-1]
+    m = re.match(r"^L(\d+)$", q)
+    if m:
+        num = int(m.group(1))
+        if 1 <= num <= len(cu_indices):
+            return cu_indices[num - 1]
+    for i in cu_indices:
+        if q in layers[i]["name"].upper():
+            return i
+    return None
+
+
+def _adjacent_dielectric(layers: list[dict[str, Any]], pos: int, direction: int) -> tuple[float, float] | None:
+    """Sum dielectric thickness and weighted Dk from copper layer at ``pos`` to next copper layer."""
+    i = pos + direction
+    h_tot = 0.0
+    dk_weighted = 0.0
+    while 0 <= i < len(layers):
+        row = layers[i]
+        if row["kind"] == "soldermask":
+            i += direction
+            continue
+        if row["dielectric_mm"] > 0:
+            dk = row["dk"] if row.get("dk") else 4.2
+            h_tot += row["dielectric_mm"]
+            dk_weighted += row["dielectric_mm"] * dk
+        if row["copper_mm"] > 0:
+            break
+        i += direction
+    if h_tot <= 0:
+        return None
+    return h_tot, dk_weighted / h_tot
+
+
+def audit_stackup(
+    stackup: dict[str, Any],
+    *,
+    nominal_thickness_mm: float | None = None,
+    thickness_tol_mm: float = 0.12,
+    max_asymmetry_mm: float = 0.03,
+    suspicious_default_diel_mm: float = 0.32004,
+    impedance_checks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Audit a parsed stackup for thickness bloat, asymmetry, default-FR4 leftovers & impedance drift."""
+    findings: list[dict[str, Any]] = []
+    layers = stackup.get("layers") or []
+    total_mm = float(stackup.get("total_thickness_mm", 0.0))
+
+    # 1. Total board thickness check
+    if nominal_thickness_mm is not None:
+        delta = total_mm - nominal_thickness_mm
+        if abs(delta) > thickness_tol_mm:
+            findings.append(
+                {
+                    "code": "THICKNESS_OUT_OF_SPEC",
+                    "severity": "error",
+                    "actual_mm": round(total_mm, 4),
+                    "nominal_mm": round(nominal_thickness_mm, 4),
+                    "delta_mm": round(delta, 4),
+                    "tol_mm": thickness_tol_mm,
+                    "message": (
+                        f"Total stackup thickness {total_mm:.3f} mm deviates from nominal "
+                        f"{nominal_thickness_mm:.3f} mm by {delta:+.3f} mm (tol ±{thickness_tol_mm:.3f} mm)."
+                    ),
+                }
+            )
+
+    # 2. Dielectric & copper mirror symmetry (excluding soldermask)
+    diel_rows = [r for r in layers if r["kind"] != "soldermask" and r["dielectric_mm"] > 0]
+    cu_rows = [r for r in layers if r["copper_mm"] > 0]
+
+    for i in range(len(diel_rows) // 2):
+        top_r = diel_rows[i]
+        bot_r = diel_rows[-1 - i]
+        diff = abs(top_r["dielectric_mm"] - bot_r["dielectric_mm"])
+        if diff > max_asymmetry_mm:
+            findings.append(
+                {
+                    "code": "ASYMMETRIC_DIELECTRIC",
+                    "severity": "error",
+                    "pair": [top_r["name"], bot_r["name"]],
+                    "top_mm": top_r["dielectric_mm"],
+                    "bottom_mm": bot_r["dielectric_mm"],
+                    "delta_mm": round(diff, 4),
+                    "message": (
+                        f"Mirrored dielectrics {top_r['name']} ({top_r['dielectric_mm']:.4f} mm) vs "
+                        f"{bot_r['name']} ({bot_r['dielectric_mm']:.4f} mm) differ by {diff:.4f} mm."
+                    ),
+                }
+            )
+
+    for i in range(len(cu_rows) // 2):
+        top_r = cu_rows[i]
+        bot_r = cu_rows[-1 - i]
+        diff = abs(top_r["copper_mm"] - bot_r["copper_mm"])
+        if diff > 0.005:
+            findings.append(
+                {
+                    "code": "ASYMMETRIC_COPPER",
+                    "severity": "warning",
+                    "pair": [top_r["name"], bot_r["name"]],
+                    "top_mm": top_r["copper_mm"],
+                    "bottom_mm": bot_r["copper_mm"],
+                    "delta_mm": round(diff, 4),
+                    "message": (
+                        f"Mirrored copper layers {top_r['name']} ({top_r['copper_mm']:.4f} mm) vs "
+                        f"{bot_r['name']} ({bot_r['copper_mm']:.4f} mm) are asymmetric."
+                    ),
+                }
+            )
+
+    # 3. Default 12.6 mil (0.32004 mm) Altium leftover dielectric detection in >=6L boards
+    if len(cu_rows) >= 6:
+        for i, dr in enumerate(diel_rows):
+            mirror = diel_rows[-1 - i]
+            if (
+                abs(dr["dielectric_mm"] - suspicious_default_diel_mm) <= 0.003
+                and abs(dr["dielectric_mm"] - mirror["dielectric_mm"]) > max_asymmetry_mm
+            ):
+                findings.append(
+                    {
+                        "code": "DEFAULT_DIELECTRIC_OUTLIER",
+                        "severity": "error",
+                        "layer": dr["name"],
+                        "dielectric_mm": dr["dielectric_mm"],
+                        "mirror_layer": mirror["name"],
+                        "mirror_mm": mirror["dielectric_mm"],
+                        "message": (
+                            f"Layer {dr['name']} has untouched default ~12.6 mil ({dr['dielectric_mm']:.4f} mm) "
+                            f"dielectric vs mirrored {mirror['name']} ({mirror['dielectric_mm']:.4f} mm)."
+                        ),
+                    }
+                )
+
+    # 4. Controlled impedance checks against actual adjacent dielectric height & Dk
+    imp_results: list[dict[str, Any]] = []
+    for chk in impedance_checks or []:
+        lay_q = str(chk["layer"])
+        w_mm = float(chk["width_mm"])
+        s_mm = chk.get("spacing_mm")
+        target = float(chk["target_ohm"])
+        tol_pct = float(chk.get("tol_pct", 10.0))
+        pos = _find_copper_layer_pos(layers, lay_q)
+        if pos is None:
+            findings.append(
+                {
+                    "code": "IMPEDANCE_LAYER_NOT_FOUND",
+                    "severity": "error",
+                    "layer": lay_q,
+                    "message": f"Copper layer {lay_q!r} not found in stackup.",
+                }
+            )
+            continue
+        t_mm = layers[pos]["copper_mm"] or 0.035
+        cu_positions = [idx for idx, r in enumerate(layers) if r["copper_mm"] > 0]
+        is_outer = pos == cu_positions[0] or pos == cu_positions[-1]
+        if is_outer:
+            direction = 1 if pos == cu_positions[0] else -1
+            adj = _adjacent_dielectric(layers, pos, direction)
+            if not adj:
+                continue
+            h_mm, dk = adj
+            if s_mm is not None and float(s_mm) > 0:
+                calc = calc_diff_microstrip_zdiff(w_mm, float(s_mm), h_mm, t_mm, dk)
+                mode = "diff_microstrip"
+            else:
+                calc = calc_microstrip_z0(w_mm, h_mm, t_mm, dk)
+                mode = "se_microstrip"
+            ref_info = {"h_mm": round(h_mm, 5), "dk": round(dk, 3)}
+        else:
+            up = _adjacent_dielectric(layers, pos, -1)
+            dn = _adjacent_dielectric(layers, pos, 1)
+            if not up or not dn:
+                continue
+            h1, dk1 = up
+            h2, dk2 = dn
+            dk = (h1 * dk1 + h2 * dk2) / (h1 + h2)
+            if s_mm is not None and float(s_mm) > 0:
+                calc = calc_diff_stripline_zdiff(w_mm, float(s_mm), h1, h2, t_mm, dk)
+                mode = "diff_stripline"
+            else:
+                calc = calc_stripline_z0(w_mm, h1, h2, t_mm, dk)
+                mode = "se_stripline"
+            ref_info = {"h1_mm": round(h1, 5), "h2_mm": round(h2, 5), "dk": round(dk, 3)}
+
+        err_pct = round(100.0 * (calc - target) / target, 2)
+        res_item = {
+            "layer": layers[pos]["name"],
+            "mode": mode,
+            "width_mm": w_mm,
+            "spacing_mm": float(s_mm) if s_mm is not None else None,
+            "target_ohm": target,
+            "computed_ohm": calc,
+            "error_pct": err_pct,
+            **ref_info,
+        }
+        imp_results.append(res_item)
+        if abs(err_pct) > tol_pct:
+            findings.append(
+                {
+                    "code": "IMPEDANCE_MISMATCH",
+                    "severity": "error",
+                    **res_item,
+                    "tol_pct": tol_pct,
+                    "message": (
+                        f"{layers[pos]['name']} ({mode}, W={w_mm}mm"
+                        f"{'' if s_mm is None else f', S={s_mm}mm'}): computed {calc} Ohm vs "
+                        f"target {target} Ohm ({err_pct:+.1f}%, tol ±{tol_pct:.1f}%)."
+                    ),
+                }
+            )
+
+    err_count = sum(1 for f in findings if f["severity"] == "error")
+    return {
+        "ok": err_count == 0,
+        "source": stackup.get("source", ""),
+        "format": stackup.get("format", ""),
+        "copper_layer_count": stackup.get("copper_layer_count", 0),
+        "total_thickness_mm": total_mm,
+        "nominal_thickness_mm": nominal_thickness_mm,
+        "error_count": err_count,
+        "warning_count": sum(1 for f in findings if f["severity"] == "warning"),
+        "impedance_results": imp_results,
+        "findings": findings,
+    }

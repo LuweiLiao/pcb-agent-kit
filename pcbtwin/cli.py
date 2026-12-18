@@ -875,6 +875,204 @@ def _cmd_sch_easyeda(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_trace_spec(raw: str) -> dict[str, Any]:
+    """Parse 'LAYER:W_MM:TARGET_OHM' (SE) or 'LAYER:W_MM:S_MM:TARGET_OHM' (diff)."""
+    parts = [p.strip() for p in raw.split(":")]
+    if len(parts) == 3:
+        return {"layer": parts[0], "width_mm": float(parts[1]), "target_ohm": float(parts[2])}
+    if len(parts) == 4:
+        return {
+            "layer": parts[0],
+            "width_mm": float(parts[1]),
+            "spacing_mm": float(parts[2]),
+            "target_ohm": float(parts[3]),
+        }
+    raise SystemExit(
+        f"Expected LAYER:W_MM:TARGET_OHM or LAYER:W_MM:S_MM:TARGET_OHM in --check-trace, got {raw!r}"
+    )
+
+
+def _cmd_stackup_audit(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import audit_stackup, load_stackup
+
+    st = load_stackup(args.source)
+    checks = [_parse_trace_spec(s) for s in (args.check_trace or [])]
+    report = audit_stackup(
+        st,
+        nominal_thickness_mm=args.nominal_thickness,
+        thickness_tol_mm=args.thickness_tol,
+        max_asymmetry_mm=args.max_asymmetry,
+        impedance_checks=checks or None,
+    )
+    if args.output:
+        _save_json(args.output, report)
+    print(
+        json.dumps(
+            {
+                "ok": report["ok"],
+                "copper_layer_count": report["copper_layer_count"],
+                "total_thickness_mm": report["total_thickness_mm"],
+                "nominal_thickness_mm": report["nominal_thickness_mm"],
+                "error_count": report["error_count"],
+                "warning_count": report["warning_count"],
+                "impedance_results": report["impedance_results"],
+                "findings": report["findings"][:20],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if report["ok"] else 2
+
+
+def _cmd_mech_fit(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import audit_laser_dxf, audit_step_fit
+
+    z_offs = [float(z.strip()) for z in args.z_offsets.split(",") if z.strip()]
+    report: dict[str, Any] = {}
+    if args.pcba_step and args.shell:
+        report = audit_step_fit(
+            args.pcba_step,
+            args.shell,
+            min_clearance_mm=args.min_clearance,
+            tolerance_budget_mm=args.tolerance_budget,
+            z_offsets_mm=z_offs,
+            skip_substrate=args.skip_substrate,
+        )
+    if args.laser_dxf:
+        exp_sz = None
+        if args.dxf_expected_size:
+            w, h = [float(v.strip()) for v in args.dxf_expected_size.split(",")]
+            exp_sz = (w, h)
+        dxf_rep = audit_laser_dxf(
+            args.laser_dxf,
+            required_layers=tuple(args.dxf_layers),
+            expected_size_mm=exp_sz,
+        )
+        if report:
+            report["laser_dxf"] = dxf_rep
+            report["ok"] = bool(report["ok"] and dxf_rep["ok"])
+        else:
+            report = dxf_rep
+    if not report:
+        raise SystemExit("Provide --pcba-step + --shell, or --laser-dxf.")
+    if args.output:
+        _save_json(args.output, report)
+    print(json.dumps(report, ensure_ascii=False))
+    return 0 if report.get("ok") else 2
+
+
+def _cmd_gerber_audit(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import audit_gerber_dir
+
+    pf_pts = _load_json(args.paste_free) if args.paste_free else None
+    report = audit_gerber_dir(
+        args.gerber_dir,
+        copper_oz=args.copper_oz,
+        min_copper_gap_mm=args.min_gap,
+        min_copper_neck_mm=args.min_neck,
+        min_drill_gap_mm=args.min_drill_gap,
+        min_annular_ring_mm=args.min_ring,
+        min_castellated_ring_mm=args.min_castellated_ring,
+        min_mask_bridge_mm=args.min_mask_bridge,
+        paste_free_points=pf_pts,
+    )
+    if args.output:
+        _save_json(args.output, report)
+    print(
+        json.dumps(
+            {
+                "ok": report["ok"],
+                "copper_layers_checked": report["copper_layers_checked"],
+                "drill_count": report["drill_count"],
+                "error_count": report["error_count"],
+                "warning_count": report["warning_count"],
+                "findings_sample": report["findings"][:20],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if report["ok"] else 2
+
+
+def _cmd_sch_contract(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import extract_board_contract, parse_altium_schdoc, verify_contract
+
+    src = Path(args.source)
+    if src.suffix.lower() == ".schdoc":
+        contract = parse_altium_schdoc(src)
+    else:
+        board = _load_json(src)
+        contract = extract_board_contract(board, source_path=src, mcu_refs=args.mcu_refs or None)
+
+    if args.expected:
+        exp = _load_json(args.expected)
+        ver = verify_contract(contract, exp, divider_tol_pct=args.divider_tol_pct)
+        out = {"contract": contract, "verification": ver}
+        if args.output:
+            _save_json(args.output, out)
+        print(json.dumps({"ok": ver["ok"], "error_count": ver["error_count"], "findings": ver["findings"]}, ensure_ascii=False))
+        return 0 if ver["ok"] else 2
+
+    if args.output:
+        _save_json(args.output, contract)
+    print(
+        json.dumps(
+            {
+                "source": contract.get("source", ""),
+                "sha256": contract.get("sha256", ""),
+                "component_count": contract.get("component_count", len(contract.get("components", {}))),
+                "mcu_count": len(contract.get("mcu_pins", {})),
+                "dividers": contract.get("dividers", {}),
+                "leds": contract.get("leds", {}),
+                "buses": {k: len(v) for k, v in (contract.get("buses") or {}).items()},
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _cmd_toolchain_sync(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import audit_toolchain
+
+    manifest = _load_json(args.manifest)
+    report = audit_toolchain(
+        manifest,
+        home_dir=args.home_dir or None,
+        apply=args.apply,
+        upgrade_pypi=args.upgrade_pypi,
+    )
+    if args.output:
+        _save_json(args.output, report)
+    print(
+        json.dumps(
+            {
+                "ok": report["ok"],
+                "apply": report["apply"],
+                "drift_count": report["drift_count"],
+                "skill_findings": len(report["skill_findings"]),
+                "mcp_findings": len(report["mcp_findings"]),
+                "obsolete_findings": len(report["obsolete_findings"]),
+                "deferred_locked": len(report["deferred_locked"]),
+                "pypi_checks": report["pypi_checks"],
+                "errors": report["errors"],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if report["ok"] else 2
+
+
+def _cmd_portfolio_check(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import audit_portfolio
+
+    report = audit_portfolio(args.roots, max_depth=args.max_depth)
+    if args.output:
+        _save_json(args.output, report)
+    print(json.dumps(report, ensure_ascii=False))
+    return 0 if report["ok"] else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="pcbtwin",
@@ -1210,6 +1408,69 @@ def build_parser() -> argparse.ArgumentParser:
     se_eng = se_sub.add_parser("engine-js", help="Emit reusable two-pass ONLINE-safe EasyEDA Pro modular schematic builder JS library")
     se_eng.add_argument("-o", "--output", default="")
     se_eng.set_defaults(func=_cmd_sch_easyeda)
+
+    # stackup-audit
+    p_st = sub.add_parser("stackup-audit", help="Offline audit PCB stackup thickness, mirror symmetry, default-FR4 leftovers & controlled impedance")
+    p_st.add_argument("source", help="Altium .PcbDoc, EasyEDA .epro2, or stackup JSON")
+    p_st.add_argument("--nominal-thickness", type=float, default=None, help="Nominal target total board thickness in mm (e.g. 1.60)")
+    p_st.add_argument("--thickness-tol", type=float, default=0.12, help="Allowed thickness tolerance in mm (default: 0.12)")
+    p_st.add_argument("--max-asymmetry", type=float, default=0.03, help="Maximum allowed mirrored dielectric asymmetry in mm (default: 0.03)")
+    p_st.add_argument("--check-trace", nargs="*", default=[], help="Impedance check specs: LAYER:W_MM:TARGET_OHM or LAYER:W_MM:S_MM:TARGET_OHM")
+    p_st.add_argument("-o", "--output", default="")
+    p_st.set_defaults(func=_cmd_stackup_audit)
+
+    # mech-fit
+    p_mf = sub.add_parser("mech-fit", help="Offline OpenCascade (OCP) PCBA STEP <-> enclosure STEP clearance/tolerance sweep & laser DXF audit")
+    p_mf.add_argument("--pcba-step", default="", help="PCBA 3D STEP file")
+    p_mf.add_argument("--shell", nargs="*", default=[], help="One or more enclosure/shell STEP files")
+    p_mf.add_argument("--min-clearance", type=float, default=0.15, help="Minimum allowed clearance in mm (default: 0.15)")
+    p_mf.add_argument("--tolerance-budget", type=float, default=0.0, help="Worst-case assembly/fab tolerance budget in mm")
+    p_mf.add_argument("--z-offsets", default="0.0", help="Comma-separated board Z offsets in mm (e.g. '-0.16,0,0.16')")
+    p_mf.add_argument("--skip-substrate", action="store_true", help="Exclude largest board-substrate solid from clearance checks")
+    p_mf.add_argument("--laser-dxf", default="", help="Optional 1:1 mm laser-marking or gasket DXF to verify")
+    p_mf.add_argument("--dxf-layers", nargs="*", default=["MARK", "OUTLINE"], help="Required non-empty DXF layers")
+    p_mf.add_argument("--dxf-expected-size", default="", help="Optional expected DXF extents 'W,H' in mm")
+    p_mf.add_argument("-o", "--output", default="")
+    p_mf.set_defaults(func=_cmd_mech_fit)
+
+    # gerber-audit
+    p_ga = sub.add_parser("gerber-audit", help="Polarity-merged RS-274X Gerber + Excellon DRL pre-fab auditor (slits, necks, drills, annular rings, mask bridges, paste)")
+    p_ga.add_argument("gerber_dir", help="Directory containing Gerber + DRL manufacturing files")
+    p_ga.add_argument("--copper-oz", type=float, default=1.0, help="Copper weight in oz (sets default 0.20 mm slit/neck floor for >=2 oz)")
+    p_ga.add_argument("--min-gap", type=float, default=None, help="Minimum copper air-gap / micro-slit threshold in mm")
+    p_ga.add_argument("--min-neck", type=float, default=None, help="Minimum copper neck / sliver threshold in mm")
+    p_ga.add_argument("--min-drill-gap", type=float, default=0.20, help="Minimum drill edge-to-edge gap in mm (default: 0.20)")
+    p_ga.add_argument("--min-ring", type=float, default=0.15, help="Minimum plated annular ring in mm (default: 0.15)")
+    p_ga.add_argument("--min-castellated-ring", type=float, default=0.18, help="Minimum castellated half-hole ring in mm (default: 0.18)")
+    p_ga.add_argument("--min-mask-bridge", type=float, default=0.08, help="Minimum soldermask bridge width in mm (default: 0.08)")
+    p_ga.add_argument("--paste-free", default="", help="Optional JSON list of {x, y, side, radius_mm, label} paste-free pads")
+    p_ga.add_argument("-o", "--output", default="")
+    p_ga.set_defaults(func=_cmd_gerber_audit)
+
+    # sch-contract
+    p_sc = sub.add_parser("sch-contract", help="Extract & verify hardware-to-firmware interface contract (MCU pins, dividers, LED polarity, rails) from offline .SchDoc or board.json")
+    p_sc.add_argument("source", help="Altium .SchDoc or pcbtwin board.json")
+    p_sc.add_argument("--mcu-refs", nargs="*", default=[], help="Optional explicit MCU designators (default: largest U* IC)")
+    p_sc.add_argument("--expected", default="", help="Optional expected firmware interface contract JSON to diff against")
+    p_sc.add_argument("--divider-tol-pct", type=float, default=2.0, help="Allowed voltage-divider ratio tolerance in %% (default: 2.0)")
+    p_sc.add_argument("-o", "--output", default="")
+    p_sc.set_defaults(func=_cmd_sch_contract)
+
+    # toolchain-sync
+    p_ts = sub.add_parser("toolchain-sync", help="Audit & unify PCB/CAD Skills and MCP configs across all local coding agents, upgrading stale copies and purging retired versions")
+    p_ts.add_argument("--manifest", required=True, help="JSON manifest specifying canonical skills, MCPs, targets, PyPI packages, and obsolete paths")
+    p_ts.add_argument("--home-dir", default="", help="Optional override for user home directory (useful for testing)")
+    p_ts.add_argument("--apply", action="store_true", help="Apply link repairs, config updates, PyPI upgrades, and obsolete removals")
+    p_ts.add_argument("--upgrade-pypi", action="store_true", help="Check PyPI for newer canonical MCP package versions")
+    p_ts.add_argument("-o", "--output", default="")
+    p_ts.set_defaults(func=_cmd_toolchain_sync)
+
+    # portfolio-check
+    p_pc = sub.add_parser("portfolio-check", help="Read-only health check across hardware project folders (Git hygiene, dirty counts, Stage progress, newest EDA/CAD files)")
+    p_pc.add_argument("roots", nargs="+", help="One or more hardware repo paths or parent folders")
+    p_pc.add_argument("--max-depth", type=int, default=3, help="Directory scan depth per project (default: 3)")
+    p_pc.add_argument("-o", "--output", default="")
+    p_pc.set_defaults(func=_cmd_portfolio_check)
 
     return ap
 

@@ -45,7 +45,8 @@ PCB 在布局、布线过程中不断变化。每一步都从**当前板上的�
 | 布线前分配层和电源区域；布线卡住、判断是否回退；资深复核 | [按资深工程师的方式治理](references/root-cause.md)（必读） |
 | 按电路性质确定不同重点 | [电路类型与适用条件](references/circuit-types.md) |
 | 学习参考设计或已有板 | [从参考设计学习](references/reference-learning.md) |
-| 检查、六级证据分层、**阶段 9 丝印实图与真 3D 碰撞硬门禁**、多板签核、制造交付与可选多物理场仿真 | [验证与交付](references/verification.md) |
+| 检查、六级证据分层、**阶段 9 丝印实图与真 3D 碰撞硬门禁**、多板签核、制造交付与多物理场仿真路由表 | [验证与交付](references/verification.md) |
+| **机电 3D 联合试装、无字光壳 + 激光镭雕 DXF、公差链与 SW 跨代降级交付** | [机电 3D 联合试装与发厂规范](references/mech-cad-release.md)（联动 `solidworks-usage`） |
 | 板上有 IMU / 磁力计等有方向的器件，要配现成固件 | [传感器方向核对](references/sensor-orientation.md)（必读） |
 | 实际操作 EDA、后台不抢焦点与工具边界 | [EDA 工具使用](references/eda-tools.md) |
 | **数字孪生网页选线搭档（`/pcb-twin-route`）与逐束手画/圆弧/增量同步管线** | [数字孪生协同布线（pcbtwin）](references/eda-pcbtwin.md) |
@@ -57,7 +58,7 @@ PCB 在布局、布线过程中不断变化。每一步都从**当前板上的�
 | **任何布局布线工作开始前；进入每一步之前** | [经验手册：流程 S0–S12](playbook/00-流程.md)（必读，每步开头列出该读的卡片和模式表） |
 | 认出板上有哪些电路、总线、关键网 | [经验手册：识别](playbook/10-识别.md) → 对应的 `playbook/circuits/` 卡片 |
 | 某种情形该怎么摆、怎么走、哪些线并排、何时换层 | [布局模式](playbook/patterns/布局模式.md)、[走线模式](playbook/patterns/走线模式.md)、[并排线](playbook/patterns/并排线.md)、[层与过孔](playbook/patterns/层与过孔.md) |
-| 每个模块、每个网、整板自检 | [反例清单](playbook/anti-patterns.md)（AP-01 ~ AP-50） |
+| 每个模块、每个网、整板自检 | [反例清单](playbook/anti-patterns.md)（AP-01 ~ AP-52） |
 | 局部改线后检查漏铜、并联过孔、半孔例外和采样路径 | [改线后分项复查](references/verification.md#改线后分项复查) · [走线模式](playbook/patterns/走线模式.md) · [层与过孔](playbook/patterns/层与过孔.md) |
 | 读一块参考板、把经验补进手册 | [读板流程](playbook/learn/README.md) |
 
