@@ -417,6 +417,7 @@ def check_fab_dfm(
                 {
                     "id": f"pad:{p['id']}",
                     "kind": "th_pad",
+                    "ref": p["ref"],
                     "net": p["net"],
                     "x": float(p["c"][0]),
                     "y": float(p["c"][1]),
@@ -454,21 +455,28 @@ def check_fab_dfm(
                 cdist = math.hypot(da["x"] - db["x"], da["y"] - db["y"])
                 edge_gap = cdist - da["r"] - db["r"]
                 if edge_gap < min_hole_gap_mm - 1e-6:
-                    violations.append(
-                        {
-                            "type": "DRILL_TO_DRILL",
-                            "severity": "error",
-                            "a": da["id"],
-                            "b": db["id"],
-                            "net_a": da["net"],
-                            "net_b": db["net"],
-                            "center_dist_mm": round(cdist, 4),
-                            "edge_gap_mm": round(edge_gap, 4),
-                            "required_mm": round(min_hole_gap_mm, 4),
-                            "x": round((da["x"] + db["x"]) * 0.5, 4),
-                            "y": round((da["y"] + db["y"]) * 0.5, 4),
-                        }
+                    same_comp = (
+                        da["kind"] == "th_pad"
+                        and db["kind"] == "th_pad"
+                        and bool(da.get("ref"))
+                        and da.get("ref") == db.get("ref")
                     )
+                    item = {
+                        "type": "DRILL_TO_DRILL",
+                        "severity": "warning" if same_comp else "error",
+                        "a": da["id"],
+                        "b": db["id"],
+                        "net_a": da["net"],
+                        "net_b": db["net"],
+                        "center_dist_mm": round(cdist, 4),
+                        "edge_gap_mm": round(edge_gap, 4),
+                        "required_mm": round(min_hole_gap_mm, 4),
+                        "x": round((da["x"] + db["x"]) * 0.5, 4),
+                        "y": round((da["y"] + db["y"]) * 0.5, 4),
+                    }
+                    if same_comp:
+                        item["same_component"] = True
+                    violations.append(item)
 
     # 2. Cross-net outer-layer pad solder-mask bridge (MASK_OVERLAP / MASK_SLIVER)
     for side_layer in ("TOP", "BOT"):

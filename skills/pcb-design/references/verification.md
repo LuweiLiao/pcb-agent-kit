@@ -79,7 +79,7 @@ GND 走线和过孔由用户处理时，单独列为“待用户布线和打孔�
 
 同网焊盘互相重叠、线和孔压在器件本体里，不一定报违例，要单独查。
 
-**离线数字孪生交付文件本体四重零信任门禁**：严禁将仅查连通性的 `pcbtwin check`（默认 `drc_checked: false`）或中间态 `scenario.json` 的通过结果当成无短路、无缺陷证明。凡经导出、合并或坐标舍入生成最终交付文件本体（`final_board.json`）后，**必须在最终交付文件本体上实跑四项门禁并全部通过**：① `pcbtwin clearance-check`（全铜层含 `GND` 与通孔穿透 `0` 短路、满足最小异网净距）；② 单文件 `pcbtwin audit <final_board.json>`（`0` 工艺缺陷与舍入微段）；③ `pcbtwin fab-check`（`0` 新增 Error）；④ 分层高清 PNG 肉眼审图确认。
+**离线数字孪生交付文件本体四重零信任门禁**：严禁将仅查连通性的 `pcbtwin check`（默认 `drc_checked: false`）或中间态 `scenario.json` 的通过结果当成无短路、无缺陷证明。凡经导出、合并或坐标舍入生成最终交付文件本体（`final_board.json`）后，**必须在最终交付文件本体上实跑四项门禁并全部通过**：① `pcbtwin clearance-check`（全铜层含 `GND` 与通孔穿透 `0` 短路、满足最小异网净距；连续平面须为原生带孔洞 `regions`，禁碎条带与贪心连地脚本）；② 单文件 `pcbtwin audit <final_board.json>`（明确区分 `POWER_PAD_EDGE_VIA` `INFO` 与 `NIBBLING_VIA` `HIGH`，非 POFV 细间距 SMD 信号脚盘中孔/咬边必须 **`= 0`**，且无其它工艺缺陷与舍入微段）；③ `pcbtwin fab-check`（`0` 新增 Error）；④ 分层高清 PNG 肉眼审图确认。
 
 ## 改线后分项复查
 

@@ -64,12 +64,12 @@ python -I tools/twin_ctl.py start <board_dir>
   - 线头落在焊盘或孔中心；从焊盘边沿长轴垂直引出，不切焊盘角
   - 线段横平竖直，只用 45° 倒角/转角（90° 仅限正交 T 接点），无锐角、无 45° Y 口酸阱、无锯齿和短碎段
   - 不从表层 IC 本体下面穿，不贴着别的引脚排走
-  - 同一根线不 `A→B→A` 来回换层；不挡住邻网还没布的出线通道
-  - 线宽按本板 S0 确认的规格（不盲套他板数值）
+  - 同一根线不 `A→B→A` 来回换层；两/三脚短距驱动、自举与模拟传感走线通常 `≤ 2` 孔（禁 `< 0.6 mm` 微距双孔跳线与单相长绕穿越 AFE 下方）；不挡住邻网还没布的出线通道
+  - 线宽默认相对工艺下限留安全裕量（常规信号 `≥ 0.127~0.15 mm`，仅细间距扇出局部 neckdown 允许下探，不盲套他板数值）
 - **晶振**：两根形状镜像、长度差极小、尽量不换层、不缩颈；负载电容紧挨晶振且连线对称；晶振区正下方相邻层不走异网。
 - **SPI / SDMMC / 高速总线**：同组并排同层、等间距、少换层；时钟线最短并拉开邻线间距；串阻贴近驱动端；等长组给实测长度差。
 - **I2C / UART / GPIO / LED（低速）**：可绕、可多孔，主动给高速线与电源主干让路；上拉电阻贴近 MCU 或总线中点。
-- **差分（USB / CAN / ETH / HDMI / MIPI / LVDS）**：两根全程并排同层、出盘后按目标差分阻抗紧耦合收拢（如常规 4 层板 5/5 mil ~ 90Ω/100Ω）、对内偏斜超预算时主动做紧凑蛇形等长（如 USB 2.0 `≤0.5 mm`、USB 3.x/HDMI `≤0.15 mm`）、换层两根同时同孔数对称换、参考平面连续不跨分割、走廊两侧留/布 GND 屏蔽过孔墙。
+- **差分（USB / CAN / ETH / HDMI / MIPI / LVDS）**：三要素协同核查——① 紧耦合线距（按目标阻抗收拢，不照搬宽松原生脚距直通）、② 端到端及分段偏斜（防止前/后段反向误差抵消掩盖单段失配，超预算则紧凑蛇形等长）、③ 对称且克制的换层过孔数（优先同层直达，避免不必要换层与接口端多余桥接孔；确需换层时 P/N 对称换层并配回流地孔）；参考平面连续不跨分割。
 - **电源**：布信号前先算主功率轨载流与换层过孔阵（单孔 0.20–0.30 mm 约 0.8–1.2 A，含 `≥2×` 裕量），必要时先让相邻高速束外扩留出中央大电流孔阵与铜皮走廊；主干一层到底，大电流分支用 `45°` 倒角/斜 T 平顺分叉避免 `90°` 硬 T 口；去耦先过电容再到脚；多脚并联与双孔换层用居中 VIPPO + 双层同位实心 `Region`，异宽交接用齐平 T 口 + `C1` 相切渐变（无啃边孔、无圆头鼓包）。
 
 ---
@@ -114,8 +114,8 @@ python -I tools/twin_ctl.py start <board_dir>
 所有格式导出、坐标舍入或合并生成**最终交付文件本体（如 `final_board.json`）**之后，必须直接在最终文件本体上实跑以下四道门禁并全部归零/通过才算完工：
 
 1. **全层全网（含 `GND` 与通孔穿透）铜箔净距与短路核验**：运行 `pcbtwin clearance-check <final_board.json> --min-clearance <limit>`（或 `pcbtwin check <final_board.json> --with-clearance`），确认全铜层（`TOP/L2/.../BOT`）异网对象（含 `GND` 及通孔在所有穿经层上的焊环）**`0` 短路**、**`0` `< min_clearance` 违规**，并记录全局最小异网净距（含/不含 `GND`）。
-2. **单文件工艺缺陷审计**：直接运行单文件 `pcbtwin audit <final_board.json>`（无需再手工拼接 `scenario.json`），确认导出舍入后**`0` 工艺缺陷**（`ACUTE_JUNCTION = 0`、`DEGENERATE_SEG = 0`、`TINY_SEG = 0`、`BAD_CORNER = 0`、`NIBBLING_VIA = 0`、`ASYMMETRIC_DUAL_VIA = 0`）。
-3. **制板原始几何与绕行审计**：运行 `pcbtwin fab-check <final_board.json>` 确认**`0` 新增 Error**（钻孔边到边 `≥0.20 mm`、无信号闭环），并运行 `pcbtwin detour-audit <final_board.json>` 确认无单线无意义大绕行、U 型折返或麻花线（多脚并联直通电源母线已自动归类为 `parallel_power_bus_info` 不误报）。
+2. **单文件工艺缺陷审计（拆分功率散热孔与非 POFV 细间距信号盘中孔）**：直接运行单文件 `pcbtwin audit <final_board.json>`（无需再手工拼接 `scenario.json`），明确将大面积功率/EP 散热过孔归类为 `POWER_PAD_EDGE_VIA`（`INFO`），并强制要求**非 POFV/VIPPO 细间距 SMD 信号焊盘盘中孔/咬边 `NIBBLING_VIA = 0`（`HIGH`）**及 `ACUTE_JUNCTION = 0`、`DEGENERATE_SEG = 0`、`TINY_SEG = 0`、`BAD_CORNER = 0`、`ASYMMETRIC_DUAL_VIA = 0`（除非板厂明确采用 VIPPO/POFV 工艺）。
+3. **制板原始几何、原生参考平面与绕行审计**：运行 `pcbtwin fab-check <final_board.json>` 确认**`0` 新增 Error**（钻孔边到边 `≥0.20 mm`、无信号闭环；同器件固定封装孔距违例标记 `same_component: true` 并降为 `warning`），核查连续参考平面为原生带孔洞 `regions`（严禁碎条带与贪心连地脚本），并运行 `pcbtwin detour-audit <final_board.json>` 确认无单线无意义大绕行、U 型折返或麻花线（多脚并联直通电源母线已自动归类为 `parallel_power_bus_info` 不误报）。
 4. **分层高清 PNG 肉眼审图**：渲染并逐层打开查看 `TOP/L2/.../BOT/ALL` 高清图，核对参考平面完整、弧束流畅、无视觉瑕疵与隐蔽碰撞。
 
 ---

@@ -245,6 +245,63 @@ def arc_polyline(
     ]
 
 
+def _normalize_holes(raw_holes: Any) -> list[list[tuple[float, float]]]:
+    """Normalize a list of polygon hole rings, dropping degenerate (<3 vertex) rings."""
+    if not raw_holes or not isinstance(raw_holes, (list, tuple)):
+        return []
+    holes: list[list[tuple[float, float]]] = []
+    for raw_ring in raw_holes:
+        if not isinstance(raw_ring, (list, tuple)) or len(raw_ring) < 3:
+            continue
+        ring: list[tuple[float, float]] = []
+        valid = True
+        for p in raw_ring:
+            if not isinstance(p, (list, tuple)) or len(p) < 2:
+                valid = False
+                break
+            ring.append((float(p[0]), float(p[1])))
+        if valid and len(ring) >= 3:
+            holes.append(ring)
+    return holes
+
+
+def _ring_abs_area(ring: list[tuple[float, float]]) -> float:
+    acc = 0.0
+    n = len(ring)
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        acc += x1 * y2 - x2 * y1
+    return abs(acc) * 0.5
+
+
+def region_polygon(reg: dict[str, Any]) -> Polygon:
+    """Build a topologically valid Shapely Polygon honoring optional ``holes`` rings."""
+    outer = reg.get("pts") or []
+    if len(outer) < 3:
+        return Polygon()
+    raw_holes = _normalize_holes(reg.get("holes"))
+    valid_holes = [h for h in raw_holes if _ring_abs_area(h) > 1e-9]
+    if not valid_holes:
+        return Polygon(outer).buffer(0)
+    try:
+        poly = Polygon(outer, valid_holes).buffer(0)
+        if not poly.is_empty:
+            return poly
+    except Exception:
+        pass
+    # Fallback: subtract valid hole polygons individually if ring nesting is irregular
+    poly = Polygon(outer).buffer(0)
+    for h in valid_holes:
+        try:
+            hp = Polygon(h).buffer(0)
+            if not hp.is_empty:
+                poly = poly.difference(hp)
+        except Exception:
+            continue
+    return poly.buffer(0)
+
+
 def iter_merged_primitives(
     board: dict[str, Any],
     route: dict[str, Any] | None,
@@ -379,6 +436,7 @@ def iter_merged_primitives(
                         "net": net,
                         "layer": str(reg["layer"]),
                         "pts": pts,
+                        "holes": _normalize_holes(reg.get("holes")),
                     }
                 )
         elif len(reg) >= 3:
@@ -387,12 +445,14 @@ def iter_merged_primitives(
                 continue
             pts = [(float(p[0]), float(p[1])) for p in reg[2]]
             if len(pts) >= 3:
+                raw_holes = reg[3] if len(reg) >= 4 else None
                 regions.append(
                     {
                         "id": f"br{idx}",
                         "net": net,
                         "layer": str(reg[0]),
                         "pts": pts,
+                        "holes": _normalize_holes(raw_holes),
                     }
                 )
 
@@ -493,17 +553,20 @@ def iter_merged_primitives(
                         "net": str(reg.get("net") or ""),
                         "layer": str(reg["layer"]),
                         "pts": pts,
+                        "holes": _normalize_holes(reg.get("holes")),
                     }
                 )
         elif len(reg) >= 3:
             pts = [(float(p[0]), float(p[1])) for p in reg[2]]
             if len(pts) >= 3:
+                raw_holes = reg[3] if len(reg) >= 4 else None
                 regions.append(
                     {
                         "id": f"r{idx}",
                         "net": str(reg[1] or ""),
                         "layer": str(reg[0]),
                         "pts": pts,
+                        "holes": _normalize_holes(raw_holes),
                     }
                 )
 
@@ -611,7 +674,7 @@ def collect_copper(
         )
 
     for reg in regions:
-        poly = Polygon(reg["pts"]).buffer(0)
+        poly = region_polygon(reg)
         if not poly.is_empty:
             objs.append(
                 {

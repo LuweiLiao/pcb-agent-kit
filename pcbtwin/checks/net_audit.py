@@ -29,6 +29,7 @@ from pcbtwin.checks._geom import (
     board_layers,
     effective_pad_geoms,
     iter_merged_primitives,
+    region_polygon,
 )
 
 # Color palette for arbitrary layer stacks (RGB)
@@ -190,7 +191,7 @@ def scan_craft_defects(
             net_pads[p["net"]].append(p)
     for reg in regions:
         if reg["net"] and reg["net"] not in skip:
-            poly = Polygon(reg["pts"]).buffer(0)
+            poly = region_polygon(reg)
             if not poly.is_empty:
                 net_regions[reg["net"]].append(
                     {"id": reg["id"], "layer": reg["layer"], "g": poly}
@@ -570,7 +571,10 @@ def scan_craft_defects(
                                     f"(ratio={w_big / w_small:.2f} >= {bulge_ratio:.2f}) without taper region",
                                 )
 
-        # ---- 3. NIBBLING_VIA check (via partly overlapping SMD pad edge) ----
+        # ---- 3. NIBBLING_VIA / POWER_PAD_EDGE_VIA check ----
+        # Distinguish large thermal/power pads (or power-plane-submerged wide pads)
+        # from fine-pitch/regular signal SMD pads where pad-in-via/nibbling risks
+        # solder wicking without POFV/VIPPO.
         for v in net_vias[net]:
             vx, vy, vr = v["x"], v["y"], max(v["d"], 1e-4) / 2.0
             vpt = Point(vx, vy)
@@ -590,15 +594,41 @@ def scan_craft_defects(
                     continue  # centered VIPPO (e.g. round BGA ball)
                 ov_ratio = inter_area / max(vg.area, 1e-9)
                 pad_layer = next(iter(p["layers"])) if len(p["layers"]) == 1 else "MULTI"
-                add_finding(
-                    net,
-                    pad_layer,
-                    "NIBBLING_VIA",
-                    "HIGH",
-                    (vx, vy),
-                    [v["id"], p["id"]],
-                    f"via nibbles pad {p['id']} edge (dc={dc:.3f}mm, overlap={ov_ratio:.0%})",
-                )
+                pw = float(p.get("w", 0.0))
+                ph = float(p.get("h", 0.0))
+                pmin = min(pw, ph)
+                parea = pw * ph
+                pad_regs = [rg for lay_r in p["layers"] for rg in reg_by_layer.get(lay_r, [])]
+                in_power_pour = False
+                if pmin >= 0.40 and pad_regs:
+                    pad_a = max(p["g"].area, 1e-9)
+                    in_power_pour = any(
+                        rg["g"].area >= 2.0 * pad_a
+                        and rg["g"].intersection(p["g"]).area >= 0.70 * pad_a
+                        and rg["g"].buffer(0.01).contains(vpt)
+                        for rg in pad_regs
+                    )
+                is_power_thermal_pad = (pmin >= 1.0 and parea >= 1.2) or in_power_pour
+                if is_power_thermal_pad:
+                    add_finding(
+                        net,
+                        pad_layer,
+                        "POWER_PAD_EDGE_VIA",
+                        "INFO",
+                        (vx, vy),
+                        [v["id"], p["id"]],
+                        f"power/thermal pad edge via on {p['id']} ({pw:.2f}x{ph:.2f}mm, dc={dc:.3f}mm, overlap={ov_ratio:.0%})",
+                    )
+                else:
+                    add_finding(
+                        net,
+                        pad_layer,
+                        "NIBBLING_VIA",
+                        "HIGH",
+                        (vx, vy),
+                        [v["id"], p["id"]],
+                        f"fine-pitch/SMD pad-in-via nibbles {p['id']} edge ({pw:.2f}x{ph:.2f}mm, dc={dc:.3f}mm, overlap={ov_ratio:.0%})",
+                    )
 
         # ---- 4. ASYMMETRIC_DUAL_VIA check (dual/multi-via clusters) ----
         vlist = net_vias[net]
@@ -613,8 +643,12 @@ def scan_craft_defects(
                 queue = [i]
                 while queue:
                     u_idx = queue.pop()
+                    hu = float(vlist[u_idx].get("h", 0.0))
                     for j in range(len(vlist)):
                         if j not in used_v:
+                            hj = float(vlist[j].get("h", 0.0))
+                            if abs(hu - hj) > 0.06 + 1e-6:
+                                continue
                             dist_v = math.hypot(
                                 vlist[u_idx]["x"] - vlist[j]["x"],
                                 vlist[u_idx]["y"] - vlist[j]["y"],
@@ -634,8 +668,19 @@ def scan_craft_defects(
                     sum(p[1] for p in v_pts) / len(v_pts),
                 )
 
+                # Count layers where ALL cluster vias share a solid copper region (power array stitching)
+                shared_region_layers = 0
+                for lay in layers_all:
+                    lay_regs = reg_by_layer.get(lay, [])
+                    if lay_regs and all(
+                        any(rg["g"].buffer(0.01).contains(Point(vlist[vi]["x"], vlist[vi]["y"])) for rg in lay_regs)
+                        for vi in cl
+                    ):
+                        shared_region_layers += 1
+
                 # 4a. Partial layer connectivity across cluster vias
                 partial_flagged = False
+                power_array_tap = False
                 active_layers: list[str] = []
                 for lay in layers_all:
                     lay_segs = by_layer.get(lay, [])
@@ -654,6 +699,14 @@ def scan_craft_defects(
                     if hits:
                         active_layers.append(lay)
                         if len(hits) < len(cl):
+                            # Ignore single-via branch taps on parallel power-plane stitching arrays
+                            any_in_reg_on_lay = any(
+                                any(rg["g"].buffer(0.01).contains(Point(vlist[vi]["x"], vlist[vi]["y"])) for rg in lay_regs)
+                                for vi in hits
+                            )
+                            if shared_region_layers >= 2 and not any_in_reg_on_lay:
+                                power_array_tap = True
+                                continue
                             partial_flagged = True
                             add_finding(
                                 net,
@@ -666,7 +719,7 @@ def scan_craft_defects(
                             )
 
                 # 4b. Geometric one-sided hang-off relative to incoming trunk or pad
-                if not partial_flagged and len(cl) == 2:
+                if not partial_flagged and not power_array_tap and len(cl) == 2:
                     p0, p1 = v_pts[0], v_pts[1]
                     reported_asym = False
                     for lay in active_layers:
@@ -735,10 +788,15 @@ def scan_craft_defects(
                                     break
 
     summary = dict(sorted(collections.Counter(f["kind"] for f in findings).items()))
+    defect_findings = [f for f in findings if f.get("severity") != "INFO"]
+    defect_summary = dict(sorted(collections.Counter(f["kind"] for f in defect_findings).items()))
     return {
         "summary": summary,
+        "defect_summary": defect_summary,
         "findings": findings,
         "total": len(findings),
+        "defect_total": len(defect_findings),
+        "info_total": len(findings) - len(defect_findings),
     }
 
 

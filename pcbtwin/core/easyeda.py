@@ -322,10 +322,142 @@ def _extract_outline_and_cutouts(
     return [], []
 
 
+def _normalize_poly_ring(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Strip closing duplicate vertex if present."""
+    if len(pts) > 1 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-5:
+        return pts[:-1]
+    return pts
+
+
+def _extract_subpaths(raw_path: Any) -> list[list]:
+    """Normalize an EasyEDA `path` field into a list of flat `TPcbSinglePolygon` arrays."""
+    if not isinstance(raw_path, list) or not raw_path:
+        return []
+    if isinstance(raw_path[0], list):
+        out: list[list] = []
+        for item in raw_path:
+            out.extend(_extract_subpaths(item))
+        return out
+    return [raw_path]
+
+
+def _iter_polygons(geom: Any) -> list[Any]:
+    """Flatten a Shapely geometry into non-empty Polygon parts."""
+    if geom is None or geom.is_empty:
+        return []
+    gt = geom.geom_type
+    if gt == "Polygon":
+        return [geom] if geom.area > 1e-6 else []
+    if gt in ("MultiPolygon", "GeometryCollection"):
+        out: list[Any] = []
+        for sub in geom.geoms:
+            out.extend(_iter_polygons(sub))
+        return out
+    return []
+
+
+def _classify_rings_to_regions(
+    rings_mm: list[list[tuple[float, float]]],
+    layer: str,
+    net: str,
+) -> list[list]:
+    """Classify decoded planar rings into `[layer, net, outer_mm, holes_mm]` regions.
+
+    Uses Shapely area-ordered containment depth parity so multiple outer islands,
+    interior holes, and islands nested inside holes are separated accurately
+    regardless of clockwise/counter-clockwise winding order.
+    """
+    from shapely.geometry import Polygon
+
+    polys: list[Any] = []
+    for ring in rings_mm:
+        clean = _normalize_poly_ring(ring)
+        if len(clean) < 3:
+            continue
+        try:
+            poly = Polygon(clean)
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+        except Exception:
+            continue
+        for part in _iter_polygons(poly):
+            if part.area > 1e-6:
+                polys.append(part)
+
+    if not polys:
+        return []
+
+    # Largest rings first so any enclosing shell precedes rings inside it.
+    polys.sort(key=lambda g: g.area, reverse=True)
+    parents: list[int | None] = [None] * len(polys)
+    depths: list[int] = [0] * len(polys)
+    for i in range(len(polys)):
+        rep = polys[i].representative_point()
+        area_i = polys[i].area
+        # Search backwards from i-1 (smallest enclosing candidate first? No, sorted desc,
+        # so iterate all j < i from smallest area to largest area -> reversed range(i)).
+        for j in range(i - 1, -1, -1):
+            if polys[j].area <= area_i * (1.0 + 1e-6):
+                continue
+            if polys[j].contains(rep):
+                parents[i] = j
+                depths[i] = depths[j] + 1
+                break
+
+    holes_by_shell: dict[int, list[list[list[float]]]] = {}
+    for i in range(len(polys)):
+        if depths[i] % 2 == 0:
+            holes_by_shell[i] = []
+        else:
+            p_idx = parents[i]
+            if p_idx is not None and p_idx in holes_by_shell:
+                ring_pts = [[_r4(x), _r4(y)] for x, y in list(polys[i].exterior.coords)[:-1]]
+                if len(ring_pts) >= 3:
+                    holes_by_shell[p_idx].append(ring_pts)
+
+    out: list[list] = []
+    for i, holes in holes_by_shell.items():
+        outer_pts = [[_r4(x), _r4(y)] for x, y in list(polys[i].exterior.coords)[:-1]]
+        if len(outer_pts) >= 3:
+            out.append([layer, net, outer_pts, holes])
+    return out
+
+
+def _detect_pour_scale_mm(pour_body: dict, poured_body: dict) -> float:
+    """Detect whether `POURED` coordinates are `10 * mil` (~0.1x of `POUR`) or `1 * mil`."""
+    pr_pts: list[tuple[float, float]] = []
+    for sub in _extract_subpaths(pour_body.get("path")):
+        pr_pts.extend(decode_single_polygon(sub))
+
+    pd_pts: list[tuple[float, float]] = []
+    for fill in poured_body.get("pourFill") or []:
+        if not isinstance(fill, dict) or fill.get("fill") is False:
+            continue
+        for sub in _extract_subpaths(fill.get("path")):
+            pd_pts.extend(decode_single_polygon(sub))
+
+    if pr_pts and pd_pts:
+        pr_span = max(
+            max(x for x, _ in pr_pts) - min(x for x, _ in pr_pts),
+            max(y for _, y in pr_pts) - min(y for _, y in pr_pts),
+        )
+        pd_span = max(
+            max(x for x, _ in pd_pts) - min(x for x, _ in pd_pts),
+            max(y for _, y in pd_pts) - min(y for _, y in pd_pts),
+        )
+        if pr_span > 1e-3 and pd_span > 1e-3:
+            ratio = pd_span / pr_span
+            if ratio <= 0.25:
+                return 10.0 * MIL
+            return MIL
+    return 10.0 * MIL
+
+
 def build_from_records(
     pcb_records: list[tuple[dict, dict]],
     footprints: dict[str, dict],
     *,
+    devices: dict[str, dict] | None = None,
     source: str = "",
 ) -> dict:
     """Build canonical pcbtwin `board.json` from parsed EasyEDA PCB records & footprint map."""
@@ -335,10 +467,19 @@ def build_from_records(
 
     outline_abs, cutouts_abs = _extract_outline_and_cutouts(pcb_records)
 
-    # Index ATTR & PAD_NET & COMPONENT
+    # Index footprints by title for fallback resolution via DEVICE.META.title
+    fps_by_title: dict[str, dict] = {}
+    for fp_val in footprints.values():
+        ftitle = str(fp_val.get("title") or "").strip()
+        if ftitle and ftitle not in fps_by_title:
+            fps_by_title[ftitle] = fp_val
+
+    # Index ATTR & PAD_NET & COMPONENT & POUR & POURED
     attrs_by_comp: dict[str, dict[str, str]] = {}
     pad_nets: dict[tuple[str, str], str] = {}
     raw_comps: list[tuple[str, dict]] = []
+    pours_by_id: dict[str, dict] = {}
+    poured_records: list[tuple[str, dict]] = []
     for h, b in pcb_records:
         t = h.get("type")
         if t == "ATTR":
@@ -354,6 +495,10 @@ def build_from_records(
                 pass
         elif t == "COMPONENT":
             raw_comps.append((str(h.get("id", "")), b))
+        elif t == "POUR":
+            pours_by_id[str(h.get("id", ""))] = b
+        elif t == "POURED":
+            poured_records.append((str(h.get("id", "")), b))
 
     # Determine origin (board outline bbox center; fallback to component bbox center)
     if outline_abs:
@@ -394,8 +539,21 @@ def build_from_records(
 
         # Map EasyEDA rotation into pcbtwin canonical (rot, vrot, mirror)
         vrot = (-ang if mir else ang) % 360.0
-        fpu = ca.get("Footprint") or ""
-        fp_doc = footprints.get(fpu)
+        fpu = (ca.get("Footprint") or "").strip()
+        dev_id = (ca.get("Device") or "").strip()
+        fp_doc = footprints.get(fpu) if fpu else None
+        if fp_doc is None and dev_id and devices and dev_id in devices:
+            dev_info = devices[dev_id]
+            dev_fp = str(dev_info.get("footprint") or "").strip()
+            dev_title = str(dev_info.get("title") or "").strip()
+            if dev_fp:
+                fp_doc = footprints.get(dev_fp)
+                if fp_doc is not None:
+                    fpu = dev_fp
+                elif not fpu:
+                    fpu = dev_fp
+            if fp_doc is None and dev_title:
+                fp_doc = footprints.get(dev_title) or fps_by_title.get(dev_title)
         pkg = ca.get("FootprintName") or (fp_doc.get("title") if fp_doc else fpu) or ""
 
         comp_entry = {
@@ -416,10 +574,19 @@ def build_from_records(
         }
 
         if fp_doc is None:
-            if fpu:
+            if fpu or dev_id:
                 missing_fps += 1
             comps[ref] = comp_entry
             continue
+
+        # Subtract footprint CANVAS origin (stored in mil) from local coordinates
+        fp_ox_mil = 0.0
+        fp_oy_mil = 0.0
+        for fh, fb in fp_doc["records"]:
+            if fh.get("type") == "CANVAS":
+                fp_ox_mil = float(fb.get("originX", 0.0) or 0.0)
+                fp_oy_mil = float(fb.get("originY", 0.0) or 0.0)
+                break
 
         # Empirically verified EasyEDA transform:
         # TOP: (+lx, +ly) rotated by +ang; BOT: (+lx, -ly) rotated by +ang
@@ -439,8 +606,8 @@ def build_from_records(
             ft = fh.get("type")
             if ft == "PAD":
                 pin = str(fb.get("num", ""))
-                lx_mm = float(fb.get("centerX", 0.0)) * MIL
-                ly_mm = float(fb.get("centerY", 0.0)) * MIL
+                lx_mm = (float(fb.get("centerX", 0.0)) - fp_ox_mil) * MIL
+                ly_mm = (float(fb.get("centerY", 0.0)) - fp_oy_mil) * MIL
                 ax = cx_mm + lx_mm * ce - (sy * ly_mm) * se
                 ay = cy_mm + lx_mm * se + (sy * ly_mm) * ce
                 p_ang = float(fb.get("padAngle", 0.0))
@@ -488,8 +655,8 @@ def build_from_records(
                     pad_corners_abs.append((ax + u * ca_r - v * sa_r, ay + u * sa_r + v * ca_r))
             elif ft == "LINE" and int(fb.get("layerId", 0)) in (LAYER_TOP_SILK, LAYER_BOT_SILK):
                 for px_k, py_k in (("startX", "startY"), ("endX", "endY")):
-                    lx_mm = float(fb.get(px_k, 0.0)) * MIL
-                    ly_mm = float(fb.get(py_k, 0.0)) * MIL
+                    lx_mm = (float(fb.get(px_k, 0.0)) - fp_ox_mil) * MIL
+                    ly_mm = (float(fb.get(py_k, 0.0)) - fp_oy_mil) * MIL
                     silk_abs.append(
                         (cx_mm + lx_mm * ce - (sy * ly_mm) * se, cy_mm + lx_mm * se + (sy * ly_mm) * ce)
                     )
@@ -622,6 +789,46 @@ def build_from_records(
                     pts_mm = [[_r4(x * MIL - ox), _r4(y * MIL - oy)] for x, y in pts_mil]
                     regions.append([cu_map[lid], net, pts_mm, []])
 
+    # Decode POUR / POURED solid copper regions (separating outer islands and inner holes)
+    pours_decoded = 0
+    for hid, pb in poured_records:
+        pour_id = ""
+        try:
+            parts = json.loads(hid)
+            if isinstance(parts, list) and len(parts) >= 2 and str(parts[0]) == "POURED":
+                pour_id = str(parts[1])
+        except Exception:
+            pour_id = ""
+        pr = pours_by_id.get(pour_id)
+        if pr is None:
+            continue
+        lid = int(pr.get("layerId", 0) or 0)
+        if lid not in cu_map:
+            continue
+        pt_raw = pr.get("pourType")
+        pt_name = str(pt_raw.get("pourType") if isinstance(pt_raw, dict) else (pt_raw or "SOLID")).upper()
+        if pt_name != "SOLID":
+            continue
+        net = str(pr.get("netName") or "")
+        scale_mm = _detect_pour_scale_mm(pr, pb)
+        lay_name = cu_map[lid]
+        found_any = False
+        for fill in pb.get("pourFill") or []:
+            if not isinstance(fill, dict) or fill.get("fill") is False:
+                continue
+            rings_mm: list[list[tuple[float, float]]] = []
+            for sub in _extract_subpaths(fill.get("path")):
+                pts_raw = decode_single_polygon(sub)
+                if len(pts_raw) >= 3:
+                    rings_mm.append([(x * scale_mm - ox, y * scale_mm - oy) for x, y in pts_raw])
+            if rings_mm:
+                classified = _classify_rings_to_regions(rings_mm, lay_name, net)
+                if classified:
+                    regions.extend(classified)
+                    found_any = True
+        if found_any:
+            pours_decoded += 1
+
     nets: dict[str, list] = {}
     for ref, c in comps.items():
         for i, p in enumerate(c["pads"]):
@@ -632,6 +839,7 @@ def build_from_records(
         "tracks_by_layer": dict(collections.Counter(t[0] for t in tracks)),
         "arcs_by_layer": dict(collections.Counter(a[0] for a in arcs)),
         "regions_by_layer": dict(collections.Counter(g[0] for g in regions)),
+        "pours_decoded": pours_decoded,
         "cutouts": len(cutouts_abs),
         "stray_pads": stray_pads,
         "missing_footprints": missing_fps,
@@ -852,6 +1060,7 @@ def build(src: str | Path, *, footprints_dir: str | Path | None = None, pcb_inde
             text = zf.read(epru_entries[0]).decode("utf-8", errors="replace")
         docs = split_multi_doc_stream(text)
         fps: dict[str, dict] = {}
+        devs: dict[str, dict] = {}
         pcbs: list[dict] = []
         for d in docs:
             dt = d["head"].get("docType")
@@ -864,11 +1073,24 @@ def build(src: str | Path, *, footprints_dir: str | Path | None = None, pcb_inde
                         break
                 if uuid:
                     fps[uuid] = {"title": title, "records": d["records"]}
+            elif dt == "DEVICE":
+                uuid = str(d["head"].get("uuid") or "")
+                title = ""
+                fp_ref = ""
+                for h, b in d["records"]:
+                    if h.get("type") == "META":
+                        title = str(b.get("title") or "")
+                        attrs = b.get("attributes") or {}
+                        if isinstance(attrs, dict):
+                            fp_ref = str(attrs.get("Footprint") or "")
+                        break
+                if uuid:
+                    devs[uuid] = {"title": title, "footprint": fp_ref}
             elif dt == "PCB":
                 pcbs.append(d)
         if not pcbs:
             raise ValueError(f"No PCB document found inside {p}")
-        return build_from_records(pcbs[pcb_index]["records"], fps, source=str(p))
+        return build_from_records(pcbs[pcb_index]["records"], fps, devices=devs, source=str(p))
 
     if p.is_dir():
         # .eprj3 folder project
@@ -888,8 +1110,24 @@ def build(src: str | Path, *, footprints_dir: str | Path | None = None, pcb_inde
                     title = str(b["title"])
             fps[uuid] = {"title": title, "records": recs}
             fps[fpf.stem] = fps[uuid]
+        devs: dict[str, dict] = {}
+        for df in sorted(list(p.rglob("*.edev2")) + list(p.rglob("*.edev"))):
+            recs = parse_json_lines_records(df.read_text(encoding="utf-8", errors="replace"))
+            uuid = df.stem
+            title = ""
+            fp_ref = ""
+            for h, b in recs:
+                if h.get("type") == "DOCHEAD" and b.get("uuid"):
+                    uuid = str(b["uuid"])
+                elif h.get("type") == "META":
+                    title = str(b.get("title") or "")
+                    attrs = b.get("attributes") or {}
+                    if isinstance(attrs, dict):
+                        fp_ref = str(attrs.get("Footprint") or "")
+            devs[uuid] = {"title": title, "footprint": fp_ref}
+            devs[df.stem] = devs[uuid]
         pcb_recs = parse_json_lines_records(pcb_files[pcb_index].read_text(encoding="utf-8", errors="replace"))
-        return build_from_records(pcb_recs, fps, source=str(pcb_files[pcb_index]))
+        return build_from_records(pcb_recs, fps, devices=devs, source=str(pcb_files[pcb_index]))
 
     # Standalone .epcb / .epcb2 file
     fps = {}

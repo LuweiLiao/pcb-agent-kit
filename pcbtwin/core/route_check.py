@@ -92,23 +92,136 @@ def effective_pads(board, placements=None):
     return pads_of
 
 
+def _ring_abs_area(ring):
+    acc = 0.0
+    n = len(ring)
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        acc += x1 * y2 - x2 * y1
+    return abs(acc) * 0.5
+
+
+def _build_region_poly(outer, holes=None):
+    """Build a valid Shapely polygon for a copper region, subtracting valid holes."""
+    from shapely.geometry import Polygon
+
+    outer_pts = [(float(p[0]), float(p[1])) for p in outer]
+    if len(outer_pts) < 3:
+        return None
+    valid_holes = []
+    if holes and isinstance(holes, (list, tuple)):
+        for h in holes:
+            if not isinstance(h, (list, tuple)) or len(h) < 3:
+                continue
+            hp = [(float(p[0]), float(p[1])) for p in h]
+            if _ring_abs_area(hp) > 1e-9:
+                valid_holes.append(hp)
+    try:
+        poly = Polygon(outer_pts, valid_holes or None).buffer(0)
+    except Exception:
+        poly = Polygon(outer_pts).buffer(0)
+        for hp in valid_holes:
+            try:
+                sub = Polygon(hp).buffer(0)
+                if not sub.is_empty:
+                    poly = poly.difference(sub)
+            except Exception:
+                continue
+        poly = poly.buffer(0)
+    return None if poly.is_empty else poly
+
+
+def _pad_geom(p):
+    """Return a Shapely geometry matching `_in_pad` (circle or rotated rectangle)."""
+    from shapely.affinity import rotate
+    from shapely.geometry import Point, box
+
+    ax, ay = float(p['ax']), float(p['ay'])
+    w = max(float(p.get('w', 0.0)), 1e-4)
+    h = max(float(p.get('h', w)), 1e-4)
+    if p.get('shape') == 'circle':
+        return Point(ax, ay).buffer(w / 2.0, quad_segs=16)
+    g = box(ax - w / 2.0, ay - h / 2.0, ax + w / 2.0, ay + h / 2.0)
+    arot = float(p.get('arot', 0.0)) % 360.0
+    if abs(arot) > 1e-6:
+        g = rotate(g, arot, origin=(ax, ay))
+    return g
+
+
+def _bboxes_within(b1, b2, tol):
+    return not (
+        b1[2] + tol < b2[0]
+        or b2[2] + tol < b1[0]
+        or b1[3] + tol < b2[1]
+        or b2[3] + tol < b1[1]
+    )
+
+
+def copper_regions(board, design):
+    """Return hole-aware solid copper polygons per net: `{net: [(layer, Polygon)]}`.
+
+    Handles `board['regions']` and `design['regions']` symmetrically (including `GND`
+    when explicit `GND` regions exist) while honoring `replace_nets` and `drop_ad`.
+    """
+    skip = set((design or {}).get('replace_nets', []))
+    drop = (design or {}).get('drop_ad', {})
+    dr = set(drop.get('regions', []))
+    regs_by_net = {}
+
+    for i, reg in enumerate(board.get('regions', [])):
+        if i in dr:
+            continue
+        if isinstance(reg, dict):
+            lay = str(reg.get('layer') or '')
+            net = str(reg.get('net') or '')
+            pts = reg.get('pts') or []
+            holes = reg.get('holes') or []
+        elif len(reg) >= 3:
+            lay = str(reg[0] or '')
+            net = str(reg[1] or '')
+            pts = reg[2] or []
+            holes = reg[3] if len(reg) >= 4 else []
+        else:
+            continue
+        if not net or not lay or net in skip or len(pts) < 3:
+            continue
+        poly = _build_region_poly(pts, holes)
+        if poly is not None:
+            regs_by_net.setdefault(net, []).append((lay, poly))
+
+    for reg in (design or {}).get('regions', []):
+        if isinstance(reg, dict):
+            lay = str(reg.get('layer') or '')
+            net = str(reg.get('net') or '')
+            pts = reg.get('pts') or []
+            holes = reg.get('holes') or []
+        elif len(reg) >= 3:
+            lay = str(reg[0] or '')
+            net = str(reg[1] or '')
+            pts = reg[2] or []
+            holes = reg[3] if len(reg) >= 4 else []
+        else:
+            continue
+        if not net or not lay or len(pts) < 3:
+            continue
+        poly = _build_region_poly(pts, holes)
+        if poly is not None:
+            regs_by_net.setdefault(net, []).append((lay, poly))
+
+    return regs_by_net
+
+
 def copper(board, design):
-    '''按网分好的段和孔：segs[net] = [(层, a, b, w)]，vias[net] = [(x, y, d)]。'''
+    '''按网分好的段和孔：segs[net] = [(层, a, b, w)]，vias[net] = [(x, y, d)]。
+
+    实心铜区（含孔洞与 GND 铜区）通过 `copper_regions(board, design)` 以真实多边形
+    参与连通性判断，不再退化为外边界 + 质心辐条（避免跨孔洞误连与内部焊盘漏连）。
+    '''
     segs, vias = {}, {}
     skip = set((design or {}).get('replace_nets', []))   # 方案里重画的网：不计 AD 现有的铜
     drop = (design or {}).get('drop_ad', {})               # 只拆 AD 原有的部分对象（按 board.json 下标）
     dt, da, dv = set(drop.get('tracks', [])), set(drop.get('arcs', [])), set(drop.get('vias', []))
-    dr = set(drop.get('regions', []))
-    for i, reg in enumerate(board.get('regions', [])):
-        lay, net, pts = reg[0], reg[1], reg[2]
-        if not net or net == 'GND' or net in skip or i in dr or len(pts) < 3:
-            continue
-        ring = list(pts) + [pts[0]]
-        for p0, p1 in zip(ring, ring[1:]):
-            segs.setdefault(net, []).append((lay, tuple(p0), tuple(p1), 0.10))
-        cx = sum(q[0] for q in pts) / len(pts); cy = sum(q[1] for q in pts) / len(pts)
-        for p0 in pts:
-            segs.setdefault(net, []).append((lay, (cx, cy), tuple(p0), 0.10))
     for i, t in enumerate(board.get('tracks', [])):
         if t[1] not in skip and i not in dt:
             segs.setdefault(t[1], []).append((t[0], (t[2], t[3]), (t[4], t[5]), t[6]))
@@ -125,18 +238,6 @@ def copper(board, design):
     for a in (design or {}).get('arcs', []):
         for net, lay, p0, p1, w in _arc_segments(a):
             segs.setdefault(net, []).append((lay, p0, p1, w))
-    for reg in (design or {}).get('regions', []):
-        pts = reg['pts'] if isinstance(reg, dict) else reg[2]
-        lay = reg['layer'] if isinstance(reg, dict) else reg[0]
-        net = reg['net'] if isinstance(reg, dict) else reg[1]
-        if len(pts) >= 3 and net:
-            ring = list(pts) + [pts[0]]
-            for p0, p1 in zip(ring, ring[1:]):
-                segs.setdefault(net, []).append((lay, tuple(p0), tuple(p1), 0.10))
-            cx = sum(p[0] for p in pts) / len(pts)
-            cy = sum(p[1] for p in pts) / len(pts)
-            for p0 in pts:
-                segs.setdefault(net, []).append((lay, (cx, cy), tuple(p0), 0.10))
     for v in (design or {}).get('vias', []):
         vias.setdefault(v['net'], []).append((v['x'], v['y'], v['d']))
     return segs, vias
@@ -148,10 +249,11 @@ def _seg_hits_pad(p, a, b, tol):
     return any(_in_pad(p, (a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n), tol) for k in range(n + 1))
 
 
-def net_rats(pads, S, V):
+def net_rats(pads, S, V, regions=None):
     '''一根网：返回 (块数, 剩余飞线 [(a, b)])。'''
-    nP, nS = len(pads), len(S)
-    par = list(range(nP + nS + len(V)))
+    R = regions or []
+    nP, nS, nV, nR = len(pads), len(S), len(V), len(R)
+    par = list(range(nP + nS + nV + nR))
 
     def f(i):
         while par[i] != i:
@@ -179,6 +281,43 @@ def net_rats(pads, S, V):
         for i, p in enumerate(pads):
             if _in_pad(p, (x, y), d / 2):
                 u(nP + nS + k, i)
+    if nR:
+        from shapely.geometry import LineString, Point
+
+        reg_tol = 1e-3
+        r_bounds = [poly.bounds for _, poly in R]
+        pad_geoms = [_pad_geom(p) for p in pads]
+        pad_bounds = [g.bounds for g in pad_geoms]
+        seg_geoms = [LineString([a, b]) for _, a, b, _ in S]
+        seg_bounds = [g.bounds for g in seg_geoms]
+        via_pts = [Point(x, y) for x, y, _ in V]
+
+        for r_idx, (r_lay, r_poly) in enumerate(R):
+            r_node = nP + nS + nV + r_idx
+            rb = r_bounds[r_idx]
+            for i, p in enumerate(pads):
+                if r_lay in p['layers'] and _bboxes_within(rb, pad_bounds[i], reg_tol):
+                    if r_poly.distance(pad_geoms[i]) <= reg_tol:
+                        u(r_node, i)
+            for k, (x, y, d) in enumerate(V):
+                vr = d / 2.0 + reg_tol
+                if _bboxes_within(rb, (x, y, x, y), vr):
+                    if r_poly.distance(via_pts[k]) <= vr:
+                        u(r_node, nP + nS + k)
+            for j, (L, _, _, w) in enumerate(S):
+                if L != r_lay:
+                    continue
+                sw = w / 2.0 + reg_tol
+                if _bboxes_within(rb, seg_bounds[j], sw):
+                    if r_poly.distance(seg_geoms[j]) <= sw:
+                        u(r_node, nP + j)
+            for r2 in range(r_idx + 1, nR):
+                r2_lay, r2_poly = R[r2]
+                if r2_lay != r_lay:
+                    continue
+                if _bboxes_within(rb, r_bounds[r2], reg_tol):
+                    if r_poly.distance(r2_poly) <= reg_tol:
+                        u(r_node, nP + nS + nV + r2)
     g = [f(i) for i in range(nP)]
     groups = len(set(g))
     if groups <= 1:
@@ -208,6 +347,7 @@ def check(board, design, placements=None, *, with_clearance=False, min_clearance
     '''前端 /design/check 的格式：summary + items + rats；另加 net_map（每网状态，网络树用）和 rats_gnd。'''
     t0 = time.time()
     segs, vias = copper(board, design)
+    regs_by_net = copper_regions(board, design)
     pads_of = effective_pads(board, placements)
     rats, rats_gnd, state = [], [], {}
     sig_mm = pwr_mm = 0.0
@@ -215,7 +355,7 @@ def check(board, design, placements=None, *, with_clearance=False, min_clearance
         if len(ps) < 2:
             state[n] = 'single'
             continue
-        groups, rs = net_rats(ps, segs.get(n, []), vias.get(n, []))
+        groups, rs = net_rats(ps, segs.get(n, []), vias.get(n, []), regions=regs_by_net.get(n))
         state[n] = 'done' if groups == 1 else ('part' if groups < len(ps) else 'none')
         for a, b in rs:
             item = [n, [round(a[0], 4), round(a[1], 4)], [round(b[0], 4), round(b[1], 4)]]
