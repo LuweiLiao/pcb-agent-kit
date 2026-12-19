@@ -514,9 +514,89 @@ def patch_epcb_file(
 
 
 def build_invoke_writeback_js(plan: dict) -> str:
-    """Generate a self-contained async JS body for `lceda-pro invoke --session <id>` batch writeback."""
+    """Generate a self-contained async JS body for `lceda-pro invoke --session <id>` batch writeback.
+
+    Executes planned multiset deletions (`del_tracks`, `del_arcs`, `del_vias`, `del_regions`)
+    before creating new copper primitives so re-routed cloud/live nets do not leave duplicate
+    stale copper behind.
+    """
+    ox_mil, oy_mil = (
+        float((plan.get("origin_mil") or [0.0, 0.0])[0]),
+        float((plan.get("origin_mil") or [0.0, 0.0])[1]),
+    )
+
+    def to_mx(x_mm: float) -> float:
+        return _r4(ox_mil + float(x_mm) / MIL)
+
+    def to_my(y_mm: float) -> float:
+        return _r4(oy_mil + float(y_mm) / MIL)
+
+    def to_mw(w_mm: float) -> float:
+        return _r4(float(w_mm) / MIL)
+
+    del_lines = [
+        {
+            "layer": str(m["layer"]),
+            "layerId": m.get("layerId"),
+            "net": str(m.get("net") or ""),
+            "startX": to_mx(m["x1"]),
+            "startY": to_my(m["y1"]),
+            "endX": to_mx(m["x2"]),
+            "endY": to_my(m["y2"]),
+            "width": to_mw(m["w"]),
+        }
+        for m in (plan.get("del_tracks") or [])
+    ]
+    del_arcs = []
+    for m in plan.get("del_arcs") or []:
+        for sx, sy, ex, ey, ang in center_arc_to_endpoints(m["cx"], m["cy"], m["r"], m["sa"], m["ea"]):
+            del_arcs.append(
+                {
+                    "layer": str(m["layer"]),
+                    "layerId": m.get("layerId"),
+                    "net": str(m.get("net") or ""),
+                    "startX": to_mx(sx),
+                    "startY": to_my(sy),
+                    "endX": to_mx(ex),
+                    "endY": to_my(ey),
+                    "angle": _r4(ang),
+                    "width": to_mw(m["w"]),
+                }
+            )
+    del_vias = [
+        {
+            "net": str(m.get("net") or ""),
+            "centerX": to_mx(m["x"]),
+            "centerY": to_my(m["y"]),
+            "viaDiameter": to_mw(m["d"]),
+            "holeDiameter": to_mw(m["h"]),
+        }
+        for m in (plan.get("del_vias") or [])
+    ]
+    del_fills = []
+    for m in plan.get("del_regions") or []:
+        pts_mm = m.get("pts") or []
+        if len(pts_mm) >= 3:
+            xs = [to_mx(pt[0]) for pt in pts_mm]
+            ys = [to_my(pt[1]) for pt in pts_mm]
+            del_fills.append(
+                {
+                    "layer": str(m["layer"]),
+                    "layerId": m.get("layerId"),
+                    "net": str(m.get("net") or ""),
+                    "minX": min(xs),
+                    "minY": min(ys),
+                    "maxX": max(xs),
+                    "maxY": max(ys),
+                }
+            )
+
     payload = json.dumps(
         {
+            "del_lines": del_lines,
+            "del_arcs": del_arcs,
+            "del_vias": del_vias,
+            "del_fills": del_fills,
             "add_lines": plan.get("add_lines", []),
             "add_arcs": plan.get("add_arcs", []),
             "add_vias": plan.get("add_vias", []),
@@ -525,7 +605,163 @@ def build_invoke_writeback_js(plan: dict) -> str:
         ensure_ascii=False,
     )
     return f"""const PLAN = {payload};
-const created = {{ lines: 0, arcs: 0, vias: 0, fills: 0, errors: [] }};
+const deleted = {{ lines: 0, arcs: 0, vias: 0, fills: 0 }};
+const created = {{ lines: 0, arcs: 0, vias: 0, fills: 0, deleted, errors: [] }};
+const TOL_MIL = 0.4;
+
+const layerNameToId = {{ TOP: 1, BOT: 2 }};
+if ((PLAN.del_lines.length || PLAN.del_arcs.length || PLAN.del_fills.length) && eda.pcb_Layer?.getAllLayers) {{
+  try {{
+    const allL = await eda.pcb_Layer.getAllLayers();
+    const inners = allL
+      .filter(L => (L.layerStatus ?? 1) && Number(L.id) >= 15 && Number(L.id) <= 46)
+      .map(L => Number(L.id))
+      .sort((a, b) => a - b);
+    inners.forEach((lid, idx) => {{ layerNameToId['L' + (idx + 2)] = lid; }});
+  }} catch (_) {{}}
+}}
+const resolveLayerId = (item) => Number(item.layerId || layerNameToId[item.layer] || 0);
+const near = (a, b, tol = TOL_MIL) => Math.abs(Number(a) - Number(b)) <= tol;
+
+if (PLAN.del_lines.length && eda.pcb_PrimitiveLine?.getAll && eda.pcb_PrimitiveLine?.delete) {{
+  try {{
+    const liveLines = await eda.pcb_PrimitiveLine.getAll();
+    const used = new Uint8Array(PLAN.del_lines.length);
+    const ids = [];
+    for (const l of liveLines) {{
+      const lid = Number(l.getState_Layer());
+      const net = String(l.getState_Net() || '');
+      const x1 = l.getState_StartX(), y1 = l.getState_StartY();
+      const x2 = l.getState_EndX(), y2 = l.getState_EndY();
+      const w = l.getState_LineWidth();
+      for (let i = 0; i < PLAN.del_lines.length; i++) {{
+        if (used[i]) continue;
+        const d = PLAN.del_lines[i];
+        if (resolveLayerId(d) !== lid || d.net !== net || !near(d.width, w)) continue;
+        const fwd = near(d.startX, x1) && near(d.startY, y1) && near(d.endX, x2) && near(d.endY, y2);
+        const rev = near(d.startX, x2) && near(d.startY, y2) && near(d.endX, x1) && near(d.endY, y1);
+        if (fwd || rev) {{
+          used[i] = 1;
+          ids.push(l.getState_PrimitiveId());
+          break;
+        }}
+      }}
+    }}
+    if (ids.length) {{
+      await eda.pcb_PrimitiveLine.delete(ids);
+      deleted.lines = ids.length;
+    }}
+  }} catch (err) {{
+    created.errors.push({{ kind: 'del_lines', error: String(err) }});
+  }}
+}}
+
+if (PLAN.del_arcs.length && eda.pcb_PrimitiveArc?.getAll && eda.pcb_PrimitiveArc?.delete) {{
+  try {{
+    const liveArcs = await eda.pcb_PrimitiveArc.getAll();
+    const used = new Uint8Array(PLAN.del_arcs.length);
+    const ids = [];
+    for (const a of liveArcs) {{
+      const lid = Number(a.getState_Layer());
+      const net = String(a.getState_Net() || '');
+      const x1 = a.getState_StartX(), y1 = a.getState_StartY();
+      const x2 = a.getState_EndX(), y2 = a.getState_EndY();
+      const ang = a.getState_ArcAngle(), w = a.getState_LineWidth();
+      for (let i = 0; i < PLAN.del_arcs.length; i++) {{
+        if (used[i]) continue;
+        const d = PLAN.del_arcs[i];
+        if (resolveLayerId(d) !== lid || d.net !== net || !near(d.width, w)) continue;
+        const fwd = near(d.startX, x1) && near(d.startY, y1) && near(d.endX, x2) && near(d.endY, y2) && near(d.angle, ang, 1.0);
+        const rev = near(d.startX, x2) && near(d.startY, y2) && near(d.endX, x1) && near(d.endY, y1) && near(-d.angle, ang, 1.0);
+        if (fwd || rev) {{
+          used[i] = 1;
+          ids.push(a.getState_PrimitiveId());
+          break;
+        }}
+      }}
+    }}
+    if (ids.length) {{
+      await eda.pcb_PrimitiveArc.delete(ids);
+      deleted.arcs = ids.length;
+    }}
+  }} catch (err) {{
+    created.errors.push({{ kind: 'del_arcs', error: String(err) }});
+  }}
+}}
+
+if (PLAN.del_vias.length && eda.pcb_PrimitiveVia?.getAll && eda.pcb_PrimitiveVia?.delete) {{
+  try {{
+    const liveVias = await eda.pcb_PrimitiveVia.getAll();
+    const used = new Uint8Array(PLAN.del_vias.length);
+    const ids = [];
+    for (const v of liveVias) {{
+      const net = String(v.getState_Net() || '');
+      const cx = v.getState_X(), cy = v.getState_Y();
+      const vd = v.getState_Diameter(), hd = v.getState_HoleDiameter();
+      for (let i = 0; i < PLAN.del_vias.length; i++) {{
+        if (used[i]) continue;
+        const d = PLAN.del_vias[i];
+        if (d.net === net && near(d.centerX, cx) && near(d.centerY, cy) && near(d.viaDiameter, vd) && near(d.holeDiameter, hd)) {{
+          used[i] = 1;
+          ids.push(v.getState_PrimitiveId());
+          break;
+        }}
+      }}
+    }}
+    if (ids.length) {{
+      await eda.pcb_PrimitiveVia.delete(ids);
+      deleted.vias = ids.length;
+    }}
+  }} catch (err) {{
+    created.errors.push({{ kind: 'del_vias', error: String(err) }});
+  }}
+}}
+
+if (PLAN.del_fills.length && eda.pcb_PrimitiveFill?.getAll && eda.pcb_PrimitiveFill?.delete) {{
+  try {{
+    const liveFills = await eda.pcb_PrimitiveFill.getAll();
+    const used = new Uint8Array(PLAN.del_fills.length);
+    const ids = [];
+    for (const f of liveFills) {{
+      const lid = Number(f.getState_Layer ? f.getState_Layer() : 0);
+      const net = String(f.getState_Net ? (f.getState_Net() || '') : '');
+      const polyObj = f.getState_ComplexPolygon ? f.getState_ComplexPolygon() : null;
+      const src = polyObj && polyObj.getSource ? polyObj.getSource() : null;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      const walk = (arr) => {{
+        if (!Array.isArray(arr)) return;
+        for (let k = 0; k < arr.length; k++) {{
+          if (Array.isArray(arr[k])) walk(arr[k]);
+          else if (typeof arr[k] === 'number' && typeof arr[k + 1] === 'number') {{
+            const px = arr[k], py = arr[k + 1];
+            if (px < minX) minX = px;
+            if (px > maxX) maxX = px;
+            if (py < minY) minY = py;
+            if (py > maxY) maxY = py;
+            k += 1;
+          }}
+        }}
+      }};
+      walk(src);
+      for (let i = 0; i < PLAN.del_fills.length; i++) {{
+        if (used[i]) continue;
+        const d = PLAN.del_fills[i];
+        if (resolveLayerId(d) !== lid || d.net !== net) continue;
+        if (Number.isFinite(minX) && near(d.minX, minX, 0.8) && near(d.minY, minY, 0.8) && near(d.maxX, maxX, 0.8) && near(d.maxY, maxY, 0.8)) {{
+          used[i] = 1;
+          ids.push(f.getState_PrimitiveId());
+          break;
+        }}
+      }}
+    }}
+    if (ids.length) {{
+      await eda.pcb_PrimitiveFill.delete(ids);
+      deleted.fills = ids.length;
+    }}
+  }} catch (err) {{
+    created.errors.push({{ kind: 'del_fills', error: String(err) }});
+  }}
+}}
 
 for (const t of PLAN.add_lines) {{
   try {{
@@ -577,37 +813,88 @@ return created;
 
 
 def build_readback_js() -> str:
-    """Generate an async JS body for `lceda-pro invoke --session <id>` that dumps a live PCB snapshot."""
+    """Generate an async JS body for `lceda-pro invoke --session <id>` that dumps a live PCB snapshot.
+
+    Compatible with EasyEDA Pro / JLCEDA Pro V4.1.128+ (`getState_Pad()`, `getState_Hole()`,
+    `getState_Footprint()`, `getState_ManufacturerId()`, `getState_SupplierId()`, `getState_AddIntoBom()`)
+    with fallbacks for legacy getters.
+    """
     return """const layers = (await eda.pcb_Layer.getAllLayers()).map(L => ({
   id: L.id, name: L.name, layerStatus: L.layerStatus
 }));
+const parsePadGeom = (p) => {
+  let shape = 'rect', w = 0, h = 0;
+  if (p.getState_Pad) {
+    const ps = p.getState_Pad();
+    if (Array.isArray(ps) && ps.length >= 2) {
+      const kind = String(ps[0] || '').toUpperCase();
+      w = Number(ps[1]) || 0;
+      h = Number(ps.length >= 3 && typeof ps[2] === 'number' ? ps[2] : ps[1]) || w;
+      if (kind === 'ELLIPSE' || kind === 'ROUND' || kind === 'CIRCLE') {
+        shape = Math.abs(w - h) <= 1e-4 ? 'round' : 'oval';
+      } else if (kind === 'OVAL') {
+        shape = 'oval';
+      } else if (kind === 'POLYGON') {
+        shape = 'polygon';
+      }
+    } else if (ps && typeof ps === 'object') {
+      w = Number(ps.width ?? ps.w ?? 0) || 0;
+      h = Number(ps.height ?? ps.h ?? w) || w;
+    }
+  }
+  if (w <= 0 && p.getState_Width) w = Number(p.getState_Width()) || 0;
+  if (h <= 0 && p.getState_Height) h = Number(p.getState_Height()) || w;
+  let hole = 0;
+  if (p.getState_Hole) {
+    const hs = p.getState_Hole();
+    if (Array.isArray(hs) && hs.length >= 2) {
+      hole = Number(hs[1]) || 0;
+    } else if (hs && typeof hs === 'object') {
+      hole = Number(hs.diameter ?? hs.width ?? hs.holeDiameter ?? 0) || 0;
+    }
+  }
+  if (hole <= 0 && p.getState_HoleDiameter) hole = Number(p.getState_HoleDiameter()) || 0;
+  return { shape, w, h, hole };
+};
 const rawComps = await eda.pcb_PrimitiveComponent.getAll();
 const components = [];
 for (const c of rawComps) {
   const cid = c.getState_PrimitiveId();
   const pins = await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(cid) || [];
+  let fpName = c.getState_FootprintName ? (c.getState_FootprintName() || '') : '';
+  if (!fpName && c.getState_Footprint) {
+    const fpObj = c.getState_Footprint();
+    fpName = (fpObj && (fpObj.title || fpObj.name || fpObj.uuid)) ? String(fpObj.title || fpObj.name || fpObj.uuid) : '';
+  }
+  const addBom = c.getState_AddIntoBom ? c.getState_AddIntoBom() : true;
   components.push({
     id: cid,
     designator: c.getState_Designator(),
-    footprint: c.getState_FootprintName ? c.getState_FootprintName() : '',
-    comment: c.getState_Name ? c.getState_Name() : '',
+    footprint: fpName,
+    comment: c.getState_Name ? (c.getState_Name() || '') : '',
+    mpn: c.getState_ManufacturerId ? (c.getState_ManufacturerId() || '') : '',
+    part_code: c.getState_SupplierId ? (c.getState_SupplierId() || '') : '',
+    dnp: addBom === false || String(addBom).toLowerCase() === 'no',
     layer: c.getState_Layer(),
     x: c.getState_X(),
     y: c.getState_Y(),
     rotation: c.getState_Rotation(),
     locked: Boolean(c.getState_PrimitiveLock && c.getState_PrimitiveLock()),
-    pads: pins.map(p => ({
-      pin: String(p.getState_PadNumber ? p.getState_PadNumber() : ''),
-      net: String(p.getState_Net ? (p.getState_Net() || '') : ''),
-      layer: p.getState_Layer(),
-      x: p.getState_X(),
-      y: p.getState_Y(),
-      rotation: p.getState_Rotation ? p.getState_Rotation() : 0,
-      w: p.getState_Width ? p.getState_Width() : 0,
-      h: p.getState_Height ? p.getState_Height() : 0,
-      hole: p.getState_HoleDiameter ? p.getState_HoleDiameter() : 0,
-      shape: 'rect'
-    }))
+    pads: pins.map(p => {
+      const pg = parsePadGeom(p);
+      return {
+        pin: String(p.getState_PadNumber ? p.getState_PadNumber() : ''),
+        net: String(p.getState_Net ? (p.getState_Net() || '') : ''),
+        layer: p.getState_Layer(),
+        x: p.getState_X(),
+        y: p.getState_Y(),
+        rotation: p.getState_Rotation ? p.getState_Rotation() : 0,
+        w: pg.w,
+        h: pg.h,
+        hole: pg.hole,
+        shape: pg.shape
+      };
+    })
   });
 }
 const lines = (await eda.pcb_PrimitiveLine.getAll()).map(l => ({

@@ -553,11 +553,33 @@ def _detect_pour_scale_mm(pour_body: dict, poured_body: dict) -> float:
     return 10.0 * MIL
 
 
+def _extract_sch_attrs_by_ref(sch_doc_records_list: list[list[tuple[dict, dict]]]) -> dict[str, dict[str, str]]:
+    """Index schematic per-component ``ATTR`` records by ``Designator`` across all ``SCH_PAGE`` docs."""
+    by_ref: dict[str, dict[str, str]] = {}
+    for recs in sch_doc_records_list:
+        by_pid: dict[str, dict[str, str]] = {}
+        for h, b in recs:
+            if h.get("type") == "ATTR":
+                pid = str(b.get("parentId") or "")
+                k = str(b.get("key") or "").strip()
+                if pid and k:
+                    by_pid.setdefault(pid, {})[k] = str(b.get("value") or "")
+        for attrs in by_pid.values():
+            ref = (attrs.get("Designator") or "").strip()
+            if ref:
+                dst = by_ref.setdefault(ref, {})
+                for k, v in attrs.items():
+                    if v != "" or k not in dst:
+                        dst[k] = v
+    return by_ref
+
+
 def build_from_records(
     pcb_records: list[tuple[dict, dict]],
     footprints: dict[str, dict],
     *,
     devices: dict[str, dict] | None = None,
+    sch_attrs_by_ref: dict[str, dict[str, str]] | None = None,
     source: str = "",
 ) -> dict:
     """Build canonical pcbtwin `board.json` from parsed EasyEDA PCB records & footprint map."""
@@ -655,10 +677,53 @@ def build_from_records(
             if fp_doc is None and dev_title:
                 fp_doc = footprints.get(dev_title) or fps_by_title.get(dev_title)
         pkg = ca.get("FootprintName") or (fp_doc.get("title") if fp_doc else fpu) or ""
+        sa = (sch_attrs_by_ref or {}).get(ref, {})
+        dev_meta_obj = (devices or {}).get(dev_id, {}) if dev_id else {}
+        da = dev_meta_obj.get("attributes") if isinstance(dev_meta_obj.get("attributes"), dict) else {}
 
-        comp_entry = {
+        def _pick_attr(*keys: str) -> str:
+            for src_map in (ca, sa, da):
+                if not src_map:
+                    continue
+                for k in keys:
+                    val = str(src_map.get(k) or "").strip()
+                    if val and val.upper() not in {"NONE", "NULL", "N/A", "-"}:
+                        return val
+            return ""
+
+        mpn_val = _pick_attr("Manufacturer Part", "ManufacturerId", "MPN")
+        bom_flag = _pick_attr("Add into BOM", "BOM").lower()
+        is_dnp = bom_flag in {"no", "false", "0"}
+        # In EasyEDA Pro, fitted & DNP instances often share one library DEVICE whose META carries
+        # Supplier Part, while per-instance SCH_PAGE `Add into BOM = no` suppresses BOM/CPL export.
+        # Only retain part_code on a DNP instance if PCB-level ATTR explicitly set an active code.
+        if is_dnp:
+            part_code_val = ""
+            for k in ("Supplier Part", "LCSC Part Name", "LCSC_Ref", "LCSC"):
+                val = str(ca.get(k) or "").strip()
+                if val and val.upper() not in {"NONE", "NULL", "N/A", "-", "DNP"}:
+                    part_code_val = val
+                    break
+        else:
+            part_code_val = _pick_attr("Supplier Part", "LCSC Part Name", "LCSC_Ref", "LCSC")
+        merged_params: dict[str, str] = {}
+        for src_map in (da, sa, ca):
+            if src_map:
+                for pk, pv in src_map.items():
+                    sval = str(pv).strip()
+                    if sval:
+                        merged_params[str(pk)] = sval
+        if is_dnp and not part_code_val:
+            for k_rm in ("Supplier Part", "LCSC Part Name", "LCSC_Ref", "LCSC"):
+                merged_params.pop(k_rm, None)
+
+        comp_entry: dict[str, Any] = {
             "pkg": pkg,
-            "comment": ca.get("Value") or ca.get("Name") or "",
+            "comment": ca.get("Value") or ca.get("Name") or _pick_attr("Value", "Name") or "",
+            "mpn": mpn_val,
+            "part_code": part_code_val,
+            "dnp": is_dnp,
+            "params": merged_params,
             "side": "BOT" if mir else "TOP",
             "x": _r4(cx_mm),
             "y": _r4(cy_mm),
@@ -840,6 +905,7 @@ def build_from_records(
         comps["_FREE_PADS"] = {
             "pkg": "FREE_PADS",
             "comment": "",
+            "mechanical": True,
             "side": "TOP",
             "x": 0.0,
             "y": 0.0,
@@ -997,7 +1063,9 @@ def build_from_records(
         "missing_footprints": missing_fps,
     }
 
-    return {
+    from pcbtwin.checks.stackup import parse_easyeda_pcb_records_stackup
+
+    board_out: dict[str, Any] = {
         "source": os.path.abspath(source).replace("\\", "/") if source else "",
         "eda": "easyeda-pro",
         "units": "mm",
@@ -1019,6 +1087,10 @@ def build_from_records(
         "compregions": [],
         "stats": stats,
     }
+    parsed_stackup = parse_easyeda_pcb_records_stackup(pcb_records, source=board_out["source"])
+    if parsed_stackup is not None:
+        board_out["stackup"] = parsed_stackup
+    return board_out
 
 
 def build_from_live_snapshot(snap: dict, *, source: str = "easyeda-live") -> dict:
@@ -1098,6 +1170,9 @@ def build_from_live_snapshot(snap: dict, *, source: str = "easyeda-live") -> dic
         comps[ref] = {
             "pkg": str(c.get("footprint", "")),
             "comment": str(c.get("comment", "")),
+            "mpn": str(c.get("mpn", "")),
+            "part_code": str(c.get("part_code", "")),
+            "dnp": bool(c.get("dnp", False)),
             "side": "BOT" if mir else "TOP",
             "x": _r4(cx_mm),
             "y": _r4(cy_mm),
@@ -1213,6 +1288,7 @@ def build(src: str | Path, *, footprints_dir: str | Path | None = None, pcb_inde
         docs = split_multi_doc_stream(text)
         fps: dict[str, dict] = {}
         devs: dict[str, dict] = {}
+        sch_pages: list[list[tuple[dict, dict]]] = []
         pcbs: list[dict] = []
         for d in docs:
             dt = d["head"].get("docType")
@@ -1229,20 +1305,31 @@ def build(src: str | Path, *, footprints_dir: str | Path | None = None, pcb_inde
                 uuid = str(d["head"].get("uuid") or "")
                 title = ""
                 fp_ref = ""
+                dev_attrs: dict[str, Any] = {}
                 for h, b in d["records"]:
                     if h.get("type") == "META":
                         title = str(b.get("title") or "")
                         attrs = b.get("attributes") or {}
                         if isinstance(attrs, dict):
+                            dev_attrs = dict(attrs)
                             fp_ref = str(attrs.get("Footprint") or "")
                         break
                 if uuid:
-                    devs[uuid] = {"title": title, "footprint": fp_ref}
+                    devs[uuid] = {"title": title, "footprint": fp_ref, "attributes": dev_attrs}
+            elif dt in {"SCH_PAGE", "SCHEMATIC_PAGE"}:
+                sch_pages.append(d["records"])
             elif dt == "PCB":
                 pcbs.append(d)
         if not pcbs:
             raise ValueError(f"No PCB document found inside {p}")
-        return build_from_records(pcbs[pcb_index]["records"], fps, devices=devs, source=str(p))
+        sch_attrs = _extract_sch_attrs_by_ref(sch_pages)
+        return build_from_records(
+            pcbs[pcb_index]["records"],
+            fps,
+            devices=devs,
+            sch_attrs_by_ref=sch_attrs,
+            source=str(p),
+        )
 
     if p.is_dir():
         # .eprj3 folder project
@@ -1268,6 +1355,7 @@ def build(src: str | Path, *, footprints_dir: str | Path | None = None, pcb_inde
             uuid = df.stem
             title = ""
             fp_ref = ""
+            dev_attrs = {}
             for h, b in recs:
                 if h.get("type") == "DOCHEAD" and b.get("uuid"):
                     uuid = str(b["uuid"])
@@ -1275,11 +1363,23 @@ def build(src: str | Path, *, footprints_dir: str | Path | None = None, pcb_inde
                     title = str(b.get("title") or "")
                     attrs = b.get("attributes") or {}
                     if isinstance(attrs, dict):
+                        dev_attrs = dict(attrs)
                         fp_ref = str(attrs.get("Footprint") or "")
-            devs[uuid] = {"title": title, "footprint": fp_ref}
+            devs[uuid] = {"title": title, "footprint": fp_ref, "attributes": dev_attrs}
             devs[df.stem] = devs[uuid]
+        sch_pages = [
+            parse_json_lines_records(sf.read_text(encoding="utf-8", errors="replace"))
+            for sf in sorted(list(p.rglob("*.esch2")) + list(p.rglob("*.esch")))
+        ]
+        sch_attrs = _extract_sch_attrs_by_ref(sch_pages)
         pcb_recs = parse_json_lines_records(pcb_files[pcb_index].read_text(encoding="utf-8", errors="replace"))
-        return build_from_records(pcb_recs, fps, devices=devs, source=str(pcb_files[pcb_index]))
+        return build_from_records(
+            pcb_recs,
+            fps,
+            devices=devs,
+            sch_attrs_by_ref=sch_attrs,
+            source=str(pcb_files[pcb_index]),
+        )
 
     # Standalone .epcb / .epcb2 file
     fps = {}

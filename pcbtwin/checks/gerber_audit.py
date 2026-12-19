@@ -25,7 +25,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
-from shapely.geometry import Point, Polygon
+from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
 
@@ -75,14 +75,13 @@ def gerber_file_to_geometry(gerber_path: str | Path, *, max_error_mm: float = 0.
             _flush()
         batch_dark = dark
         for prim in obj.to_primitives("mm"):
-            if getattr(prim, "is_zero_size", False):
+            is_zero = getattr(prim, "is_zero_size", False)
+            if is_zero() if callable(is_zero) else bool(is_zero):
                 continue
             geom = None
             if isinstance(prim, Circle):
                 geom = Point(float(prim.x), float(prim.y)).buffer(float(prim.r), quad_segs=16)
             elif isinstance(prim, Line):
-                from shapely.geometry import LineString
-
                 geom = LineString(
                     [(float(prim.x1), float(prim.y1)), (float(prim.x2), float(prim.y2))]
                 ).buffer(float(prim.width) * 0.5, cap_style=1, join_style=1, quad_segs=12)
@@ -91,18 +90,43 @@ def gerber_file_to_geometry(gerber_path: str | Path, *, max_error_mm: float = 0.
             if geom is not None and not geom.is_empty:
                 batch.append(geom)
     _flush()
-    if not accum.is_empty and not accum.is_valid:
-        accum = accum.buffer(0)
+    if not accum.is_empty:
+        if not accum.is_valid:
+            accum = accum.buffer(0)
+        # Heal <=1 um numerical seams between touching collinear G36/G37 pour tiles
+        healed = accum.buffer(5e-4, quad_segs=4).buffer(-5e-4, quad_segs=4)
+        if not healed.is_empty:
+            accum = healed if healed.is_valid else healed.buffer(0)
     return accum
 
 
+def _drill_hole_geometry(d: dict[str, Any], extra_radius_mm: float = 0.0, quad_segs: int = 24) -> Any:
+    """Build exact circular or G85 capsule geometry for a drill/slot record."""
+    r = float(d["dia"]) * 0.5 + extra_radius_mm
+    if d.get("slot") and all(k in d for k in ("x1", "y1", "x2", "y2")):
+        return LineString([(float(d["x1"]), float(d["y1"])), (float(d["x2"]), float(d["y2"]))]).buffer(
+            r, cap_style=1, join_style=1, quad_segs=quad_segs
+        )
+    return Point(float(d["x"]), float(d["y"])).buffer(r, quad_segs=quad_segs)
+
+
 def load_excellon_drills(drl_paths: list[str | Path]) -> list[dict[str, Any]]:
-    """Parse one or more Excellon DRL files into a flat list of drill dicts (mm)."""
+    """Parse one or more Excellon DRL files into deduplicated drill/slot dicts (mm).
+
+    Handles both circular point hits and Excellon ``G85`` routed slots (parsed by ``gerbonara``
+    as ``Line(x1, y1, x2, y2)``), and deduplicates identical hits repeated across split files
+    such as ``Drill_PTH_Through.DRL`` + ``Drill_PTH_Through_Via.DRL``.
+    """
     from gerbonara import ExcellonFile
 
+    # Process master drill files before subset *_Via.DRL files so source filenames stay canonical
+    ordered_paths = sorted(
+        (Path(dp) for dp in drl_paths),
+        key=lambda q: ("_VIA" in q.stem.upper(), q.name.upper()),
+    )
     drills: list[dict[str, Any]] = []
-    for dp in drl_paths:
-        p = Path(dp)
+    seen_keys: set[tuple[Any, ...]] = set()
+    for p in ordered_paths:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             ef = ExcellonFile.open(str(p))
@@ -115,15 +139,46 @@ def load_excellon_drills(drl_paths: list[str | Path]) -> list[dict[str, Any]]:
             plated = getattr(ap, "plated", None)
             if plated is None:
                 plated = not fname_npth
-            drills.append(
-                {
-                    "x": round(float(obj.x), 5),
-                    "y": round(float(obj.y), 5),
-                    "dia": round(dia, 5),
-                    "plated": bool(plated),
-                    "file": p.name,
-                }
-            )
+            plated_b = bool(plated)
+            if hasattr(obj, "x1") and hasattr(obj, "y1") and hasattr(obj, "x2") and hasattr(obj, "y2"):
+                x1, y1 = float(obj.x1), float(obj.y1)
+                x2, y2 = float(obj.x2), float(obj.y2)
+                p1_k = (round(x1, 3), round(y1, 3))
+                p2_k = (round(x2, 3), round(y2, 3))
+                dedup_k: tuple[Any, ...] = ("slot", min(p1_k, p2_k), max(p1_k, p2_k), round(dia, 3), plated_b)
+                if dedup_k in seen_keys:
+                    continue
+                seen_keys.add(dedup_k)
+                drills.append(
+                    {
+                        "x": round((x1 + x2) * 0.5, 5),
+                        "y": round((y1 + y2) * 0.5, 5),
+                        "x1": round(x1, 5),
+                        "y1": round(y1, 5),
+                        "x2": round(x2, 5),
+                        "y2": round(y2, 5),
+                        "slot": True,
+                        "dia": round(dia, 5),
+                        "plated": plated_b,
+                        "file": p.name,
+                    }
+                )
+            elif hasattr(obj, "x") and hasattr(obj, "y"):
+                x, y = float(obj.x), float(obj.y)
+                dedup_k = ("hole", round(x, 3), round(y, 3), round(dia, 3), plated_b)
+                if dedup_k in seen_keys:
+                    continue
+                seen_keys.add(dedup_k)
+                drills.append(
+                    {
+                        "x": round(x, 5),
+                        "y": round(y, 5),
+                        "slot": False,
+                        "dia": round(dia, 5),
+                        "plated": plated_b,
+                        "file": p.name,
+                    }
+                )
     return drills
 
 
@@ -238,21 +293,42 @@ def audit_gerber_geometry(
                 if cnt >= max_findings_per_kind:
                     break
 
-    # 2. Drill-to-drill wall spacing
+    # 2. Drill-to-drill (and G85 slot-to-drill) wall spacing
     if len(drills) >= 2 and min_drill_gap_mm > 0:
         d_cnt = 0
+        slot_shapes: dict[int, Any] = {}
+        for idx, d in enumerate(drills):
+            if d.get("slot"):
+                slot_shapes[idx] = _drill_hole_geometry(d, quad_segs=16)
+
+        def _d_bbox(idx: int, d: dict[str, Any]) -> tuple[float, float, float, float]:
+            if idx in slot_shapes:
+                return slot_shapes[idx].bounds
+            r = d["dia"] * 0.5
+            return (d["x"] - r, d["y"] - r, d["x"] + r, d["y"] + r)
+
+        bboxes = [_d_bbox(idx, d) for idx, d in enumerate(drills)]
         for i in range(len(drills)):
             a = drills[i]
+            ax0, ay0, ax1, ay1 = bboxes[i]
             ra = a["dia"] * 0.5
             for j in range(i + 1, len(drills)):
                 b = drills[j]
-                dx = a["x"] - b["x"]
-                dy = a["y"] - b["y"]
-                rb = b["dia"] * 0.5
-                if abs(dx) > ra + rb + min_drill_gap_mm or abs(dy) > ra + rb + min_drill_gap_mm:
+                bx0, by0, bx1, by1 = bboxes[j]
+                if bx0 - ax1 > min_drill_gap_mm or ax0 - bx1 > min_drill_gap_mm:
                     continue
-                dist = math.hypot(dx, dy)
-                gap = dist - (ra + rb)
+                if by0 - ay1 > min_drill_gap_mm or ay0 - by1 > min_drill_gap_mm:
+                    continue
+                if i not in slot_shapes and j not in slot_shapes:
+                    dist = math.hypot(a["x"] - b["x"], a["y"] - b["y"])
+                    gap = dist - (ra + b["dia"] * 0.5)
+                else:
+                    ga = slot_shapes.get(i) or _drill_hole_geometry(a, quad_segs=16)
+                    gb = slot_shapes.get(j) or _drill_hole_geometry(b, quad_segs=16)
+                    if ga.intersects(gb):
+                        gap = -min(ra, b["dia"] * 0.5)
+                    else:
+                        gap = float(ga.distance(gb))
                 if gap < min_drill_gap_mm - 1e-4:
                     findings.append(
                         {
@@ -292,16 +368,26 @@ def audit_gerber_geometry(
         for d in drills:
             if not d.get("plated", True):
                 continue
-            pt = Point(d["x"], d["y"])
             r_hole = d["dia"] * 0.5
-            is_castellated = outline_boundary is not None and pt.distance(outline_boundary) <= r_hole + 0.15
-            req_ring = min_castellated_ring_mm if is_castellated else min_annular_ring_mm
-            req_circle = pt.buffer(r_hole + req_ring, quad_segs=24)
-            if is_castellated and board_outline is not None:
-                # For castellated half-holes, copper only exists inside the board outline
-                test_zone = req_circle.intersection(board_outline).difference(pt.buffer(r_hole, quad_segs=24))
+            if d.get("slot"):
+                hole_geom = _drill_hole_geometry(d, quad_segs=24)
+                is_castellated = outline_boundary is not None and hole_geom.distance(outline_boundary) <= 0.15
+                req_ring = min_castellated_ring_mm if is_castellated else min_annular_ring_mm
+                req_circle = _drill_hole_geometry(d, extra_radius_mm=req_ring, quad_segs=24)
+                if is_castellated and board_outline is not None:
+                    test_zone = req_circle.intersection(board_outline).difference(hole_geom)
+                else:
+                    test_zone = req_circle.difference(hole_geom)
             else:
-                test_zone = req_circle.difference(pt.buffer(r_hole, quad_segs=24))
+                pt = Point(d["x"], d["y"])
+                is_castellated = outline_boundary is not None and pt.distance(outline_boundary) <= r_hole + 0.15
+                req_ring = min_castellated_ring_mm if is_castellated else min_annular_ring_mm
+                req_circle = pt.buffer(r_hole + req_ring, quad_segs=24)
+                if is_castellated and board_outline is not None:
+                    # For castellated half-holes, copper only exists inside the board outline
+                    test_zone = req_circle.intersection(board_outline).difference(pt.buffer(r_hole, quad_segs=24))
+                else:
+                    test_zone = req_circle.difference(pt.buffer(r_hole, quad_segs=24))
             if test_zone.is_empty:
                 continue
             missing = test_zone.difference(cu)

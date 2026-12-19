@@ -104,7 +104,7 @@ def _comp_comment(comp: dict[str, Any]) -> str:
 
 
 def _is_mechanical_only(ref: str, comp: dict[str, Any]) -> bool:
-    if bool(comp.get("mechanical", False)):
+    if ref == "_FREE_PADS" or bool(comp.get("mechanical", False)):
         return True
     pads = comp.get("pads", [])
     if not pads and _MECH_REF_RE.match(ref):
@@ -182,10 +182,40 @@ def _check_mlcc_ceiling(pkg: str, comment: str, mpn: str = "", net_hint: str = "
     return None
 
 
+_RANGE_REF_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)?(\d+)(\.\.|~|-)([A-Za-z][A-Za-z0-9_]*)?(\d+)$")
+
+
+def _expand_ref_token(token: str) -> list[str]:
+    """Expand BOM shorthand ranges such as ``C1..C4``, ``C_BUS1..6``, ``R1~R4``, or ``C1-C4``."""
+    tok = token.strip()
+    if not tok:
+        return []
+    m = _RANGE_REF_RE.match(tok)
+    if not m:
+        return [tok]
+    p1, s1, sep, p2, s2 = m.group(1) or "", m.group(2), m.group(3), m.group(4) or "", m.group(5)
+    if not p1:
+        return [tok]
+    # For hyphen '-', require explicit repeated prefix (e.g. C1-C4) so sub-part refs like U1-1 stay intact
+    if sep == "-" and p2 != p1:
+        return [tok]
+    if p2 and p2 != p1:
+        return [tok]
+    n1, n2 = int(s1), int(s2)
+    if n2 < n1 or (n2 - n1) > 250:
+        return [tok]
+    pad_w = len(s1) if (len(s1) > 1 and s1.startswith("0")) else 0
+    return [f"{p1}{k:0{pad_w}d}" if pad_w else f"{p1}{k}" for k in range(n1, n2 + 1)]
+
+
 def load_bom_rows(path: str | Path) -> list[dict[str, Any]]:
-    """Load BOM rows from a ``.json`` or ``.csv`` file into normalized dictionaries."""
+    """Load BOM rows from a ``.json``, ``.csv``, or UTF-8/UTF-16 ``.tsv`` file into normalized dicts."""
     p = Path(path)
-    text = p.read_text(encoding="utf-8-sig")
+    raw_bytes = p.read_bytes()
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw_bytes.decode("utf-16")
+    else:
+        text = raw_bytes.decode("utf-8-sig", errors="replace")
     if p.suffix.lower() == ".json":
         raw = json.loads(text)
         if isinstance(raw, dict):
@@ -196,7 +226,11 @@ def load_bom_rows(path: str | Path) -> list[dict[str, Any]]:
             rows = []
         return [dict(r) for r in rows if isinstance(r, dict)]
 
-    reader = csv.DictReader(text.splitlines())
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    delim = "\t" if (p.suffix.lower() == ".tsv" or lines[0].count("\t") > lines[0].count(",")) else ","
+    reader = csv.DictReader(lines, delimiter=delim)
     out: list[dict[str, Any]] = []
     for row in reader:
         norm: dict[str, Any] = {}
@@ -238,9 +272,12 @@ def load_bom_rows(path: str | Path) -> list[dict[str, Any]]:
 def _normalize_bom_row(row: dict[str, Any]) -> dict[str, Any]:
     raw_refs = row.get("designators", row.get("designator", row.get("refs", row.get("ref", ""))))
     if isinstance(raw_refs, (list, tuple)):
-        refs = [str(r).strip() for r in raw_refs if str(r).strip()]
+        tokens = [str(r).strip() for r in raw_refs if str(r).strip()]
     else:
-        refs = [r for r in _SPLIT_REFS_RE.split(str(raw_refs).strip()) if r]
+        tokens = [r for r in _SPLIT_REFS_RE.split(str(raw_refs).strip()) if r]
+    refs: list[str] = []
+    for tok in tokens:
+        refs.extend(_expand_ref_token(tok))
 
     comment = _clean_str(row.get("comment", row.get("value", "")))
     footprint = _clean_str(row.get("footprint", row.get("pkg", "")))

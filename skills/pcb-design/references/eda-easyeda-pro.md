@@ -78,7 +78,7 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
   1. 先校验 `res.ok`（失败直接抛错，不继续往下写）；
   2. **读磁盘 / 切会话 / 交接 `.eprj3` 前**：等待 `await eda.sch_SourceDocument.waitForPersistReady({ projectId })`（云端工程返回 `{ notApplicable: true }` 视为通过；遇 `PERSIST_TIMEOUT` 可放大 `timeoutMs` 至最大 `120000` 重试，遇 `PERSIST_FAILED` 按真实失败处理）；
   3. **导出网表 / 跑 DRC / 查飞线 / 截图前**：等待 `await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 })`。
-- **云端单画布锁、会话复用与无头未登录静默失败判别**：当用户桌面 GUI 已经打开同一云端工程时，新开 `--headless` 会话会被云端画布锁阻塞；先跑 `lceda-pro session list`，若已有对应工程的 `origin: user` 会话则直接复用该 `sessionId` 原地操作，且**严禁关闭用户桌面会话**。无头会话调用 `openProject(projectUuid)` 若静默返回 `false`，**先调 `await eda.sys_Environment.getUserInfo()` 检查是否返回空对象 `{}`（客户端未登录账号）**，严禁误判为工程损坏或擅自拉起前台登录弹窗；确认已登录后再预热 `eda.dmt_Team.getAllInvolvedTeamInfo()` / `eda.dmt_Project.getAllProjectsUuid(teamUuid)` 打开工程。
+- **云端单画布锁、独立冷重载防自锁与无头未登录静默失败判别**：当用户桌面 GUI 已经打开同一云端工程时，新开 `--headless` 会话会被云端画布锁阻塞（同一机器上的多个嘉立创进程无论在线或半离线均共享同一后台锁）；先跑 `lceda-pro session list`，若已有对应工程的 `origin: user` 会话则直接复用该 `sessionId` 原地操作，且**严禁关闭任何 `origin: user` 用户桌面会话**（更不得抢占用户正在查看的其他工程窗口）。若构建会话由当前脚本自行创建（`build_owned == true`），在启动全新 `--headless` 冷重载验收会话之前**必须先幂等关闭并 `--destroy` 自有构建会话以释放工程锁（防止自锁）**。无头会话调用 `openProject(projectUuid)` 若静默返回 `false`，**先调 `await eda.sys_Environment.getUserInfo()` 检查是否返回空对象 `{}`（客户端未登录账号）**，严禁误判为工程损坏或擅自拉起前台登录弹窗；确认已登录后再预热 `eda.dmt_Team.getAllInvolvedTeamInfo()` / `eda.dmt_Project.getAllProjectsUuid(teamUuid)` 打开工程。
 - **Source 写入是字面精确的**：不会自动吸附、合并或清理旧图元——导线必须水平/垂直且端点与引脚精确重合（穿过引脚不算连接，十字交叉默认不连）；`properties` 中禁止传内部保留键（`Symbol`、`Device`、`Footprint`、`Unique ID` 等，否则报 `PARAM_INVALID`）。
 
 ### 1.5 Windows PowerShell 捕获输出必避大坑
@@ -119,8 +119,9 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
 - **红色显示文字 ≠ 电气连接**：严禁只放文本冒充网络标签；必须使用带 `net` 的导线或真实网络标签/网络标志，并经网表导出复核电气连通性。
 - **删器件不会自动删其扇出网络标签与导线**：修改或替换原理图器件前，必须先按引脚/坐标邻域清理旧导线与旧网络标签，避免残留孤立网络标签造成隐性短接。
 - **同极导通器件防短路**：四脚轻触开关（如 TS-1187A）内部 `1=2`、`3=4` 同极导通，绝不可给同极两脚赋不同网络。
-- **高清导图、深色主题黑底修复与 `invoke` 防超时**：
-  - 导出原理图 2× PNG 使用 `await eda.sch_ManufactureData.getPngFile('xxx.png', false, 2)`（**无** `getExportImageFile` 方法）；
+- **多页原理图显式切页、PNG 身份精确绑定与深色主题黑底修复**：
+  - **多页 Pass 2 画线与冷重载必须显式 `openDocument(pageUuid)` 切页**：循环处理多页原理图时，每页执行画线、几何统计或冷重载核验前必须调用 `await eda.dmt_EditorControl.openDocument(pageUuid)` 并等待文档就绪，严禁停在同一活动页循环导致跨页串图或超时；
+  - 导出原理图 2× PNG 使用 `await eda.sch_ManufactureData.getPngFile('xxx.png', false, 2)`（**无** `getExportImageFile` 方法）；回传 ZIP/多图时必须按**真实页名或唯一 `pageUuid` 精确绑定**，严禁按文件名排序下标盲配 `sheet_names[idx]`；
   - **必须先逐页保存并提取画布几何快照，最后再跑整本 PDF/SVG 导出**：批量调用 `getExportDocumentFile(..., 'PDF', undefined, 'All Schematic')` 可能切换当前活动页上下文，因此逐页 `zoomToAllPrimitives()`、`save()` 与 `sch_Primitive*.getAll()` 几何快照必须在导出 PDF 之前完成；且当客户端处于深色画布主题时，导出的 SVG/PDF 流会注入全画布黑色/深灰背景填充块（如 `0 0 0 rg ... re f` 或 `#gridPattern`），出图后必须校验四角背景像素为纯白 `RGB=(255, 255, 255)`（若为深色则将画布底色矩形替换为纯白 `#ffffff` 重渲染）；
   - 多页大图导出不要与大批量写图塞在同一次 `invoke` 里（易触发 `120s` 超时）；先存盘再独立导出，把 `Uint8Array` 暂存 `globalThis` 按 `3 MB` 分块 `btoa` 回传 Python 解压；大 JS 脚本一律走 `--code-file <tmp.js>`。
 - **原理图零碰撞闭环命令（接入 `pcbtwin`）**：
@@ -157,7 +158,11 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
   - 在 `Safe Spacing` 矩阵中按行、列名称找 `Board Outline` 与 `TH Pad`、`Hole` 的交叉项。三角矩阵中两项可能分属不同行，不能沿同一行按下标猜。对照 [C-STAMP-07](../playbook/circuits/邮票孔模块.md#c-stamp-07-邮票半孔与板框的间距例外只用于已确认的孔) 做单孔试验，保存后逐项比较局部与默认矩阵，并核对区域绑定的规则名。
   - **改线自动拆分邻段与图元 ID 漂移**：修改单段电源或信号走线时，嘉立创画布可能自动在交点处拆分相邻共线线段并重新分配线段编号；分步改线必须按实际几何端点重新查询核验，严禁跨步沿用旧图元 ID。
   - **导出缩水占位 3D 模型与底层载流铜片外框压开窗**：部分库器件导出的原始 STEP 会把功率 MOS 退化为不足 `1 mm` 的小方块、或将 `2.0 mm` 厚贴片铜片导出为 `0.51 mm` 薄片，做器件与散热间隙核查前须核对三维包围盒尺寸并用手册最大外形包络替换异常模型（`AP-46`）；标准一键导出 `GBO` 可能把背面载流铜片封装外框印入裸阻焊开窗，交付制板包须采用清零裸窗外框且保留位号的丝印层（核对其他铜层、钻孔与阻焊文件逐字节不变），试印用网格分窗钢网单独分目录存放（`C-DRV-11`）。
-  - 并列多个窗口时，先核实工程标识及当前 PCB 文档标识。保存后区分原画布回读、重新导出和独立会话重开。保留用户窗口，按约定恢复整板视图。
+- **底层丝印 `mirror=false` 防双镜像反字、过孔 `modify` 取整、零长度虚飞线与 `GTP`/`DRL`/`LAYER_PHYS` 导出核验（V4.1.128 实测）**：
+  1. **第 4 层（底层丝印 `GBO`）严禁设 `mirror=true`**：嘉立创第 4 层自带底视镜像，若调 API 传 `mirror=true` 会在顶视透视下“正排显示”（双重镜像），实物翻板后反而变成反字；底层丝印必须统一设 **`mirror=false`**，并对真实导出的 `GBO` 做水平翻转渲染确认正读（`AP-55`）。
+  2. **原生移动过孔 mil 取整与写后零长度虚飞线**：调原生移动接口微调公制过孔（如 `0.25/0.45 mm` = `9.8425/17.7165 mil`）时可能被静默取整为 `9.8/17.8 mil`，移孔后须回读核对尺寸并在必要时按精确值恢复；批量写入导线/圆弧/填充后当前活动会话可能暂报长度为零的虚飞线，必须 `save() → --destroy → 全新冷重载会话` 从磁盘复查真实飞线与 DRC。
+  3. **`DNP` 钢网开口、双份 `DRL` 过孔去重、混合封装 `SMD=No` 与默认 2 层 `LAYER_PHYS`**：仅设 `Add into BOM = no`（或仅设元件级 `topPasteMask = -3937`）不会自动关闭导出 `GTP` 中的焊盘钢网开口，不印膏的 `DNP`/测试盘必须在真实 `GTP` 中核验相交面积为 `0.00000 mm²`（或设焊盘级 `-1000` / 通知钢网厂封口）；导出钻孔包中 `Drill_PTH_Through.DRL` 与 `Drill_PTH_Through_Via.DRL` 会重复列出全部过孔（且含 `G85` 金属化长槽），`pcbtwin gerber-audit` 已内置自动去重与槽形胶囊建模；带表贴脚与镀槽壳脚的混合 Type-C 座在坐标表中常为 `SMD=No`，下单须显式注明必贴；多层板 `.epro2` 的 `LAYER_PHYS` 常停留在默认 2 层物理表（缺内铜层 `15/16` 等，已由 `pcbtwin stackup-audit` `STACKUP_MISSING_ACTIVE_COPPER_LAYERS` 自动告警），发板下单必须按真实四/六层光绘手选目标板厂阻抗叠层编号。
+  4. 并列多个窗口时，先核实工程标识及当前 PCB 文档标识。保存后区分原画布回读、重新导出和独立会话重开。保留用户窗口，按约定恢复整板视图。
 
 ### 2.4 ODB++ 导出与工业级 EM / PDN / 热仿真对接避坑
 - 调用 `eda.pcb_ManufactureData.getOpenDatabaseDoublePlusFile()` 可直接导出标准 `.tgz` 格式 **ODB++** 制造数据库，对接 MATLAB RF PCB Toolbox、ANSYS SIwave / EDB 与 Icepak 等工业多物理场求解器。

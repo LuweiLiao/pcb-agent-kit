@@ -171,22 +171,153 @@ def parse_altium_stackup(pcbdoc_path: str | Path) -> dict[str, Any]:
     }
 
 
+def parse_easyeda_pcb_records_stackup(
+    pcb_records: list[tuple[dict[str, Any], dict[str, Any]]],
+    *,
+    source: str = "",
+) -> dict[str, Any] | None:
+    """Parse EasyEDA Pro ``PCB`` ``LAYER_PHYS`` + ``LAYER`` records into canonical stackup dict."""
+    from pcbtwin.core.easyeda import LAYER_BOT, LAYER_INNER_END, LAYER_INNER_START, LAYER_TOP, MIL, _layer_stack_from_records
+
+    active_stack = _layer_stack_from_records(pcb_records)
+    active_cu_count = len(active_stack)
+    layer_names: dict[int, str] = {}
+    phys_rows: list[tuple[int, int, dict[str, Any]]] = []
+    for order_idx, (h, b) in enumerate(pcb_records):
+        rt = h.get("type")
+        if rt == "LAYER":
+            try:
+                lid = int(b.get("layerId", b.get("id", 0)) or 0)
+            except (TypeError, ValueError):
+                lid = 0
+            if not lid and isinstance(h.get("id"), str) and h["id"].startswith("["):
+                try:
+                    parts = json.loads(h["id"])
+                    if len(parts) >= 2:
+                        lid = int(parts[1])
+                except Exception:
+                    lid = 0
+            if lid:
+                layer_names[lid] = str(b.get("layerName") or b.get("name") or f"Layer{lid}")
+        elif rt == "LAYER_PHYS":
+            try:
+                z_idx = int(b.get("zIndex", order_idx) if b.get("zIndex") is not None else order_idx)
+            except (TypeError, ValueError):
+                z_idx = order_idx
+            phys_rows.append((z_idx, order_idx, h, b))
+
+    if not phys_rows:
+        return None
+
+    phys_rows.sort(key=lambda item: (item[0], item[1]))
+    layers: list[dict[str, Any]] = []
+    tot_cu = 0.0
+    tot_diel = 0.0
+    tot_sm = 0.0
+    for idx, (_z, _ord, h, b) in enumerate(phys_rows):
+        try:
+            lid = int(b.get("layerId", b.get("id", 0)) or 0)
+        except (TypeError, ValueError):
+            lid = 0
+        if not lid and isinstance(h.get("id"), str) and h["id"].startswith("["):
+            try:
+                parts = json.loads(h["id"])
+                if len(parts) >= 2:
+                    lid = int(parts[1])
+            except Exception:
+                lid = 0
+        raw_th = b.get("thickness", 0.0)
+        try:
+            th_mm = float(raw_th or 0.0) * MIL
+        except (TypeError, ValueError):
+            th_mm = _to_mm(raw_th)
+        name = str(b.get("name") or layer_names.get(lid) or f"Layer{lid or idx}")
+        name_u = name.upper()
+        # Skip 0-thickness silkscreen / paste mask entries
+        if lid in {3, 4, 7, 8} or "SILK" in name_u or "PASTE" in name_u:
+            if th_mm <= 1e-6:
+                continue
+        mat = str(b.get("material") or "")
+        dk_raw = b.get("permittivity", b.get("dk"))
+        dk_val: float | None = None
+        if dk_raw not in (None, ""):
+            try:
+                fv = float(dk_raw)
+                if fv > 0:
+                    dk_val = round(fv, 4)
+            except (TypeError, ValueError):
+                dk_val = None
+
+        is_cu = lid in (LAYER_TOP, LAYER_BOT) or (LAYER_INNER_START <= lid <= LAYER_INNER_END)
+        is_sm = lid in {5, 6} or "SOLDER" in name_u
+        if is_sm:
+            kind = "soldermask"
+            tc, td = 0.0, th_mm
+            tot_sm += td
+        elif is_cu:
+            kind = "copper"
+            tc, td = th_mm, 0.0
+            tot_cu += tc
+        else:
+            kind = "dielectric"
+            tc, td = 0.0, th_mm
+            tot_diel += td
+
+        layers.append(
+            {
+                "index": idx,
+                "layer_id": lid,
+                "name": name,
+                "kind": kind,
+                "copper_mm": round(tc, 6),
+                "dielectric_mm": round(td, 6),
+                "material": mat,
+                "dk": dk_val,
+            }
+        )
+
+    cu_count = sum(1 for r in layers if r["copper_mm"] > 0)
+    return {
+        "source": source,
+        "format": "easyeda-layer-phys",
+        "revision_date": "",
+        "is_symmetric_flag": "",
+        "copper_layer_count": cu_count,
+        "active_copper_layer_count": active_cu_count,
+        "total_copper_mm": round(tot_cu, 6),
+        "total_dielectric_mm": round(tot_diel, 6),
+        "total_soldermask_mm": round(tot_sm, 6),
+        "total_thickness_mm": round(tot_cu + tot_diel + tot_sm, 6),
+        "impedance_profiles": [],
+        "layers": layers,
+    }
+
+
 def load_stackup(source: str | Path) -> dict[str, Any]:
-    """Load stackup from Altium ``.PcbDoc``, EasyEDA ``.epro2``, or JSON stackup spec."""
+    """Load stackup from Altium ``.PcbDoc``, EasyEDA ``.epro2``/``.eprj3``/``.epcb2``, or JSON spec."""
     p = Path(source)
     ext = p.suffix.lower()
     if ext == ".pcbdoc":
         return parse_altium_stackup(p)
     if ext == ".json":
         raw = json.loads(p.read_text(encoding="utf-8"))
-        if "stackup" in raw and isinstance(raw["stackup"], dict):
-            raw = raw["stackup"]
+        if "stackup" in raw and isinstance(raw["stackup"], dict) and raw["stackup"].get("layers"):
+            st = dict(raw["stackup"])
+            st.setdefault("source", str(p))
+            return st
         layers_in = raw.get("layers") or []
+        if layers_in and all(isinstance(item, str) for item in layers_in):
+            raise ValueError(
+                f"JSON file {p} contains logical copper layer names only ({layers_in}) without a physical "
+                "thickness/dielectric table; pass the .PcbDoc, .epro2/.epcb2, or an explicit stackup JSON spec."
+            )
         layers: list[dict[str, Any]] = []
         tot_cu = 0.0
         tot_diel = 0.0
         tot_sm = 0.0
         for i, item in enumerate(layers_in):
+            if not isinstance(item, dict):
+                raise ValueError(f"Expected layer object dict at index {i} in {p}, got {type(item).__name__}")
             name = str(item.get("name", f"Layer{i}"))
             tc = _to_mm(item.get("copper_mm", item.get("cop_mm", item.get("copper", 0))))
             td = _to_mm(item.get("dielectric_mm", item.get("diel_mm", item.get("dielectric", 0))))
@@ -217,7 +348,7 @@ def load_stackup(source: str | Path) -> dict[str, Any]:
                     "dk": float(dk) if dk not in (None, "") else None,
                 }
             )
-        return {
+        res_json: dict[str, Any] = {
             "source": str(p),
             "format": "json",
             "revision_date": str(raw.get("revision_date", "")),
@@ -230,28 +361,57 @@ def load_stackup(source: str | Path) -> dict[str, Any]:
             "impedance_profiles": list(raw.get("impedance_profiles") or []),
             "layers": layers,
         }
-    if ext in {".epro2", ".eprj3"}:
-        # Best-effort scan for stackup JSON inside EasyEDA Pro archive
-        with zipfile.ZipFile(p, "r") as zf:
-            for name in zf.namelist():
-                if name.lower().endswith(".epcb") or name.lower().endswith(".epcb2") or "stack" in name.lower():
-                    txt = zf.read(name).decode("utf-8", errors="ignore")
-                    m = re.search(r'"boardThickness"\s*:\s*([0-9.]+)', txt)
-                    if m:
-                        th = float(m.group(1))
-                        return {
-                            "source": str(p),
-                            "format": "easyeda-archive",
-                            "revision_date": "",
-                            "is_symmetric_flag": "",
-                            "copper_layer_count": 0,
-                            "total_copper_mm": 0.0,
-                            "total_dielectric_mm": th,
-                            "total_soldermask_mm": 0.0,
-                            "total_thickness_mm": round(th, 6),
-                            "impedance_profiles": [],
-                            "layers": [],
-                        }
+        if raw.get("active_copper_layer_count") is not None:
+            res_json["active_copper_layer_count"] = int(raw["active_copper_layer_count"])
+        return res_json
+    if p.is_dir() or ext in {".epro2", ".eprj3", ".epcb", ".epcb2"}:
+        from pcbtwin.core.easyeda import parse_json_lines_records, split_multi_doc_stream
+
+        if p.is_dir():
+            pcb_files = sorted(list(p.rglob("*.epcb2")) + list(p.rglob("*.epcb")))
+            if pcb_files:
+                recs = parse_json_lines_records(pcb_files[0].read_text(encoding="utf-8", errors="replace"))
+                parsed = parse_easyeda_pcb_records_stackup(recs, source=str(pcb_files[0]))
+                if parsed is not None:
+                    return parsed
+        elif ext in {".epcb", ".epcb2"}:
+            recs = parse_json_lines_records(p.read_text(encoding="utf-8", errors="replace"))
+            parsed = parse_easyeda_pcb_records_stackup(recs, source=str(p))
+            if parsed is not None:
+                return parsed
+        else:
+            with zipfile.ZipFile(p, "r") as zf:
+                epru_names = [n for n in zf.namelist() if n.lower().endswith(".epru")]
+                for ename in epru_names:
+                    txt = zf.read(ename).decode("utf-8", errors="replace")
+                    for doc in split_multi_doc_stream(txt):
+                        if doc["head"].get("docType") == "PCB":
+                            parsed = parse_easyeda_pcb_records_stackup(doc["records"], source=str(p))
+                            if parsed is not None:
+                                return parsed
+                for name in zf.namelist():
+                    if name.lower().endswith(".epcb") or name.lower().endswith(".epcb2") or "stack" in name.lower():
+                        txt = zf.read(name).decode("utf-8", errors="ignore")
+                        recs = parse_json_lines_records(txt)
+                        parsed = parse_easyeda_pcb_records_stackup(recs, source=str(p))
+                        if parsed is not None:
+                            return parsed
+                        m = re.search(r'"boardThickness"\s*:\s*([0-9.]+)', txt)
+                        if m:
+                            th = float(m.group(1))
+                            return {
+                                "source": str(p),
+                                "format": "easyeda-archive",
+                                "revision_date": "",
+                                "is_symmetric_flag": "",
+                                "copper_layer_count": 0,
+                                "total_copper_mm": 0.0,
+                                "total_dielectric_mm": th,
+                                "total_soldermask_mm": 0.0,
+                                "total_thickness_mm": round(th, 6),
+                                "impedance_profiles": [],
+                                "layers": [],
+                            }
         raise ValueError(f"No stackup table found inside EasyEDA archive: {p}")
     raise ValueError(f"Unsupported stackup source format: {p}")
 
@@ -359,6 +519,22 @@ def audit_stackup(
     findings: list[dict[str, Any]] = []
     layers = stackup.get("layers") or []
     total_mm = float(stackup.get("total_thickness_mm", 0.0))
+    cu_count = int(stackup.get("copper_layer_count", 0) or 0)
+    active_cu = stackup.get("active_copper_layer_count")
+    if active_cu is not None and int(active_cu) > cu_count:
+        findings.append(
+            {
+                "code": "STACKUP_MISSING_ACTIVE_COPPER_LAYERS",
+                "severity": "error",
+                "active_copper_layers": int(active_cu),
+                "stackup_copper_layers": cu_count,
+                "message": (
+                    f"PCB uses {int(active_cu)} active copper layers while LAYER_PHYS defines only "
+                    f"{cu_count} copper layers (untouched default stackup; configure physical stackup "
+                    "or lock explicit fab stackup code at order time)."
+                ),
+            }
+        )
 
     # 1. Total board thickness check
     if nominal_thickness_mm is not None:

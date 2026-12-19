@@ -2,6 +2,14 @@
 
 每次合并写一段：日期、依据（哪块板 / 用户哪次要求）、改了哪些条目、覆盖率（读板时）。
 
+## 2026-12-19 晚间：底层丝印防双镜像、真符号极性与手册逐脚红笔、金属壳底禁电源孔、多级射频隔直与离线 Gerber/叠层/BOM 工具链闭环
+
+依据为四层低噪射频接收机发板前三重审计与制造包核验、紧凑单板 50 A 三相 FOC 驱动器原理图与制板交付记录，以及双频射频遥控与双芯接收机多页嘉立创 Pro 原理图全量红笔纠偏与离线 `.epru` 对账实践。以上结果覆盖离线原理图/`.epro2`/RS-274X Gerber/Excellon `G85` 钻槽极性合并、OpenCascade 三维插腔射线测深与多端单元测试，不含新打样实物回流贴装与上电台架实测。
+
+- [AP-55](anti-patterns.md) 记录嘉立创 Pro 底层丝印（Layer 4）自带底视镜像下误设 `mirror=true` 导致实物反字、仅核对 `1/2` 脚号一致性漏检二极管/LED 真符号 `A/K(C)` 极性反接、多层 `.epro2` 漏配物理叠层遗留默认 2 层 `LAYER_PHYS`、以及 `Add into BOM = no`（DNP）器件仍在 `GTP` 锡膏层出膏与社区连接器三维模型插口内 `0.01 mm` 封死假腔体。
+- [C-RF-04](circuits/射频.md) 明确有源偏置或片内带直流电平的多级射频前端（收发器 ↔ FEM ↔ RF 开关 ↔ 声表/匹配 ↔ 天线）级间串联 C0G 隔直电容、射频芯片热焊盘多过孔阵列直落主参考地及脉冲发射峰值功耗与稳态 $R_{\theta JA}$ 分开核算。[C-USB-05](circuits/usb.md) 规定贴板金属外壳连接器底部投影区内严禁布置正电源过孔或异网裸露过孔（防 `~50 µm` 漆膜压穿短路），并提醒混合贴片+金属化椭圆槽 Type-C 在坐标文件中标 `SMD=No` 需贴片审单确认及串口桥芯片 `VBUS` 检测脚串 `10 kΩ` 限流防反灌。[C-HMI-05](circuits/人机界面.md) 补充单脚/五向开关公共端接地极性、电源轨串联硅二极管约 `4.35 V` 简易降压驱动 `5 V` 级联彩灯的 `3.3 V` $V_{IH}$ 电平匹配，以及无滤波 D 类 BTL 功放接三芯单端耳机座必须双路隔直+LC 重建而严禁将 `OUT-` 直短 `GND`。
+- 更新 [嘉立创 EDA 专业版](../references/eda-easyeda-pro.md)（补齐多页 `openDocument` 枚举、仅冷重载自有受控会话防自锁、分块 PNG 标题块身份绑定、底层丝印 `mirror=false`、`via.modify` mil 量化零长幽灵飞线及 `GTP`/`Via.DRL`/`SMD=No`/默认 2 层 `LAYER_PHYS` 导出核查）、[电路与原理图](../references/schematic.md)、[验证与交付](../references/verification.md)、[pcbtwin](../references/eda-pcbtwin.md) 与 [演进脉络与全量踩坑档案](../references/history-and-pitfalls.md)；并在 `pcbtwin` 修复/增强 `gerber-audit`（修复 `is_zero_size` 恒真跳过原语漏检，新增 Excellon `G85` 胶囊槽、多份 `PTH/Via.DRL` 自动去重与 `G36/G37` 微缝愈合）、`stackup-audit`（原生解析嘉立创 `.epro2`/`.epcb2` `LAYER_PHYS` 并拦截多层板遗留 2 层物理叠层）、`bom-audit` & `easyeda`（水合 `DEVICE`+`SCH_PAGE` 料号/DNP、支持 UTF-16 `.tsv` 与 `C1..C4` 位号区间展开）及 `sync-easyeda`（`plan --js-out` 先删后建与 V4.1.128 `getState_Pad`/`getState_Hole` 兼容）。
+
 ## 2026-12-19：通用异形焊盘解析、全类 Type-C 正反双面等长、以太网 MDI 配对调长、独立模拟轨与晶振护栏强化
 
 依据为离线跨板真实 `.epro2` 回归解析与四层混合高速接口板通用工程规范复盘（不绑定单板坐标或特定工程）。覆盖几何解析、自动差分审计、绕行/电源分类与跨板单元测试，不含实物贴装与实板测试。
