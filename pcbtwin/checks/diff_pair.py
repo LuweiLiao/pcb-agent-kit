@@ -44,9 +44,15 @@ _SHORT_DP_RE = re.compile(r"^([A-Z])DP(\d*)$", re.IGNORECASE)
 _D_P_RE = re.compile(r"^(.*_)D_P(\d*)$", re.IGNORECASE)
 _D_P_BARE_RE = re.compile(r"^D_P(\d*)$", re.IGNORECASE)
 _ROLE_P_RE = re.compile(r"^(.*(?:RX|TX|CK|CLK|IN|OUT|LANE|D|CH)\d*)P(\d*)$", re.IGNORECASE)
+_TR_P_RE = re.compile(r"^(.*[_-])([TR])P(\d*)$", re.IGNORECASE)
+_NET_ROLE_P_RE = re.compile(
+    r"^(.*(?:MDI|ETH|LAN|PHY|SGMII|RGMII|RMII|MII)\d*[_-]?[TR]?)P(\d*)$",
+    re.IGNORECASE,
+)
 _UNDERSCORE_P_RE = re.compile(r"^(.+)_P(\d*)$", re.IGNORECASE)
 _UNDERSCORE_POS_RE = re.compile(r"^(.+)_POS(\d*)$", re.IGNORECASE)
 _CAN_H_RE = re.compile(r"^(.*(?:CAN|RS485|485)[0-9_]*)H(\d*)$", re.IGNORECASE)
+_TYPEC_PKG_RE = re.compile(r"TYPE.?C|USB.?C", re.IGNORECASE)
 
 
 def _pair_candidates(net_name: str) -> list[str]:
@@ -75,6 +81,16 @@ def _pair_candidates(net_name: str) -> list[str]:
     if m:
         pre, sfx = m.group(1), m.group(2)
         cands.append(f"{pre}N{sfx}")
+    m = _TR_P_RE.match(net_name)
+    if m:
+        pre, role, sfx = m.group(1), m.group(2), m.group(3)
+        cands.append(f"{pre}{role}N{sfx}")
+    m = _NET_ROLE_P_RE.match(net_name)
+    if m:
+        pre, sfx = m.group(1), m.group(2)
+        cand = f"{pre}N{sfx}"
+        if cand not in cands:
+            cands.append(cand)
     m = _UNDERSCORE_P_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
@@ -453,12 +469,15 @@ def _sample_coupling_gaps(
 
     # Build mandatory breakout exclusion zones around discrete/wide-pitched endpoint pads
     # whose immutable pad-to-pad separation already exceeds ``max_gap_mm`` (e.g. 0603 AC-coupling
-    # caps or termination resistors). Mid-trunk decoupling bulges remain 100% unmasked.
-    breakout_masks: dict[str, list[tuple[float, float, float]]] = collections.defaultdict(list)
+    # caps, termination resistors, or non-adjacent RJ45 pins). Mid-trunk decoupling bulges remain
+    # 100% unmasked. Each zone is `(x0, y0, x1, y1, r)` (capsule for same-component pairs, circle
+    # when x0==x1 and y0==y1 for cross-component endpoints).
+    breakout_masks: dict[str, list[tuple[float, float, float, float, float]]] = collections.defaultdict(list)
     if pads_p and pads_n:
         for src_pads, opp_pads in ((pads_p, pads_n), (pads_n, pads_p)):
             for sp in src_pads:
                 sx, sy = sp["c"]
+                s_ref = sp.get("ref")
                 s_layers = set(sp.get("layers") or ())
                 for lay in s_layers:
                     if lay not in shared_layers:
@@ -467,13 +486,36 @@ def _sample_coupling_gaps(
                     if not opp_on_lay:
                         continue
                     d_min = min(math.hypot(sx - op["c"][0], sy - op["c"][1]) for op in opp_on_lay)
-                    if d_min > max_gap_mm + 0.15:
-                        r_mask = min(2.0, max(0.8, 0.95 * d_min))
-                        breakout_masks[lay].append((sx, sy, r_mask))
+                    if d_min <= max_gap_mm + 0.15:
+                        continue
+                    same_ref_opp = (
+                        [op for op in opp_on_lay if op.get("ref") == s_ref] if s_ref else []
+                    )
+                    if same_ref_opp:
+                        nearest_same = min(
+                            same_ref_opp,
+                            key=lambda op: math.hypot(sx - op["c"][0], sy - op["c"][1]),
+                        )
+                        d_same = math.hypot(sx - nearest_same["c"][0], sy - nearest_same["c"][1])
+                        if d_same <= d_min + 1e-6:
+                            ox, oy = nearest_same["c"]
+                            r_cap = min(0.85 * d_same, d_same + 0.3)
+                            breakout_masks[lay].append((sx, sy, ox, oy, r_cap))
+                            continue
+                    r_mask = min(2.0, max(0.8, 0.95 * d_min))
+                    breakout_masks[lay].append((sx, sy, sx, sy, r_mask))
+
+    def _pt_to_seg_dist(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
+        dx, dy = x1 - x0, y1 - y0
+        l2 = dx * dx + dy * dy
+        if l2 <= 1e-12:
+            return math.hypot(px - x0, py - y0)
+        t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / l2))
+        return math.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
 
     def _in_breakout_mask(lay: str, x: float, y: float) -> bool:
-        for mx, my, mr in breakout_masks.get(lay, ()):
-            if math.hypot(x - mx, y - my) <= mr:
+        for x0, y0, x1, y1, mr in breakout_masks.get(lay, ()):
+            if _pt_to_seg_dist(x, y, x0, y0, x1, y1) <= mr:
                 return True
         return False
 
@@ -568,33 +610,80 @@ def _sample_coupling_gaps(
 def _find_typec_ab_connector(
     pads_p: list[dict[str, Any]],
     pads_n: list[dict[str, Any]],
+    *,
+    comp_pkgs: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """Detect a shared USB Type-C connector with both ``A6/B6`` and ``A7/B7`` pads."""
+    """Detect a shared dual-face USB Type-C connector (``A6/B6/A7/B7`` or numeric 2+2 pins)."""
     by_ref_p: dict[str, dict[str, dict[str, Any]]] = collections.defaultdict(dict)
     by_ref_n: dict[str, dict[str, dict[str, Any]]] = collections.defaultdict(dict)
     for p in pads_p:
         by_ref_p[p["ref"]][str(p["pin"]).upper()] = p
     for p in pads_n:
         by_ref_n[p["ref"]][str(p["pin"]).upper()] = p
-    for ref in sorted(set(by_ref_p.keys()) & set(by_ref_n.keys())):
+    shared_refs = sorted(set(by_ref_p.keys()) & set(by_ref_n.keys()))
+    for ref in shared_refs:
         mp, mn = by_ref_p[ref], by_ref_n[ref]
         if {"A6", "B6"} <= set(mp.keys()) and {"A7", "B7"} <= set(mn.keys()):
             return {
                 "ref": ref,
+                "pin_mode": "ab",
                 "A6": mp["A6"],
                 "B6": mp["B6"],
                 "A7": mn["A7"],
                 "B7": mn["B7"],
+                "face1": (mp["A6"], mn["A7"]),
+                "face2": (mp["B6"], mn["B7"]),
+                "swapped": False,
             }
         # Support swapped P/N pin assignment on connector
         if {"A7", "B7"} <= set(mp.keys()) and {"A6", "B6"} <= set(mn.keys()):
             return {
                 "ref": ref,
+                "pin_mode": "ab",
                 "A6": mn["A6"],
                 "B6": mn["B6"],
                 "A7": mp["A7"],
                 "B7": mp["B7"],
+                "face1": (mn["A6"], mp["A7"]),
+                "face2": (mn["B6"], mp["B7"]),
                 "swapped": True,
+            }
+    if comp_pkgs:
+        for ref in shared_refs:
+            pkg = str(comp_pkgs.get(ref) or "")
+            if not _TYPEC_PKG_RE.search(pkg):
+                continue
+            mp, mn = by_ref_p[ref], by_ref_n[ref]
+            if len(mp) != 2 or len(mn) != 2:
+                continue
+            p_list = [mp[k] for k in sorted(mp.keys())]
+            n_list = [mn[k] for k in sorted(mn.keys())]
+            d_direct = math.hypot(
+                p_list[0]["c"][0] - n_list[0]["c"][0],
+                p_list[0]["c"][1] - n_list[0]["c"][1],
+            ) + math.hypot(
+                p_list[1]["c"][0] - n_list[1]["c"][0],
+                p_list[1]["c"][1] - n_list[1]["c"][1],
+            )
+            d_cross = math.hypot(
+                p_list[0]["c"][0] - n_list[1]["c"][0],
+                p_list[0]["c"][1] - n_list[1]["c"][1],
+            ) + math.hypot(
+                p_list[1]["c"][0] - n_list[0]["c"][0],
+                p_list[1]["c"][1] - n_list[0]["c"][1],
+            )
+            if d_direct <= d_cross:
+                face1 = (p_list[0], n_list[0])
+                face2 = (p_list[1], n_list[1])
+            else:
+                face1 = (p_list[0], n_list[1])
+                face2 = (p_list[1], n_list[0])
+            return {
+                "ref": ref,
+                "pin_mode": "numeric",
+                "face1": face1,
+                "face2": face2,
+                "swapped": False,
             }
     return None
 
@@ -645,8 +734,10 @@ def typec_ab_bridge_stats(
     vias: list[dict[str, Any]],
     regions: list[dict[str, Any]],
     ordered_layers: list[str],
+    *,
+    comp_pkgs: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """Return compact A/B bridge metrics for a single USB Type-C ``D+``/``D-`` net."""
+    """Return compact dual-face bridge metrics for a single USB Type-C ``D+``/``D-`` net."""
     by_ref: dict[str, dict[str, dict[str, Any]]] = collections.defaultdict(dict)
     for p in pads:
         by_ref[p["ref"]][str(p["pin"]).upper()] = p
@@ -659,6 +750,13 @@ def typec_ab_bridge_stats(
         if {"A7", "B7"} <= set(pmap.keys()):
             conn_ref, pair_pins = ref, ("A7", "B7")
             break
+    if conn_ref is None and comp_pkgs:
+        for ref, pmap in sorted(by_ref.items()):
+            pkg = str(comp_pkgs.get(ref) or "")
+            if _TYPEC_PKG_RE.search(pkg) and len(pmap) == 2:
+                k0, k1 = sorted(pmap.keys())
+                conn_ref, pair_pins = ref, (k0, k1)
+                break
     if conn_ref is None or pair_pins is None:
         return None
     _, rx_ref = _pick_endpoint_refs(pads, pads, exclude_ref=conn_ref)
@@ -708,6 +806,10 @@ def check_diff_pairs(
 ) -> dict[str, Any]:
     """Audit differential pairs for end-to-end/same-face skew, decoupling, and via symmetry."""
     ordered_layers = board_layers(board)
+    comp_pkgs = {
+        str(ref): str(comp.get("pkg") or "")
+        for ref, comp in board.get("comps", {}).items()
+    }
     pads = effective_pad_geoms(board, placements)
     tracks, vias, arcs, regions = iter_merged_primitives(board, route)
 
@@ -824,65 +926,114 @@ def check_diff_pairs(
             "is_typec_dual_face": False,
         }
 
-        typec = _find_typec_ab_connector(pp, pn)
+        typec = _find_typec_ab_connector(pp, pn, comp_pkgs=comp_pkgs)
         if typec is not None:
             conn_ref = typec["ref"]
+            pin_mode = str(typec.get("pin_mode", "ab"))
             swapped = bool(typec.get("swapped"))
-            g_6 = gn if swapped else gp
-            g_7 = gp if swapped else gn
-            pads_6 = pn if swapped else pp
-            pads_7 = pp if swapped else pn
-            tot_6 = total_n if swapped else total_p
-            tot_7 = total_p if swapped else total_n
-            _, rx_ref = _pick_endpoint_refs(pads_6, pads_7, exclude_ref=conn_ref)
-            rx_ids_6 = [p["id"] for p in pads_6 if p["ref"] == rx_ref] if rx_ref else [p["id"] for p in pads_6 if p["ref"] != conn_ref]
-            rx_ids_7 = [p["id"] for p in pads_7 if p["ref"] == rx_ref] if rx_ref else [p["id"] for p in pads_7 if p["ref"] != conn_ref]
+            g_f_p = gn if (pin_mode == "ab" and swapped) else gp
+            g_f_n = gp if (pin_mode == "ab" and swapped) else gn
+            pads_f_p = pn if (pin_mode == "ab" and swapped) else pp
+            pads_f_n = pp if (pin_mode == "ab" and swapped) else pn
+            tot_f_p = total_n if (pin_mode == "ab" and swapped) else total_p
+            tot_f_n = total_p if (pin_mode == "ab" and swapped) else total_n
+            _, rx_ref = _pick_endpoint_refs(pads_f_p, pads_f_n, exclude_ref=conn_ref)
+            rx_ids_p = (
+                [p["id"] for p in pads_f_p if p["ref"] == rx_ref]
+                if rx_ref
+                else [p["id"] for p in pads_f_p if p["ref"] != conn_ref]
+            )
+            rx_ids_n = (
+                [p["id"] for p in pads_f_n if p["ref"] == rx_ref]
+                if rx_ref
+                else [p["id"] for p in pads_f_n if p["ref"] != conn_ref]
+            )
 
-            # Choose exact shared receiver pad pair distance if multiple pads on RX ref
-            len_a6, rx_a6 = g_6.shortest_pad_distance(typec["A6"]["id"], rx_ids_6)
-            len_b6, _ = g_6.shortest_pad_distance(typec["B6"]["id"], rx_ids_6)
-            len_a7, rx_a7 = g_7.shortest_pad_distance(typec["A7"]["id"], rx_ids_7)
-            len_b7, _ = g_7.shortest_pad_distance(typec["B7"]["id"], rx_ids_7)
+            f1_p, f1_n = typec["face1"]
+            f2_p, f2_n = typec["face2"]
+            p1_pin, n1_pin = str(f1_p["pin"]).upper(), str(f1_n["pin"]).upper()
+            p2_pin, n2_pin = str(f2_p["pin"]).upper(), str(f2_n["pin"]).upper()
+
+            len_p1, rx_p1 = g_f_p.shortest_pad_distance(f1_p["id"], rx_ids_p)
+            len_p2, _ = g_f_p.shortest_pad_distance(f2_p["id"], rx_ids_p)
+            len_n1, rx_n1 = g_f_n.shortest_pad_distance(f1_n["id"], rx_ids_n)
+            len_n2, _ = g_f_n.shortest_pad_distance(f2_n["id"], rx_ids_n)
 
             report["is_typec_dual_face"] = True
             report["typec_connector"] = conn_ref
             report["receiver"] = rx_ref
-            report["receiver_pads"] = {"D+": rx_a6, "D-": rx_a7}
-            if None not in (len_a6, len_b6, len_a7, len_b7):
-                assert len_a6 is not None and len_b6 is not None and len_a7 is not None and len_b7 is not None
-                skew_a = len_a6 - len_a7
-                skew_b = len_b6 - len_b7
-                cross_a6_b7 = len_a6 - len_b7
-                cross_b6_a7 = len_b6 - len_a7
-                stub_6 = max(0.0, tot_6 - min(len_a6, len_b6))
-                stub_7 = max(0.0, tot_7 - min(len_a7, len_b7))
-                launch_6 = "A6" if len_a6 <= len_b6 else "B6"
-                launch_7 = "A7" if len_a7 <= len_b7 else "B7"
-                diff_6 = abs(len_a6 - len_b6)
-                diff_7 = abs(len_a7 - len_b7)
-                cross_face = (
-                    (diff_6 >= 0.25 and diff_7 >= 0.25 and ((launch_6 == "A6" and launch_7 == "B7") or (launch_6 == "B6" and launch_7 == "A7")))
-                    or (
-                        min(abs(skew_a), abs(skew_b)) > skew_high_mm
-                        and max(abs(cross_a6_b7), abs(cross_b6_a7)) <= skew_med_mm
-                    )
+            report["receiver_pads"] = {"D+": rx_p1, "D-": rx_n1}
+            if None not in (len_p1, len_p2, len_n1, len_n2):
+                assert (
+                    len_p1 is not None
+                    and len_p2 is not None
+                    and len_n1 is not None
+                    and len_n2 is not None
                 )
-                report["typec"] = {
-                    "len_a6_mm": round(len_a6, 4),
-                    "len_b6_mm": round(len_b6, 4),
-                    "len_a7_mm": round(len_a7, 4),
-                    "len_b7_mm": round(len_b7, 4),
-                    "skew_a6_a7_mm": round(skew_a, 4),
-                    "skew_b6_b7_mm": round(skew_b, 4),
-                    "cross_a6_b7_mm": round(cross_a6_b7, 4),
-                    "cross_b6_a7_mm": round(cross_b6_a7, 4),
-                    "launch_p": launch_6,
-                    "launch_n": launch_7,
-                    "stub_p_mm": round(stub_6, 4),
-                    "stub_n_mm": round(stub_7, 4),
+                skew_f1 = len_p1 - len_n1
+                skew_f2 = len_p2 - len_n2
+                cross_p1_n2 = len_p1 - len_n2
+                cross_p2_n1 = len_p2 - len_n1
+                stub_p = max(0.0, tot_f_p - min(len_p1, len_p2))
+                stub_n = max(0.0, tot_f_n - min(len_n1, len_n2))
+                launch_p_pad, launch_p = (f1_p, p1_pin) if len_p1 <= len_p2 else (f2_p, p2_pin)
+                launch_n = n1_pin if len_n1 <= len_n2 else n2_pin
+                diff_p = abs(len_p1 - len_p2)
+                diff_n = abs(len_n1 - len_n2)
+                cross_face = (
+                    diff_p >= 0.25
+                    and diff_n >= 0.25
+                    and (
+                        (launch_p == p1_pin and launch_n == n2_pin)
+                        or (launch_p == p2_pin and launch_n == n1_pin)
+                    )
+                ) or (
+                    min(abs(skew_f1), abs(skew_f2)) > skew_high_mm
+                    and max(abs(cross_p1_n2), abs(cross_p2_n1)) <= skew_med_mm
+                )
+                f1_key = (min(len_p1, len_n1), max(len_p1, len_n1))
+                f2_key = (min(len_p2, len_n2), max(len_p2, len_n2))
+                if (f2_key[0] < f1_key[0] - 1e-6) or (
+                    abs(f2_key[0] - f1_key[0]) <= 1e-6 and f2_key[1] < f1_key[1] - 1e-6
+                ):
+                    primary_pins, secondary_pins = [p2_pin, n2_pin], [p1_pin, n1_pin]
+                    primary_skew, secondary_skew = skew_f2, skew_f1
+                else:
+                    primary_pins, secondary_pins = [p1_pin, n1_pin], [p2_pin, n2_pin]
+                    primary_skew, secondary_skew = skew_f1, skew_f2
+
+                typec_metrics: dict[str, Any] = {
+                    "pin_mode": pin_mode,
+                    "face1_pins": [p1_pin, n1_pin],
+                    "face2_pins": [p2_pin, n2_pin],
+                    "primary_face_pins": primary_pins,
+                    "secondary_face_pins": secondary_pins,
+                    "primary_face_skew_mm": round(primary_skew, 4),
+                    "secondary_face_skew_mm": round(secondary_skew, 4),
+                    "pin_lengths_p_mm": {p1_pin: round(len_p1, 4), p2_pin: round(len_p2, 4)},
+                    "pin_lengths_n_mm": {n1_pin: round(len_n1, 4), n2_pin: round(len_n2, 4)},
+                    "launch_p": launch_p,
+                    "launch_n": launch_n,
+                    "stub_p_mm": round(stub_p, 4),
+                    "stub_n_mm": round(stub_n, 4),
                     "cross_face_launch": cross_face,
                 }
-                cx, cy = typec[launch_6]["c"]
+                if pin_mode == "ab":
+                    typec_metrics.update(
+                        {
+                            "len_a6_mm": round(len_p1, 4),
+                            "len_b6_mm": round(len_p2, 4),
+                            "len_a7_mm": round(len_n1, 4),
+                            "len_b7_mm": round(len_n2, 4),
+                            "skew_a6_a7_mm": round(skew_f1, 4),
+                            "skew_b6_b7_mm": round(skew_f2, 4),
+                            "cross_a6_b7_mm": round(cross_p1_n2, 4),
+                            "cross_b6_a7_mm": round(cross_p2_n1, 4),
+                        }
+                    )
+                report["typec"] = typec_metrics
+                cx, cy = launch_p_pad["c"]
+                launch_layer = next(iter(launch_p_pad["layers"]), "")
                 if cross_face:
                     _add_finding(
                         pair_label,
@@ -891,16 +1042,20 @@ def check_diff_pairs(
                         "CROSS_FACE_USB_LAUNCH",
                         "HIGH",
                         (
-                            f"Type-C {conn_ref} cross-face launch detected ({launch_6}/{launch_7}): "
-                            f"cross skew A6-B7={cross_a6_b7:+.4f}mm / B6-A7={cross_b6_a7:+.4f}mm masks "
-                            f"true same-face skew A6-A7={skew_a:+.4f}mm, B6-B7={skew_b:+.4f}mm"
+                            f"Type-C {conn_ref} cross-face launch detected ({launch_p}/{launch_n}): "
+                            f"cross skew {p1_pin}-{n2_pin}={cross_p1_n2:+.4f}mm / "
+                            f"{p2_pin}-{n1_pin}={cross_p2_n1:+.4f}mm masks "
+                            f"true same-face skew {p1_pin}-{n1_pin}={skew_f1:+.4f}mm, "
+                            f"{p2_pin}-{n2_pin}={skew_f2:+.4f}mm"
                         ),
-                        layer=next(iter(typec[launch_6]["layers"]), ""),
+                        layer=launch_layer,
                         x=cx,
                         y=cy,
                         metrics=report["typec"],
                     )
-                worst_skew = max(abs(skew_a), abs(skew_b))
+                worst_skew = max(abs(primary_skew), abs(secondary_skew))
+                p_lbl = f"{primary_pins[0]}-{primary_pins[1]}"
+                s_lbl = f"{secondary_pins[0]}-{secondary_pins[1]}"
                 if worst_skew > skew_high_mm:
                     _add_finding(
                         pair_label,
@@ -910,9 +1065,10 @@ def check_diff_pairs(
                         "HIGH",
                         (
                             f"Type-C {conn_ref} same-face skew exceeds {skew_high_mm:.2f}mm: "
-                            f"A6-A7={skew_a:+.4f}mm, B6-B7={skew_b:+.4f}mm"
+                            f"{p_lbl}={primary_skew:+.4f}mm (primary), "
+                            f"{s_lbl}={secondary_skew:+.4f}mm (secondary)"
                         ),
-                        layer=next(iter(typec[launch_6]["layers"]), ""),
+                        layer=launch_layer,
                         x=cx,
                         y=cy,
                         metrics=report["typec"],
@@ -926,9 +1082,10 @@ def check_diff_pairs(
                         "MEDIUM",
                         (
                             f"Type-C {conn_ref} same-face skew exceeds {skew_med_mm:.2f}mm: "
-                            f"A6-A7={skew_a:+.4f}mm, B6-B7={skew_b:+.4f}mm"
+                            f"{p_lbl}={primary_skew:+.4f}mm (primary), "
+                            f"{s_lbl}={secondary_skew:+.4f}mm (secondary)"
                         ),
-                        layer=next(iter(typec[launch_6]["layers"]), ""),
+                        layer=launch_layer,
                         x=cx,
                         y=cy,
                         metrics=report["typec"],

@@ -257,6 +257,29 @@ def _decode_stroke_segments(poly: list) -> list[tuple[tuple[float, float], tuple
     return segs
 
 
+def _clean_pad_poly_ring(pts_mm: list[tuple[float, float]]) -> list[list[float]] | None:
+    """Validate and close-strip a board-mm custom polygon pad ring."""
+    clean = _normalize_poly_ring(pts_mm)
+    if len(clean) < 3:
+        return None
+    try:
+        from shapely.geometry import Polygon
+
+        poly = Polygon(clean)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        parts = _iter_polygons(poly)
+        if not parts:
+            return None
+        best = max(parts, key=lambda g: g.area)
+        if best.area <= 1e-6:
+            return None
+        ring = [[_r4(x), _r4(y)] for x, y in list(best.exterior.coords)[:-1]]
+        return ring if len(ring) >= 3 else None
+    except Exception:
+        return [[_r4(x), _r4(y)] for x, y in clean]
+
+
 def _extract_pad_dims(fb: dict) -> tuple[str, float, float, float, bool]:
     """Return `(shape, w_mm, h_mm, hole_mm, is_th)` from a `TPcbPad` dict."""
     dp = fb.get("defaultPad") or {}
@@ -691,6 +714,24 @@ def build_from_records(
                 arot = ((ang - p_ang) if mir else (ang + p_ang)) % 360.0
 
                 shp, w_mm, h_mm, hole_mm, is_th = _extract_pad_dims(fb)
+                dp = fb.get("defaultPad") or {}
+                ptype = str(dp.get("padType", "RECT")).upper()
+                pad_poly_ring: list[list[float]] | None = None
+                if ptype == "POLYGON" and dp.get("path"):
+                    subpaths = _extract_subpaths(dp["path"])
+                    raw_pts_mil = decode_single_polygon(subpaths[0]) if subpaths else []
+                    if len(raw_pts_mil) >= 3:
+                        # EasyEDA Pro footprint PAD.defaultPad.path uses footprint-local coords
+                        # relative to CANVAS.originX/Y (not relative to pad centerX/Y).
+                        pts_abs_mm: list[tuple[float, float]] = []
+                        for vx_mil, vy_mil in raw_pts_mil:
+                            vlx_mm = (vx_mil - fp_ox_mil) * MIL
+                            vly_mm = (vy_mil - fp_oy_mil) * MIL
+                            vax = cx_mm + vlx_mm * ce - (sy * vly_mm) * se
+                            vay = cy_mm + vlx_mm * se + (sy * vly_mm) * ce
+                            pts_abs_mm.append((vax, vay))
+                        pad_poly_ring = _clean_pad_poly_ring(pts_abs_mm)
+
                 plid = int(fb.get("layerId", LAYER_TOP))
                 if is_th or plid == LAYER_MULTI:
                     p_layers = list(layers)
@@ -707,29 +748,32 @@ def build_from_records(
                 ly0 = -dx * sv + dy * cv
                 lrot = ((ang - arot) if mir else (arot - ang)) % 360.0
 
-                comp_entry["pads"].append(
-                    {
-                        "pin": pin,
-                        "net": net,
-                        "layers": p_layers,
-                        "th": is_th,
-                        "hole": _r4(hole_mm) if is_th else 0.0,
-                        "ax": _r4(ax),
-                        "ay": _r4(ay),
-                        "arot": _r4(arot),
-                        "shape": shp,
-                        "w": _r4(w_mm),
-                        "h": _r4(h_mm),
-                        "lx": _r4(sx_twin * lx0),
-                        "ly": _r4(ly0),
-                        "lrot": _r4(lrot),
-                    }
-                )
-                ar = math.radians(arot)
-                ca_r, sa_r = math.cos(ar), math.sin(ar)
-                for kx, ky in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
-                    u, v = kx * w_mm / 2.0, ky * h_mm / 2.0
-                    pad_corners_abs.append((ax + u * ca_r - v * sa_r, ay + u * sa_r + v * ca_r))
+                pad_rec: dict[str, Any] = {
+                    "pin": pin,
+                    "net": net,
+                    "layers": p_layers,
+                    "th": is_th,
+                    "hole": _r4(hole_mm) if is_th else 0.0,
+                    "ax": _r4(ax),
+                    "ay": _r4(ay),
+                    "arot": _r4(arot),
+                    "shape": shp,
+                    "w": _r4(w_mm),
+                    "h": _r4(h_mm),
+                    "lx": _r4(sx_twin * lx0),
+                    "ly": _r4(ly0),
+                    "lrot": _r4(lrot),
+                }
+                if pad_poly_ring is not None:
+                    pad_rec["poly"] = pad_poly_ring
+                    pad_corners_abs.extend((pt[0], pt[1]) for pt in pad_poly_ring)
+                else:
+                    ar = math.radians(arot)
+                    ca_r, sa_r = math.cos(ar), math.sin(ar)
+                    for kx, ky in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+                        u, v = kx * w_mm / 2.0, ky * h_mm / 2.0
+                        pad_corners_abs.append((ax + u * ca_r - v * sa_r, ay + u * sa_r + v * ca_r))
+                comp_entry["pads"].append(pad_rec)
             elif ft == "LINE" and int(fb.get("layerId", 0)) in (LAYER_TOP_SILK, LAYER_BOT_SILK):
                 for px_k, py_k in (("startX", "startY"), ("endX", "endY")):
                     lx_mm = (float(fb.get(px_k, 0.0)) - fp_ox_mil) * MIL
@@ -760,26 +804,38 @@ def build_from_records(
         if h.get("type") == "PAD":
             stray_pads += 1
             shp, w_mm, h_mm, hole_mm, is_th = _extract_pad_dims(b)
+            dp = b.get("defaultPad") or {}
+            ptype = str(dp.get("padType", "RECT")).upper()
+            free_poly_ring: list[list[float]] | None = None
+            if ptype == "POLYGON" and dp.get("path"):
+                subpaths = _extract_subpaths(dp["path"])
+                raw_pts_mil = decode_single_polygon(subpaths[0]) if subpaths else []
+                if len(raw_pts_mil) >= 3:
+                    # Board-level free PAD.defaultPad.path is already in PCB mil coordinates.
+                    free_poly_ring = _clean_pad_poly_ring(
+                        [(vx_mil * MIL - ox, vy_mil * MIL - oy) for vx_mil, vy_mil in raw_pts_mil]
+                    )
             plid = int(b.get("layerId", LAYER_MULTI))
             p_layers = list(layers) if (is_th or plid == LAYER_MULTI) else [cu_map.get(plid, "TOP")]
-            free_pads.append(
-                {
-                    "pin": str(b.get("num", str(stray_pads))),
-                    "net": str(b.get("netName") or ""),
-                    "layers": p_layers,
-                    "th": is_th,
-                    "hole": _r4(hole_mm) if is_th else 0.0,
-                    "ax": _r4(float(b.get("centerX", 0.0)) * MIL - ox),
-                    "ay": _r4(float(b.get("centerY", 0.0)) * MIL - oy),
-                    "arot": _r4(float(b.get("padAngle", 0.0)) % 360.0),
-                    "shape": shp,
-                    "w": _r4(w_mm),
-                    "h": _r4(h_mm),
-                    "lx": 0.0,
-                    "ly": 0.0,
-                    "lrot": 0.0,
-                }
-            )
+            free_rec: dict[str, Any] = {
+                "pin": str(b.get("num", str(stray_pads))),
+                "net": str(b.get("netName") or ""),
+                "layers": p_layers,
+                "th": is_th,
+                "hole": _r4(hole_mm) if is_th else 0.0,
+                "ax": _r4(float(b.get("centerX", 0.0)) * MIL - ox),
+                "ay": _r4(float(b.get("centerY", 0.0)) * MIL - oy),
+                "arot": _r4(float(b.get("padAngle", 0.0)) % 360.0),
+                "shape": shp,
+                "w": _r4(w_mm),
+                "h": _r4(h_mm),
+                "lx": 0.0,
+                "ly": 0.0,
+                "lrot": 0.0,
+            }
+            if free_poly_ring is not None:
+                free_rec["poly"] = free_poly_ring
+            free_pads.append(free_rec)
     if free_pads:
         comps["_FREE_PADS"] = {
             "pkg": "FREE_PADS",

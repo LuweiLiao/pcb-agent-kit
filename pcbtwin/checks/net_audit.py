@@ -25,9 +25,11 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.strtree import STRtree
 
 from pcbtwin.checks._geom import (
+    POWER_OR_GND_NET_RE,
     arc_polyline,
     board_layers,
     effective_pad_geoms,
+    is_power_or_gnd_net,
     iter_merged_primitives,
     region_polygon,
 )
@@ -1383,20 +1385,41 @@ def _score_simple_branch(
 def _detect_pretzel_branches(
     tracks: list[dict[str, Any]],
     *,
+    regions: list[dict[str, Any]] | None = None,
     max_branch_turn_deg: float = 225.0,
     min_reversals: int = 2,
     max_branch_segs: int = 6,
+    min_weave_ratio: float = 1.35,
 ) -> list[dict[str, Any]]:
     """Detect S-curve via-slalom / multi-jog 'pretzel' branches on each copper layer."""
     if max_branch_turn_deg <= 0:
         return []
 
+    reg_by_layer: dict[str, Any] = {}
+    if regions:
+        from shapely.ops import unary_union
+
+        grouped: dict[str, list[Any]] = collections.defaultdict(list)
+        for rg in regions:
+            poly = region_polygon(rg)
+            if not poly.is_empty:
+                grouped[str(rg.get("layer", ""))].append(poly)
+        for lay, polys in grouped.items():
+            if polys:
+                reg_by_layer[lay] = unary_union(polys).buffer(0.02)
+
     by_layer: dict[str, list[tuple[tuple[float, float], tuple[float, float]]]] = collections.defaultdict(list)
     for t in tracks:
         lay = str(t.get("layer", ""))
+        reg_u = reg_by_layer.get(lay)
         for a, b in _track_straight_segments(t):
-            if math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-4:
-                by_layer[lay].append((a, b))
+            if math.hypot(b[0] - a[0], b[1] - a[1]) <= 1e-4:
+                continue
+            # Short tie-lines/stubs wholly inside a same-layer same-net solid copper region
+            # are electrically absorbed by the plane/island and should not trigger PRETZEL.
+            if reg_u is not None and reg_u.covers(LineString([a, b])):
+                continue
+            by_layer[lay].append((a, b))
 
     hits: list[dict[str, Any]] = []
     for lay, segs in sorted(by_layer.items()):
@@ -1462,27 +1485,26 @@ def _detect_pretzel_branches(
             sc = _score_simple_branch(lay, path)
             if sc is None or sc["length_mm"] < 1.0:
                 continue
-            is_weave = sc["reversals"] >= min_reversals and sc["cum_turn_deg"] >= max_branch_turn_deg
+            is_weave = (
+                sc["reversals"] >= min_reversals
+                and sc["cum_turn_deg"] >= max_branch_turn_deg
+                and sc["branch_ratio"] >= min_weave_ratio
+            )
             is_stair = (
                 sc["segs"] >= max_branch_segs
                 and sc["cum_turn_deg"] >= max_branch_turn_deg
-                and sc["branch_ratio"] >= 1.35
+                and sc["branch_ratio"] >= min_weave_ratio
             )
             if is_weave or is_stair:
                 hits.append(sc)
     return hits
 
 
-_POWER_NET_RE = re.compile(
-    r"^(?:[+-]?\d+(?:\.\d+)?V\d*|"
-    r"V(?:BUS|DD|CC|BAT|IN|OUT|SYS|MOT|PWR|CAP|REF|ANA|DIG|CORE|IO|AUX|DRV|REG|SUP)|"
-    r"(?:AVDD|DVDD|PVDD|PVCC|AVCC|DVCC|DCBUS|PWR|POWER|PGND|AGND)(?:$|[_0-9A-Z]))",
-    re.IGNORECASE,
-)
+_POWER_NET_RE = POWER_OR_GND_NET_RE
 
 
 def _is_power_net_name(net: str) -> bool:
-    return bool(_POWER_NET_RE.match(str(net or "").strip()))
+    return is_power_or_gnd_net(net)
 
 
 def _extract_layer_carrier_branches(
@@ -1683,16 +1705,17 @@ def _classify_typec_ab_bridge(
     u_turns: list[dict[str, Any]],
     pretzels: list[dict[str, Any]],
     *,
+    comp_pkgs: dict[str, str] | None = None,
     actual: float,
     mst: float,
     min_ratio: float,
     min_extra_mm: float,
     max_compact_stub_mm: float = 5.5,
 ) -> dict[str, Any] | None:
-    """Detect compact USB Type-C A/B dual-face short bridges (A6/B6 or A7/B7).
+    """Detect compact USB Type-C dual-face short bridges (A6/B6, A7/B7, or numeric 2-pin).
 
     Returns annotation metadata for ``detour-audit``; sets ``exempt=True`` only
-    when ``u_turns==0``, ``pretzels==0``, the A/B stub is compact, and removing
+    when ``u_turns==0``, ``pretzels==0``, the dual-face stub is compact, and removing
     the redundant face-bridge overhead brings the main trunk back within the
     detour thresholds. Genuine large decoupling bulges or U-turns stay flagged.
     """
@@ -1700,7 +1723,16 @@ def _classify_typec_ab_bridge(
         return None
     from pcbtwin.checks.diff_pair import typec_ab_bridge_stats
 
-    ab = typec_ab_bridge_stats(net, pad_recs, tracks, arcs, vias, regions, ordered_layers)
+    ab = typec_ab_bridge_stats(
+        net,
+        pad_recs,
+        tracks,
+        arcs,
+        vias,
+        regions,
+        ordered_layers,
+        comp_pkgs=comp_pkgs,
+    )
     if ab is None:
         return None
     conn_ref = ab["connector"]
@@ -1764,6 +1796,10 @@ def scan_detour_audit(
     """
     skip = {"GND"} if skip_nets is None else set(skip_nets)
     ordered_layers = board_layers(board)
+    comp_pkgs = {
+        str(ref): str(comp.get("pkg") or "")
+        for ref, comp in board.get("comps", {}).items()
+    }
     pads = effective_pad_geoms(board, placements)
     tracks, vias, arcs, regions = iter_merged_primitives(board, route)
 
@@ -1815,6 +1851,7 @@ def scan_detour_audit(
             u_turns.extend(_detect_track_u_turns(t, min_u_turn_mm=min_u_turn_mm))
         pretzels = _detect_pretzel_branches(
             net_tracks[net],
+            regions=net_regions[net],
             max_branch_turn_deg=max_branch_turn_deg,
             min_reversals=min_reversals,
             max_branch_segs=max_branch_segs,
@@ -1849,6 +1886,7 @@ def scan_detour_audit(
                     ordered_layers,
                     u_turns,
                     pretzels,
+                    comp_pkgs=comp_pkgs,
                     actual=actual,
                     mst=mst,
                     min_ratio=min_ratio,

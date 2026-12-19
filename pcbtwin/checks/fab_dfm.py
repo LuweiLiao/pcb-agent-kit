@@ -23,23 +23,17 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.strtree import STRtree
 
 from pcbtwin.checks._geom import (
+    POWER_OR_GND_NET_RE,
     apply_drop_ad,
     arc_polyline,
     board_layers,
     effective_pad_geoms,
+    is_power_or_gnd_net,
     iter_merged_primitives,
     unwrap_route,
 )
 
-_DEFAULT_POWER_GND_RE = re.compile(
-    r"^(?:(?:GND|PGND|AGND|DGND|HGND|SGND|CGND|EARTH|CHASSIS|"
-    r"VCC|VDD|VSS|VBAT|VIN|VBUS|VM|VPWR|VSYS|VCORE|"
-    r"AVCC|AVDD|DVDD|DVSS|AVSS|PVDD|PVSS|VREF|VDDIO|VCCA|VCCD)"
-    r"(?:[_-](?!EN$|DIS$|DET$|MON(?:[_-]|$)|SEL$|RST$|CTRL$|CTL$|SENSE$|FAULT$|FLAG$|"
-    r"PG$|OK$|STAT$|SW$|FB$|GATE$|DRV$|SHDN$|ON$|OFF$)[A-Z0-9]+)*|"
-    r"[+-]?\d+(?:V\d*|\.\d+V).*|PWR[_-].*)$",
-    re.IGNORECASE,
-)
+_DEFAULT_POWER_GND_RE = POWER_OR_GND_NET_RE
 
 
 def _poly_from_spec(spec: Any) -> Polygon | None:
@@ -60,7 +54,7 @@ def _is_power_or_gnd(net: str, extra_power_nets: set[str]) -> bool:
         return True
     if net in extra_power_nets:
         return True
-    return bool(_DEFAULT_POWER_GND_RE.match(net.strip()))
+    return is_power_or_gnd_net(net)
 
 
 def _extract_elementary_segments(

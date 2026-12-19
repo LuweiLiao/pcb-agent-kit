@@ -7,12 +7,35 @@ matching the ``board.json`` and ``scenario.json`` schemas produced by
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from shapely.affinity import rotate
 from shapely.geometry import LineString, Point, Polygon, box
 
 DEFAULT_LAYERS: tuple[str, ...] = ("TOP", "BOT")
+
+POWER_OR_GND_NET_RE = re.compile(
+    r"^(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
+    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
+    r"(?:"
+    r"(?:[A-Z0-9]+[_-])*(?:GND|PGND|AGND|DGND|HGND|SGND|CGND|EARTH|CHASSIS|"
+    r"VCC|VDD|VDDA|VSS|VBAT|VIN|VOUT|VBUS|VM|VMOT|VPWR|VSYS|VCORE|VCAP|"
+    r"AVCC|AVDD|DVDD|DVSS|AVSS|PVDD|PVSS|PVCC|DVCC|VREF|VDDIO|VCCA|VCCD|"
+    r"VANA|VDIG|VIO|VAUX|VDRV|VREG|VSUP|DCBUS|PWR|POWER)"
+    r"(?:\d+V\d*|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+)*"
+    r"|(?:[A-Z0-9]+[_-])*(?:[ADPM]?\d+V\d*|[+-]?\d+(?:\.\d+)?V\d*|V\d+P\d+)(?:[_-][A-Z0-9]+)*"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_power_or_gnd_net(net: str) -> bool:
+    """Return True for power/ground rail names while excluding control/sense suffixes."""
+    s = str(net or "").strip()
+    if not s:
+        return False
+    return bool(POWER_OR_GND_NET_RE.match(s))
 
 
 def unwrap_route(route: dict[str, Any] | None) -> dict[str, Any]:
@@ -133,6 +156,32 @@ def transform_local_points(
     return out
 
 
+def _transform_pad_poly(
+    poly_pts: list[Any],
+    comp: dict[str, Any],
+    placement: dict[str, Any],
+) -> list[tuple[float, float]]:
+    """Transform a board-mm pad polygon ring from baseline component pose to override pose."""
+    cx_b, cy_b, _rot_b, mir_b, vrot_b = resolve_comp_pose(comp, None)
+    cx, cy, _rot, mir, vrot = resolve_comp_pose(comp, placement)
+    vr_b = math.radians(vrot_b)
+    cv_b, sv_b = math.cos(vr_b), math.sin(vr_b)
+    sx_b = -1.0 if mir_b else 1.0
+    vr = math.radians(vrot)
+    cv, sv = math.cos(vr), math.sin(vr)
+    sx = -1.0 if mir else 1.0
+    out: list[tuple[float, float]] = []
+    for pt in poly_pts:
+        dx = float(pt[0]) - cx_b
+        dy = float(pt[1]) - cy_b
+        lx = sx_b * (dx * cv_b + dy * sv_b)
+        ly = -dx * sv_b + dy * cv_b
+        ax = cx + sx * lx * cv - ly * sv
+        ay = cy + sx * lx * sv + ly * cv
+        out.append((round(ax, 4), round(ay, 4)))
+    return out
+
+
 def pad_polygon(
     ax: float,
     ay: float,
@@ -140,8 +189,15 @@ def pad_polygon(
     h: float,
     shape: str = "rect",
     arot: float = 0.0,
+    *,
+    poly: list[Any] | None = None,
 ) -> Polygon:
-    """Build a Shapely polygon for an SMD or through-hole pad."""
+    """Build a Shapely polygon for an SMD, through-hole, or custom polygon pad."""
+    if poly and len(poly) >= 3:
+        ring = [(float(pt[0]), float(pt[1])) for pt in poly]
+        g = Polygon(ring).buffer(0)
+        if not g.is_empty and g.area > 1e-9:
+            return g
     w = max(float(w), 1e-4)
     h = max(float(h), 1e-4)
     shp = str(shape or "rect").lower()
@@ -150,12 +206,12 @@ def pad_polygon(
     if shp == "oval":
         r = min(w, h) / 2.0
         inner = box(ax - w / 2.0 + r, ay - h / 2.0 + r, ax + w / 2.0 - r, ay + h / 2.0 - r)
-        poly = inner.buffer(r, quad_segs=12)
+        poly_g = inner.buffer(r, quad_segs=12)
     else:
-        poly = box(ax - w / 2.0, ay - h / 2.0, ax + w / 2.0, ay + h / 2.0)
+        poly_g = box(ax - w / 2.0, ay - h / 2.0, ax + w / 2.0, ay + h / 2.0)
     if abs(arot % 360.0) > 1e-6:
-        poly = rotate(poly, arot, origin=(ax, ay))
-    return poly
+        poly_g = rotate(poly_g, arot, origin=(ax, ay))
+    return poly_g
 
 
 def effective_pad_geoms(
@@ -197,28 +253,37 @@ def effective_pad_geoms(
                 arot = ((rot - lrot) if mir else (rot + lrot)) % 360.0
                 pad_layers = set(layers_all) if th else {side}
 
+            raw_poly = pad.get("poly")
+            eff_poly: list[tuple[float, float]] | None = None
+            if isinstance(raw_poly, (list, tuple)) and len(raw_poly) >= 3:
+                if ov is None:
+                    eff_poly = [(float(pt[0]), float(pt[1])) for pt in raw_poly]
+                else:
+                    eff_poly = _transform_pad_poly(list(raw_poly), comp, ov)
+
             w = float(pad.get("w", 0.3))
             h = float(pad.get("h", w))
             shape = str(pad.get("shape", "rect"))
             pin = str(pad.get("pin", idx + 1))
-            out.append(
-                {
-                    "ref": ref,
-                    "pin": pin,
-                    "id": f"{ref}.{pin}",
-                    "net": str(pad.get("net") or ""),
-                    "layers": pad_layers,
-                    "c": (ax, ay),
-                    "g": pad_polygon(ax, ay, w, h, shape=shape, arot=arot),
-                    "w": w,
-                    "h": h,
-                    "arot": arot,
-                    "shape": shape,
-                    "th": th,
-                    "hole": hole,
-                    "side": side,
-                }
-            )
+            rec: dict[str, Any] = {
+                "ref": ref,
+                "pin": pin,
+                "id": f"{ref}.{pin}",
+                "net": str(pad.get("net") or ""),
+                "layers": pad_layers,
+                "c": (ax, ay),
+                "g": pad_polygon(ax, ay, w, h, shape=shape, arot=arot, poly=eff_poly),
+                "w": w,
+                "h": h,
+                "arot": arot,
+                "shape": shape,
+                "th": th,
+                "hole": hole,
+                "side": side,
+            }
+            if eff_poly is not None:
+                rec["poly"] = eff_poly
+            out.append(rec)
     return out
 
 

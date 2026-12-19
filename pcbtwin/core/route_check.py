@@ -24,7 +24,30 @@ def _seg_dist(p, a, b):
     return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
 
 
+def _point_in_or_near_poly(pt, ring, tol=0.0):
+    px, py = float(pt[0]), float(pt[1])
+    xs = [float(q[0]) for q in ring]
+    ys = [float(q[1]) for q in ring]
+    if px < min(xs) - tol or px > max(xs) + tol or py < min(ys) - tol or py > max(ys) + tol:
+        return False
+    n = len(ring)
+    inside = False
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(ring[i][0]), float(ring[i][1])
+        xj, yj = float(ring[j][0]), float(ring[j][1])
+        if _seg_dist((px, py), (xi, yi), (xj, yj)) <= tol:
+            return True
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi + 1e-30) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
 def _in_pad(p, pt, tol=0.0):
+    poly = p.get('poly')
+    if poly and len(poly) >= 3:
+        return _point_in_or_near_poly(pt, poly, tol=tol)
     a = -math.radians(p['arot'])
     dx, dy = pt[0] - p['ax'], pt[1] - p['ay']
     u = dx * math.cos(a) - dy * math.sin(a)
@@ -77,6 +100,14 @@ def effective_pads(board, placements=None):
         vr = math.radians(vrot)
         cv, sv = math.cos(vr), math.sin(vr)
         sx = -1.0 if mir else 1.0
+        cx_b = float(c.get('x', 0.0))
+        cy_b = float(c.get('y', 0.0))
+        mir_b = bool(c.get('mirror', False))
+        rot_b = float(c.get('rot', 0.0)) % 360.0
+        vrot_b = float(c.get('vrot', (-rot_b if mir_b else rot_b) % 360.0))
+        vr_b = math.radians(vrot_b)
+        cv_b, sv_b = math.cos(vr_b), math.sin(vr_b)
+        sx_b = -1.0 if mir_b else 1.0
         for p in c['pads']:
             if not p.get('net'):
                 continue
@@ -86,6 +117,18 @@ def effective_pads(board, placements=None):
             lrot = float(p.get('lrot', 0.0))
             arot = ((rot - lrot) if mir else (rot + lrot)) % 360.0
             np = dict(p, ax=round(ax, 4), ay=round(ay, 4), arot=arot)
+            if p.get('poly') and len(p['poly']) >= 3:
+                new_poly = []
+                for q in p['poly']:
+                    dx_p = float(q[0]) - cx_b
+                    dy_p = float(q[1]) - cy_b
+                    lx_p = sx_b * (dx_p * cv_b + dy_p * sv_b)
+                    ly_p = -dx_p * sv_b + dy_p * cv_b
+                    new_poly.append([
+                        round(cx + sx * lx_p * cv - ly_p * sv, 4),
+                        round(cy + sx * lx_p * sv + ly_p * cv, 4),
+                    ])
+                np['poly'] = new_poly
             if not p.get('th'):
                 np['layers'] = ['BOT' if mir else 'TOP']
             pads_of.setdefault(p['net'], []).append(np)
@@ -133,10 +176,15 @@ def _build_region_poly(outer, holes=None):
 
 
 def _pad_geom(p):
-    """Return a Shapely geometry matching `_in_pad` (circle or rotated rectangle)."""
+    """Return a Shapely geometry matching `_in_pad` (custom polygon, circle, or rotated rectangle)."""
     from shapely.affinity import rotate
-    from shapely.geometry import Point, box
+    from shapely.geometry import Point, Polygon, box
 
+    poly = p.get('poly')
+    if poly and len(poly) >= 3:
+        g = Polygon([(float(q[0]), float(q[1])) for q in poly]).buffer(0)
+        if not g.is_empty and g.area > 1e-9:
+            return g
     ax, ay = float(p['ax']), float(p['ay'])
     w = max(float(p.get('w', 0.0)), 1e-4)
     h = max(float(p.get('h', w)), 1e-4)
@@ -244,7 +292,12 @@ def copper(board, design):
 
 
 def _seg_hits_pad(p, a, b, tol):
-    """线段任一点落进焊盘（按 0.03 mm 取点）。"""
+    """线段任一点落进焊盘（polygon 焊盘用精确几何距离，其余按 0.03 mm 取点）。"""
+    poly = p.get('poly')
+    if poly and len(poly) >= 3:
+        from shapely.geometry import LineString
+
+        return _pad_geom(p).distance(LineString([a, b])) <= tol
     n = max(1, int(math.dist(a, b) / 0.03))
     return any(_in_pad(p, (a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n), tol) for k in range(n + 1))
 

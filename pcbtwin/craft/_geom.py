@@ -32,6 +32,41 @@ def via_layers_span(
     return set(all_layers)
 
 
+def _transform_pad_poly(
+    poly_pts: list[Any],
+    comp: dict[str, Any],
+    ov: dict[str, Any],
+) -> list[tuple[float, float]]:
+    """Transform a board-mm pad polygon ring from baseline component pose to override pose."""
+    mir_b = bool(comp.get("mirror", False))
+    rot_b = float(comp.get("rot", 0.0)) % 360.0
+    vrot_b = float(comp.get("vrot", (-rot_b if mir_b else rot_b) % 360.0))
+    cx_b, cy_b = float(comp.get("x", 0.0)), float(comp.get("y", 0.0))
+    vr_b = math.radians(vrot_b)
+    cv_b, sv_b = math.cos(vr_b), math.sin(vr_b)
+    sx_b = -1.0 if mir_b else 1.0
+
+    cx = float(ov.get("x", cx_b))
+    cy = float(ov.get("y", cy_b))
+    mir = bool(ov.get("mirror", mir_b))
+    rot = float(ov.get("rot", rot_b)) % 360.0
+    vrot = float(ov.get("vrot", (-rot if mir else rot) % 360.0))
+    vr = math.radians(vrot)
+    cv, sv = math.cos(vr), math.sin(vr)
+    sx = -1.0 if mir else 1.0
+
+    out: list[tuple[float, float]] = []
+    for pt in poly_pts:
+        dx = float(pt[0]) - cx_b
+        dy = float(pt[1]) - cy_b
+        lx = sx_b * (dx * cv_b + dy * sv_b)
+        ly = -dx * sv_b + dy * cv_b
+        ax = cx + sx * lx * cv - ly * sv
+        ay = cy + sx * lx * sv + ly * cv
+        out.append((round(ax, 5), round(ay, 5)))
+    return out
+
+
 def pad_polygon(
     x: float,
     y: float,
@@ -39,8 +74,14 @@ def pad_polygon(
     w: float,
     h: float,
     arot: float = 0.0,
+    *,
+    poly: list[Any] | None = None,
 ) -> Polygon:
-    """Build a Shapely polygon for a circular, oval, or rectangular pad."""
+    """Build a Shapely polygon for a circular, oval, rectangular, or custom polygon pad."""
+    if poly and len(poly) >= 3:
+        g = Polygon([(float(pt[0]), float(pt[1])) for pt in poly]).buffer(0)
+        if not g.is_empty and g.area > 1e-9:
+            return g
     w = max(float(w), 1e-4)
     h = max(float(h), 1e-4)
     shp = (shape or "rect").lower()
@@ -93,22 +134,29 @@ def extract_pads(
                 w = float(p["w"])
                 h = float(p["h"])
                 shp = str(p.get("shape", "rect"))
-                out.append(
-                    {
-                        "ref": str(ref),
-                        "pin": str(p["pin"]),
-                        "net": str(p.get("net") or ""),
-                        "layers": ls,
-                        "c": (ax, ay),
-                        "g": pad_polygon(ax, ay, shp, w, h, arot),
-                        "hole": hole if th else 0.0,
-                        "th": th,
-                        "shape": shp,
-                        "w": w,
-                        "h": h,
-                        "arot": arot,
-                    }
+                raw_poly = p.get("poly")
+                eff_poly = (
+                    [(float(pt[0]), float(pt[1])) for pt in raw_poly]
+                    if isinstance(raw_poly, (list, tuple)) and len(raw_poly) >= 3
+                    else None
                 )
+                rec: dict[str, Any] = {
+                    "ref": str(ref),
+                    "pin": str(p["pin"]),
+                    "net": str(p.get("net") or ""),
+                    "layers": ls,
+                    "c": (ax, ay),
+                    "g": pad_polygon(ax, ay, shp, w, h, arot, poly=eff_poly),
+                    "hole": hole if th else 0.0,
+                    "th": th,
+                    "shape": shp,
+                    "w": w,
+                    "h": h,
+                    "arot": arot,
+                }
+                if eff_poly is not None:
+                    rec["poly"] = eff_poly
+                out.append(rec)
             continue
 
         cx = float(ov.get("x", comp.get("x", 0.0)))
@@ -133,22 +181,29 @@ def extract_pads(
             w = float(p["w"])
             h = float(p["h"])
             shp = str(p.get("shape", "rect"))
-            out.append(
-                {
-                    "ref": str(ref),
-                    "pin": str(p["pin"]),
-                    "net": str(p.get("net") or ""),
-                    "layers": ls,
-                    "c": (ax, ay),
-                    "g": pad_polygon(ax, ay, shp, w, h, arot),
-                    "hole": hole if th else 0.0,
-                    "th": th,
-                    "shape": shp,
-                    "w": w,
-                    "h": h,
-                    "arot": arot,
-                }
+            raw_poly = p.get("poly")
+            eff_poly = (
+                _transform_pad_poly(list(raw_poly), comp, ov)
+                if isinstance(raw_poly, (list, tuple)) and len(raw_poly) >= 3
+                else None
             )
+            rec = {
+                "ref": str(ref),
+                "pin": str(p["pin"]),
+                "net": str(p.get("net") or ""),
+                "layers": ls,
+                "c": (ax, ay),
+                "g": pad_polygon(ax, ay, shp, w, h, arot, poly=eff_poly),
+                "hole": hole if th else 0.0,
+                "th": th,
+                "shape": shp,
+                "w": w,
+                "h": h,
+                "arot": arot,
+            }
+            if eff_poly is not None:
+                rec["poly"] = eff_poly
+            out.append(rec)
     return out
 
 
