@@ -109,6 +109,8 @@ def _cmd_parse_easyeda(args: argparse.Namespace) -> int:
                 "cutouts": len(out.get("cutouts", [])),
                 "layers": out["layers"],
                 "origin_mil": out["origin_mil"],
+                "pours_decoded": s.get("pours_decoded", 0),
+                "thermal_spokes_decoded": s.get("thermal_spokes_decoded", 0),
                 "missing_footprints": s.get("missing_footprints", 0),
             },
             ensure_ascii=False,
@@ -322,6 +324,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         placements=placements,
         bulge_ratio=args.bulge_ratio,
         short_seg_mm=args.short_seg,
+        allow_pofv=bool(args.allow_pofv),
+        pofv_pads=set(args.pofv_pads) if args.pofv_pads else None,
     )
     if args.montage_dir:
         pages = render_net_montage(
@@ -342,6 +346,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "total": report["total"],
+                "defect_total": report.get("defect_total", report["total"]),
+                "info_total": report.get("info_total", 0),
                 "summary": report["summary"],
                 "montage_pages": len(report.get("montage_pages", [])),
             },
@@ -349,6 +355,51 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def _cmd_diff_check(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import check_diff_pairs
+    from pcbtwin.checks._geom import apply_drop_ad
+
+    board = _load_json(args.board)
+    scen = _load_json(args.scenario) if args.scenario else {}
+    route, placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
+    board, route = apply_drop_ad(board, route)
+    manual_pairs: list[tuple[str, str]] = []
+    for raw in args.pair:
+        if ":" not in raw:
+            raise SystemExit(f"Expected NET_P:NET_N in --pair, got {raw!r}")
+        np_name, nn_name = raw.split(":", 1)
+        manual_pairs.append((np_name.strip(), nn_name.strip()))
+    auto = bool(args.auto) or not manual_pairs
+    report = check_diff_pairs(
+        board,
+        route,
+        pairs=manual_pairs or None,
+        auto=auto,
+        placements=placements,
+        skew_med_mm=args.skew_med,
+        skew_high_mm=args.skew_high,
+        max_gap_mm=args.max_gap,
+        gap_ratio=args.gap_ratio,
+        coupling_window_mm=args.coupling_window,
+    )
+    if args.output:
+        _save_json(args.output, report)
+    print(
+        json.dumps(
+            {
+                "ok": report["ok"],
+                "pair_count": report["pair_count"],
+                "finding_count": report["finding_count"],
+                "high_count": report["high_count"],
+                "medium_count": report["medium_count"],
+                "summary": report["summary"],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if report["ok"] else 2
 
 
 def _cmd_detour_audit(args: argparse.Namespace) -> int:
@@ -1351,11 +1402,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--skip-nets", nargs="*", default=["GND"])
     p_aud.add_argument("--bulge-ratio", type=float, default=1.6)
     p_aud.add_argument("--short-seg", type=float, default=0.25)
+    p_aud.add_argument("--allow-pofv", action="store_true", help="Allow via-in-pad (VIPPO/POFV) on non-EP SMD pads")
+    p_aud.add_argument("--pofv-pads", nargs="*", default=[], help="Explicit pad/ref exemptions for POFV (e.g. U3.12 C1.*)")
     p_aud.add_argument("--cols", type=int, default=4)
     p_aud.add_argument("--rows", type=int, default=3)
     p_aud.add_argument("--tile-px", type=int, default=360)
     p_aud.add_argument("-o", "--output", default="")
     p_aud.set_defaults(func=_cmd_audit)
+
+    # diff-check
+    p_dif = sub.add_parser(
+        "diff-check",
+        help="Audit differential pairs for end-to-end/Type-C same-face skew, decoupling, and via symmetry",
+    )
+    p_dif.add_argument("board", help="board.json path")
+    p_dif.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
+    p_dif.add_argument("--pair", nargs="*", default=[], help="Manual differential pair specs NET_P:NET_N")
+    p_dif.add_argument("--auto", action="store_true", help="Also auto-detect differential pairs alongside --pair")
+    p_dif.add_argument("--skew-med", type=float, default=0.15, help="MEDIUM skew threshold in mm (default: 0.15)")
+    p_dif.add_argument("--skew-high", type=float, default=0.50, help="HIGH skew threshold in mm (default: 0.50)")
+    p_dif.add_argument("--max-gap", type=float, default=0.80, help="Max allowed local edge gap in mm before decoupling flag (default: 0.80)")
+    p_dif.add_argument("--gap-ratio", type=float, default=2.5, help="Max-to-median edge gap ratio for decoupling flag (default: 2.5)")
+    p_dif.add_argument("--coupling-window", type=float, default=2.5, help="Search window in mm for co-layer partner coupling (default: 2.5)")
+    p_dif.add_argument("-o", "--output", default="")
+    p_dif.set_defaults(func=_cmd_diff_check)
 
     # detour-audit
     p_det = sub.add_parser(

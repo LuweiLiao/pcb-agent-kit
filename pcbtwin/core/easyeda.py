@@ -195,6 +195,68 @@ def decode_single_polygon(poly: list) -> list[tuple[float, float]]:
     return pts
 
 
+def _decode_stroke_segments(poly: list) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Decode an EasyEDA stroke path (`fill=False`) into raw-unit line segments.
+
+    Preserves open polylines, closing edges of closed loops (`R`, `CIRCLE`, or
+    matching start/end vertices), and sampled `ARC`/`CARC`/`C` segments.
+    """
+    if not isinstance(poly, list) or not poly:
+        return []
+    head = poly[0]
+    if head in ("R", "CIRCLE"):
+        pts = decode_single_polygon(poly)
+        if len(pts) < 2:
+            return []
+        return [(pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))]
+
+    if len(poly) < 2 or not isinstance(poly[0], (int, float)):
+        return []
+    pts = [(float(poly[0]), float(poly[1]))]
+    i = 2
+    mode = "L"
+    while i < len(poly):
+        tok = poly[i]
+        if isinstance(tok, str):
+            mode = tok.upper()
+            i += 1
+            continue
+        if mode == "L":
+            if i + 1 >= len(poly):
+                break
+            pts.append((float(poly[i]), float(poly[i + 1])))
+            i += 2
+        elif mode in ("ARC", "CARC"):
+            if i + 2 >= len(poly):
+                break
+            ang = float(poly[i])
+            ex, ey = float(poly[i + 1]), float(poly[i + 2])
+            sx, sy = pts[-1]
+            pts.extend(_sample_arc_points(sx, sy, ex, ey, ang))
+            i += 3
+        elif mode == "C":
+            if i + 5 >= len(poly):
+                break
+            x1, y1 = pts[-1]
+            x2, y2, x3, y3, x4, y4 = (float(poly[i + k]) for k in range(6))
+            for step in range(1, 9):
+                t = step / 8.0
+                mt = 1.0 - t
+                bx = mt**3 * x1 + 3 * mt**2 * t * x2 + 3 * mt * t**2 * x3 + t**3 * x4
+                by = mt**3 * y1 + 3 * mt**2 * t * y2 + 3 * mt * t**2 * y3 + t**3 * y4
+                pts.append((bx, by))
+            i += 6
+        else:
+            i += 1
+
+    segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for k in range(len(pts) - 1):
+        p1, p2 = pts[k], pts[k + 1]
+        if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 1e-6:
+            segs.append((p1, p2))
+    return segs
+
+
 def _extract_pad_dims(fb: dict) -> tuple[str, float, float, float, bool]:
     """Return `(shape, w_mm, h_mm, hole_mm, is_th)` from a `TPcbPad` dict."""
     dp = fb.get("defaultPad") or {}
@@ -430,11 +492,26 @@ def _detect_pour_scale_mm(pour_body: dict, poured_body: dict) -> float:
         pr_pts.extend(decode_single_polygon(sub))
 
     pd_pts: list[tuple[float, float]] = []
+    spoke_pts: list[tuple[float, float]] = []
     for fill in poured_body.get("pourFill") or []:
-        if not isinstance(fill, dict) or fill.get("fill") is False:
+        if not isinstance(fill, dict):
+            continue
+        if fill.get("fill") is False:
+            try:
+                sw = float(fill.get("strokeWidth") or 0.0)
+            except (TypeError, ValueError):
+                sw = 0.0
+            if sw > 0.0:
+                for sub in _extract_subpaths(fill.get("path")):
+                    for p1, p2 in _decode_stroke_segments(sub):
+                        spoke_pts.append(p1)
+                        spoke_pts.append(p2)
             continue
         for sub in _extract_subpaths(fill.get("path")):
             pd_pts.extend(decode_single_polygon(sub))
+
+    if not pd_pts:
+        pd_pts = spoke_pts
 
     if pr_pts and pd_pts:
         pr_span = max(
@@ -789,8 +866,9 @@ def build_from_records(
                     pts_mm = [[_r4(x * MIL - ox), _r4(y * MIL - oy)] for x, y in pts_mil]
                     regions.append([cu_map[lid], net, pts_mm, []])
 
-    # Decode POUR / POURED solid copper regions (separating outer islands and inner holes)
+    # Decode POUR / POURED solid copper regions and thermal-relief spoke strokes
     pours_decoded = 0
+    thermal_spokes_decoded = 0
     for hid, pb in poured_records:
         pour_id = ""
         try:
@@ -814,7 +892,24 @@ def build_from_records(
         lay_name = cu_map[lid]
         found_any = False
         for fill in pb.get("pourFill") or []:
-            if not isinstance(fill, dict) or fill.get("fill") is False:
+            if not isinstance(fill, dict):
+                continue
+            if fill.get("fill") is False:
+                try:
+                    stroke_w = float(fill.get("strokeWidth") or 0.0)
+                except (TypeError, ValueError):
+                    stroke_w = 0.0
+                if stroke_w > 0.0:
+                    w_mm = _r4(stroke_w * scale_mm)
+                    for sub in _extract_subpaths(fill.get("path")):
+                        for (x1, y1), (x2, y2) in _decode_stroke_segments(sub):
+                            tx1, ty1 = _r4(x1 * scale_mm - ox), _r4(y1 * scale_mm - oy)
+                            tx2, ty2 = _r4(x2 * scale_mm - ox), _r4(y2 * scale_mm - oy)
+                            if math.hypot(tx2 - tx1, ty2 - ty1) <= 1e-5:
+                                continue
+                            tracks.append([lay_name, net, tx1, ty1, tx2, ty2, w_mm])
+                            thermal_spokes_decoded += 1
+                            found_any = True
                 continue
             rings_mm: list[list[tuple[float, float]]] = []
             for sub in _extract_subpaths(fill.get("path")):
@@ -840,6 +935,7 @@ def build_from_records(
         "arcs_by_layer": dict(collections.Counter(a[0] for a in arcs)),
         "regions_by_layer": dict(collections.Counter(g[0] for g in regions)),
         "pours_decoded": pours_decoded,
+        "thermal_spokes_decoded": thermal_spokes_decoded,
         "cutouts": len(cutouts_abs),
         "stray_pads": stray_pads,
         "missing_footprints": missing_fps,

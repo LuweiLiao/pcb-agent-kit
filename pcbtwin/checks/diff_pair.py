@@ -1,0 +1,1037 @@
+"""Cross-board differential pair auditor (``pcbtwin diff-check``).
+
+Supports manual ``P:N`` specifications and automatic naming-based detection
+(``D+/D-``, ``*_DP/*_DM``, ``*_D+/*_D-``, ``*_DP/*_DN`` with optional channel
+indices, ``*_P/*_N``, ``CANH/CANL``, ``TX+/TX-``, ``RX+/RX-``, ``HDMI_*``).
+
+For each pair it computes:
+1. Exact physical end-to-end copper path length along the routed graph (including
+   straight tracks, true circular arc lengths, and T-junction interior splits).
+2. USB Type-C dual-face electrical matching (``A6 vs A7`` and ``B6 vs B7``) when a
+   connector exposes both faces, reporting:
+   - ``DIFF_SKEW`` (``HIGH`` for ``|skew| > 0.50 mm``, ``MEDIUM`` for ``0.15 < |skew| <= 0.50 mm``)
+   - ``CROSS_FACE_USB_LAUNCH`` (``HIGH`` when one side launches from ``A`` and the
+     partner launches from ``B``, creating an illusory near-zero cross-face skew)
+   - A/B bridge stub lengths
+3. Co-layer edge-to-edge coupling gap distribution (``min`` / ``median`` / ``max`` / ``p95``),
+   flagging ``DIFF_DECOUPLED`` when a localized excursion or bulge breaks coupling.
+4. Layer-transition via symmetry (``DIFF_VIA_ASYMMETRY`` when ``via_count_p != via_count_n``).
+"""
+from __future__ import annotations
+
+import collections
+import heapq
+import math
+import re
+from typing import Any
+
+from shapely.geometry import LineString, Point
+from shapely.strtree import STRtree
+
+from pcbtwin.checks._geom import (
+    arc_polyline,
+    board_layers,
+    effective_pad_geoms,
+    iter_merged_primitives,
+    region_polygon,
+)
+
+# Ordered pattern list mapping positive-side net name -> regex(es) for partner negative-side net.
+_PLUS_MINUS_RE = re.compile(r"^(.*(?:D|TX|RX|CLK|DAT|DATA|MDI\d*|LAN\d*|LVDS\d*|HDMI\d*|ETH\d*|PCIE\d*|USB\d*)[A-Z0-9_]*)\+$", re.IGNORECASE)
+_GEN_PLUS_RE = re.compile(r"^(.*[A-Z0-9_])\+$", re.IGNORECASE)
+_DP_RE = re.compile(r"^((?:.*_)?)DP(\d*)$", re.IGNORECASE)
+_SHORT_DP_RE = re.compile(r"^([A-Z])DP(\d*)$", re.IGNORECASE)
+_D_P_RE = re.compile(r"^(.*_)D_P(\d*)$", re.IGNORECASE)
+_D_P_BARE_RE = re.compile(r"^D_P(\d*)$", re.IGNORECASE)
+_ROLE_P_RE = re.compile(r"^(.*(?:RX|TX|CK|CLK|IN|OUT|LANE|D|CH)\d*)P(\d*)$", re.IGNORECASE)
+_UNDERSCORE_P_RE = re.compile(r"^(.+)_P(\d*)$", re.IGNORECASE)
+_UNDERSCORE_POS_RE = re.compile(r"^(.+)_POS(\d*)$", re.IGNORECASE)
+_CAN_H_RE = re.compile(r"^(.*(?:CAN|RS485|485)[0-9_]*)H(\d*)$", re.IGNORECASE)
+
+
+def _pair_candidates(net_name: str) -> list[str]:
+    """Return ordered negative-partner candidate names for a positive-leg net."""
+    cands: list[str] = []
+    m = _PLUS_MINUS_RE.match(net_name) or _GEN_PLUS_RE.match(net_name)
+    if m:
+        cands.append(m.group(1) + "-")
+    m = _D_P_BARE_RE.match(net_name)
+    if m:
+        sfx = m.group(1)
+        cands.extend([f"D_N{sfx}", f"D_M{sfx}"])
+    m = _D_P_RE.match(net_name)
+    if m:
+        pre, sfx = m.group(1), m.group(2)
+        cands.extend([f"{pre}D_N{sfx}", f"{pre}D_M{sfx}"])
+    m = _DP_RE.match(net_name)
+    if m:
+        pre, sfx = m.group(1), m.group(2)
+        cands.extend([f"{pre}DM{sfx}", f"{pre}DN{sfx}"])
+    m = _SHORT_DP_RE.match(net_name)
+    if m:
+        pre, sfx = m.group(1), m.group(2)
+        cands.extend([f"{pre}DM{sfx}", f"{pre}DN{sfx}"])
+    m = _ROLE_P_RE.match(net_name)
+    if m:
+        pre, sfx = m.group(1), m.group(2)
+        cands.append(f"{pre}N{sfx}")
+    m = _UNDERSCORE_P_RE.match(net_name)
+    if m:
+        pre, sfx = m.group(1), m.group(2)
+        cands.append(f"{pre}_N{sfx}")
+    m = _UNDERSCORE_POS_RE.match(net_name)
+    if m:
+        pre, sfx = m.group(1), m.group(2)
+        cands.append(f"{pre}_NEG{sfx}")
+    m = _CAN_H_RE.match(net_name)
+    if m:
+        pre, sfx = m.group(1), m.group(2)
+        cands.append(f"{pre}L{sfx}")
+    return cands
+
+
+_XTAL_EXCLUDE_RE = re.compile(r"(?:^|_)(?:XTAL|XOSC|OSC\d*)(?:_|$)", re.IGNORECASE)
+
+
+def auto_detect_diff_pairs(
+    net_names: set[str] | list[str],
+    *,
+    active_nets: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Auto-detect ``(net_p, net_n)`` differential pairs from net names."""
+    all_nets = sorted({str(n) for n in net_names if n})
+    by_lower: dict[str, str] = {}
+    for n in all_nets:
+        by_lower.setdefault(n.lower(), n)
+    present = set(all_nets)
+    pairs: list[tuple[str, str]] = []
+    used: set[str] = set()
+
+    for n in all_nets:
+        if n in used or _XTAL_EXCLUDE_RE.search(n):
+            continue
+        if active_nets is not None and n not in active_nets:
+            continue
+        for cand in _pair_candidates(n):
+            match = cand if cand in present else by_lower.get(cand.lower())
+            if not match or match == n or match in used or _XTAL_EXCLUDE_RE.search(match):
+                continue
+            if active_nets is not None and match not in active_nets:
+                continue
+            pairs.append((n, match))
+            used.add(n)
+            used.add(match)
+            break
+    return pairs
+
+
+def _arc_length_mm(r: float, sa_deg: float, ea_deg: float) -> float:
+    span = (float(ea_deg) - float(sa_deg)) % 360.0
+    if span <= 1e-6:
+        span = 360.0
+    return abs(float(r)) * math.radians(span)
+
+
+def _track_segments(track: dict[str, Any]) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    segs_spec = track.get("segs")
+    if segs_spec:
+        out: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        for sg in segs_spec:
+            if not sg:
+                continue
+            if sg[0] == "L" and len(sg) >= 5:
+                out.append(((float(sg[1]), float(sg[2])), (float(sg[3]), float(sg[4]))))
+            elif sg[0] == "A" and len(sg) >= 6:
+                cx, cy, r, sa, ea = (float(sg[k]) for k in range(1, 6))
+                pts = arc_polyline(cx, cy, r, sa, ea, steps_per_90=10)
+                for i in range(len(pts) - 1):
+                    out.append((pts[i], pts[i + 1]))
+        if out:
+            return out
+    pts = track.get("pts", [])
+    return [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
+
+
+def _via_layer_span(via: dict[str, Any], ordered_layers: list[str]) -> list[str]:
+    l1 = str(via.get("l1", "TOP"))
+    l2 = str(via.get("l2", "BOT"))
+    if l1 in ordered_layers and l2 in ordered_layers:
+        i1, i2 = ordered_layers.index(l1), ordered_layers.index(l2)
+        return ordered_layers[min(i1, i2) : max(i1, i2) + 1]
+    return list(ordered_layers)
+
+
+class _NetCopperGraph:
+    """Exact copper topology graph for one net with interior T-junction splitting."""
+
+    def __init__(
+        self,
+        net: str,
+        pads: list[dict[str, Any]],
+        tracks: list[dict[str, Any]],
+        arcs: list[dict[str, Any]],
+        vias: list[dict[str, Any]],
+        regions: list[dict[str, Any]],
+        ordered_layers: list[str],
+        *,
+        snap_tol: float = 0.025,
+        node_snap_tol: float = 0.002,
+    ) -> None:
+        self.net = net
+        self.snap_tol = snap_tol
+        self.node_snap_tol = node_snap_tol
+        self.nodes: list[tuple[str, float, float]] = []
+        self.adj: dict[int, list[tuple[int, float]]] = collections.defaultdict(list)
+        self.pad_nodes: dict[str, list[int]] = {}
+        self.ordered_layers = ordered_layers
+        self._node_buckets: dict[tuple[str, int, int], list[int]] = collections.defaultdict(list)
+
+        # 1. Collect straight edges and arc edges (with true arc length)
+        raw_edges: list[tuple[str, tuple[float, float], tuple[float, float], float]] = []
+        for t in tracks:
+            lay = t["layer"]
+            segs = t.get("segs")
+            if segs:
+                for sg in segs:
+                    if not sg:
+                        continue
+                    if sg[0] == "L" and len(sg) >= 5:
+                        p1 = (float(sg[1]), float(sg[2]))
+                        p2 = (float(sg[3]), float(sg[4]))
+                        ln = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                        if ln > 1e-6:
+                            raw_edges.append((lay, p1, p2, 1.0))
+                    elif sg[0] == "A" and len(sg) >= 6:
+                        cx, cy, r, sa, ea = (float(sg[k]) for k in range(1, 6))
+                        pts = arc_polyline(cx, cy, r, sa, ea, steps_per_90=10)
+                        true_len = _arc_length_mm(r, sa, ea)
+                        chord_sum = sum(
+                            math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
+                            for k in range(len(pts) - 1)
+                        )
+                        scale = (true_len / chord_sum) if chord_sum > 1e-9 else 1.0
+                        for k in range(len(pts) - 1):
+                            ch = math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
+                            if ch > 1e-6:
+                                raw_edges.append((lay, pts[k], pts[k + 1], scale))
+            else:
+                pts = t.get("pts", [])
+                for k in range(len(pts) - 1):
+                    p1, p2 = pts[k], pts[k + 1]
+                    ln = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                    if ln > 1e-6:
+                        raw_edges.append((lay, p1, p2, 1.0))
+
+        arc_edges: list[tuple[str, tuple[float, float], tuple[float, float], float]] = []
+        for a in arcs:
+            lay = a["layer"]
+            pts = arc_polyline(a["cx"], a["cy"], a["r"], a["sa"], a["ea"], steps_per_90=12)
+            true_len = _arc_length_mm(a["r"], a["sa"], a["ea"])
+            if len(pts) >= 2 and true_len > 1e-6:
+                arc_edges.append((lay, pts[0], pts[-1], true_len))
+
+        # 2. Seed candidate junction points per layer (endpoints, vias, pad centers)
+        split_pts_by_layer: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+        for lay, p1, p2, _ln in raw_edges:
+            split_pts_by_layer[lay].append(p1)
+            split_pts_by_layer[lay].append(p2)
+        for lay, p1, p2, _ln in arc_edges:
+            split_pts_by_layer[lay].append(p1)
+            split_pts_by_layer[lay].append(p2)
+
+        for v in vias:
+            vx, vy = float(v["x"]), float(v["y"])
+            for lay in _via_layer_span(v, ordered_layers):
+                split_pts_by_layer[lay].append((vx, vy))
+
+        # 3. Split straight segments at any interior T-junction node within snap_tol
+        for lay, p1, p2, len_scale in raw_edges:
+            ax, ay = p1
+            bx, by = p2
+            dx, dy = bx - ax, by - ay
+            l2 = dx * dx + dy * dy
+            if l2 <= 1e-12:
+                continue
+            ts: list[tuple[float, tuple[float, float]]] = [(0.0, p1), (1.0, p2)]
+            minx, maxx = min(ax, bx) - snap_tol, max(ax, bx) + snap_tol
+            miny, maxy = min(ay, by) - snap_tol, max(ay, by) + snap_tol
+            for qx, qy in split_pts_by_layer.get(lay, ()):
+                if qx < minx or qx > maxx or qy < miny or qy > maxy:
+                    continue
+                t = ((qx - ax) * dx + (qy - ay) * dy) / l2
+                if 1e-4 < t < 1.0 - 1e-4:
+                    px, py = ax + t * dx, ay + t * dy
+                    if math.hypot(qx - px, qy - py) <= snap_tol:
+                        ts.append((t, (qx, qy)))
+            ts.sort(key=lambda item: item[0])
+            dedup: list[tuple[float, tuple[float, float]]] = [ts[0]]
+            for item in ts[1:]:
+                if math.hypot(item[1][0] - dedup[-1][1][0], item[1][1] - dedup[-1][1][1]) > 1e-4:
+                    dedup.append(item)
+            for k in range(len(dedup) - 1):
+                pa, pb = dedup[k][1], dedup[k + 1][1]
+                n1 = self._get_or_add_node(lay, pa[0], pa[1])
+                n2 = self._get_or_add_node(lay, pb[0], pb[1])
+                if n1 != n2:
+                    w = math.hypot(pb[0] - pa[0], pb[1] - pa[1]) * len_scale
+                    self._add_edge(n1, n2, w)
+
+        # 4. Add native arc edges with exact arc length
+        for lay, p1, p2, true_len in arc_edges:
+            n1 = self._get_or_add_node(lay, p1[0], p1[1])
+            n2 = self._get_or_add_node(lay, p2[0], p2[1])
+            if n1 != n2:
+                self._add_edge(n1, n2, true_len)
+
+        # 5. Connect vias across all spanned copper layers (zero horizontal length)
+        for v in vias:
+            vx, vy = float(v["x"]), float(v["y"])
+            span = _via_layer_span(v, ordered_layers)
+            v_nodes = [self._get_or_add_node(lay, vx, vy) for lay in span]
+            for k in range(len(v_nodes) - 1):
+                if v_nodes[k] != v_nodes[k + 1]:
+                    self._add_edge(v_nodes[k], v_nodes[k + 1], 0.0)
+
+        # 6. Anchor pads to their copper geometry without bypassing entry stubs.
+        # Only bridge off-center touching nodes with zero weight when no copper
+        # node already lands at the pad center within ``snap_tol``.
+        existing_node_count = len(self.nodes)
+        for p in pads:
+            p_nodes: list[int] = []
+            pad_buf = p["g"].buffer(snap_tol)
+            px, py = p["c"]
+            for lay in p["layers"]:
+                if lay not in ordered_layers:
+                    continue
+                hit_center = False
+                for idx in range(existing_node_count):
+                    nlay, nx, ny = self.nodes[idx]
+                    if nlay == lay and math.hypot(nx - px, ny - py) <= snap_tol:
+                        hit_center = True
+                        break
+                center_node = self._get_or_add_node(lay, px, py)
+                p_nodes.append(center_node)
+                if not hit_center:
+                    for idx in range(existing_node_count):
+                        nlay, nx, ny = self.nodes[idx]
+                        if nlay != lay or idx == center_node:
+                            continue
+                        if pad_buf.contains(Point(nx, ny)):
+                            self._add_edge(center_node, idx, 0.0)
+            # Link multi-layer TH pad centers across layers
+            for k in range(len(p_nodes) - 1):
+                self._add_edge(p_nodes[k], p_nodes[k + 1], 0.0)
+            self.pad_nodes[p["id"]] = p_nodes
+
+        # 7. Link nodes lying inside the same copper region (if any) via a virtual hub
+        for reg in regions:
+            poly = region_polygon(reg)
+            if poly.is_empty:
+                continue
+            pbuf = poly.buffer(snap_tol)
+            lay = reg["layer"]
+            inside = [
+                idx
+                for idx, (nlay, nx, ny) in enumerate(self.nodes)
+                if nlay == lay and pbuf.contains(Point(nx, ny))
+            ]
+            if len(inside) >= 2:
+                hub = len(self.nodes)
+                c = poly.centroid
+                self.nodes.append((lay, float(c.x), float(c.y)))
+                for idx in inside:
+                    self._add_edge(hub, idx, 0.0)
+
+    def _get_or_add_node(self, layer: str, x: float, y: float) -> int:
+        cell = max(self.node_snap_tol, 1e-4)
+        bx, by = int(math.floor(x / cell)), int(math.floor(y / cell))
+        best_id: int | None = None
+        best_d = self.node_snap_tol
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for idx in self._node_buckets.get((layer, bx + dx, by + dy), ()):
+                    _, nx, ny = self.nodes[idx]
+                    d = math.hypot(x - nx, y - ny)
+                    if d <= best_d:
+                        best_d = d
+                        best_id = idx
+        if best_id is not None:
+            return best_id
+        idx = len(self.nodes)
+        self.nodes.append((layer, x, y))
+        self._node_buckets[(layer, bx, by)].append(idx)
+        return idx
+
+    def _add_edge(self, u: int, v: int, w: float) -> None:
+        self.adj[u].append((v, w))
+        self.adj[v].append((u, w))
+
+    def shortest_pad_distance(self, src_pad_id: str, dst_pad_ids: list[str]) -> tuple[float | None, str | None]:
+        src_nodes = self.pad_nodes.get(src_pad_id) or []
+        dst_map: dict[int, str] = {}
+        for dpid in dst_pad_ids:
+            for ni in self.pad_nodes.get(dpid, ()):
+                dst_map.setdefault(ni, dpid)
+        if not src_nodes or not dst_map:
+            return None, None
+        dist: dict[int, float] = {}
+        pq: list[tuple[float, int]] = []
+        for si in src_nodes:
+            dist[si] = 0.0
+            heapq.heappush(pq, (0.0, si))
+        while pq:
+            d, u = heapq.heappop(pq)
+            if d > dist.get(u, math.inf) + 1e-12:
+                continue
+            if u in dst_map:
+                return d, dst_map[u]
+            for v, w in self.adj.get(u, ()):
+                nd = d + w
+                if nd < dist.get(v, math.inf) - 1e-12:
+                    dist[v] = nd
+                    heapq.heappush(pq, (nd, v))
+        return None, None
+
+
+def total_net_copper_length_mm(tracks: list[dict[str, Any]], arcs: list[dict[str, Any]]) -> float:
+    total = 0.0
+    for t in tracks:
+        segs = t.get("segs")
+        if segs:
+            for sg in segs:
+                if sg and sg[0] == "L" and len(sg) >= 5:
+                    total += math.hypot(float(sg[3]) - float(sg[1]), float(sg[4]) - float(sg[2]))
+                elif sg and sg[0] == "A" and len(sg) >= 6:
+                    total += _arc_length_mm(float(sg[3]), float(sg[4]), float(sg[5]))
+        else:
+            pts = t.get("pts", [])
+            for k in range(len(pts) - 1):
+                total += math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
+    for a in arcs:
+        total += _arc_length_mm(a["r"], a["sa"], a["ea"])
+    return total
+
+
+def _segment_records_for_net(
+    tracks: list[dict[str, Any]], arcs: list[dict[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
+    by_layer: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for t in tracks:
+        lay = t["layer"]
+        w = float(t["w"])
+        for p1, p2 in _track_segments(t):
+            ln = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+            if ln > 1e-6:
+                by_layer[lay].append({"ls": LineString([p1, p2]), "w": w, "len": ln, "p1": p1, "p2": p2})
+    for a in arcs:
+        lay = a["layer"]
+        w = float(a["w"])
+        pts = arc_polyline(a["cx"], a["cy"], a["r"], a["sa"], a["ea"], steps_per_90=12)
+        for k in range(len(pts) - 1):
+            p1, p2 = pts[k], pts[k + 1]
+            ln = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+            if ln > 1e-6:
+                by_layer[lay].append({"ls": LineString([p1, p2]), "w": w, "len": ln, "p1": p1, "p2": p2})
+    return by_layer
+
+
+def _sample_coupling_gaps(
+    segs_p: dict[str, list[dict[str, Any]]],
+    segs_n: dict[str, list[dict[str, Any]]],
+    *,
+    pads_p: list[dict[str, Any]] | None = None,
+    pads_n: list[dict[str, Any]] | None = None,
+    max_gap_mm: float = 0.80,
+    sample_step_mm: float = 0.20,
+    coupling_window_mm: float = 2.5,
+) -> dict[str, Any]:
+    shared_layers = sorted(set(segs_p.keys()) & set(segs_n.keys()))
+    center_dists: list[float] = []
+    edge_gaps: list[float] = []
+    max_gap_info: dict[str, Any] | None = None
+    min_gap_info: dict[str, Any] | None = None
+
+    # Build mandatory breakout exclusion zones around discrete/wide-pitched endpoint pads
+    # whose immutable pad-to-pad separation already exceeds ``max_gap_mm`` (e.g. 0603 AC-coupling
+    # caps or termination resistors). Mid-trunk decoupling bulges remain 100% unmasked.
+    breakout_masks: dict[str, list[tuple[float, float, float]]] = collections.defaultdict(list)
+    if pads_p and pads_n:
+        for src_pads, opp_pads in ((pads_p, pads_n), (pads_n, pads_p)):
+            for sp in src_pads:
+                sx, sy = sp["c"]
+                s_layers = set(sp.get("layers") or ())
+                for lay in s_layers:
+                    if lay not in shared_layers:
+                        continue
+                    opp_on_lay = [op for op in opp_pads if lay in (op.get("layers") or ())]
+                    if not opp_on_lay:
+                        continue
+                    d_min = min(math.hypot(sx - op["c"][0], sy - op["c"][1]) for op in opp_on_lay)
+                    if d_min > max_gap_mm + 0.15:
+                        r_mask = min(2.0, max(0.8, 0.95 * d_min))
+                        breakout_masks[lay].append((sx, sy, r_mask))
+
+    def _in_breakout_mask(lay: str, x: float, y: float) -> bool:
+        for mx, my, mr in breakout_masks.get(lay, ()):
+            if math.hypot(x - mx, y - my) <= mr:
+                return True
+        return False
+
+    def _scan_direction(
+        src_list: list[dict[str, Any]],
+        dst_list: list[dict[str, Any]],
+        lay: str,
+    ) -> None:
+        nonlocal max_gap_info, min_gap_info
+        if not src_list or not dst_list:
+            return
+        geoms = [s["ls"] for s in dst_list]
+        tree = STRtree(geoms)
+        for rec in src_list:
+            ls: LineString = rec["ls"]
+            n_steps = max(2, int(math.ceil(rec["len"] / max(sample_step_mm, 0.05))) + 1)
+            for k in range(n_steps):
+                pt = ls.interpolate(k / (n_steps - 1), normalized=True)
+                if _in_breakout_mask(lay, float(pt.x), float(pt.y)):
+                    continue
+                idxs = tree.query(pt.buffer(coupling_window_mm))
+                best_dc = math.inf
+                best_gap = math.inf
+                for di in idxs:
+                    dc = float(pt.distance(geoms[int(di)]))
+                    if dc > coupling_window_mm:
+                        continue
+                    gap = dc - (rec["w"] + dst_list[int(di)]["w"]) / 2.0
+                    if dc < best_dc:
+                        best_dc = dc
+                        best_gap = gap
+                if best_dc < math.inf:
+                    center_dists.append(best_dc)
+                    edge_gaps.append(best_gap)
+                    if max_gap_info is None or best_gap > max_gap_info["gap_mm"]:
+                        max_gap_info = {
+                            "gap_mm": round(best_gap, 4),
+                            "center_mm": round(best_dc, 4),
+                            "layer": lay,
+                            "x": round(float(pt.x), 4),
+                            "y": round(float(pt.y), 4),
+                        }
+                    if min_gap_info is None or best_gap < min_gap_info["gap_mm"]:
+                        min_gap_info = {
+                            "gap_mm": round(best_gap, 4),
+                            "center_mm": round(best_dc, 4),
+                            "layer": lay,
+                            "x": round(float(pt.x), 4),
+                            "y": round(float(pt.y), 4),
+                        }
+
+    for lay in shared_layers:
+        _scan_direction(segs_p[lay], segs_n[lay], lay)
+        _scan_direction(segs_n[lay], segs_p[lay], lay)
+
+    if not edge_gaps:
+        return {
+            "shared_layers": shared_layers,
+            "sample_count": 0,
+            "min_gap_mm": None,
+            "median_gap_mm": None,
+            "p95_gap_mm": None,
+            "max_gap_mm": None,
+            "min_center_mm": None,
+            "median_center_mm": None,
+            "max_center_mm": None,
+            "max_gap_location": None,
+            "min_gap_location": None,
+        }
+
+    s_gaps = sorted(edge_gaps)
+    s_ctrs = sorted(center_dists)
+    n = len(s_gaps)
+    med_gap = s_gaps[n // 2] if n % 2 else 0.5 * (s_gaps[n // 2 - 1] + s_gaps[n // 2])
+    med_ctr = s_ctrs[n // 2] if n % 2 else 0.5 * (s_ctrs[n // 2 - 1] + s_ctrs[n // 2])
+    p95_gap = s_gaps[min(n - 1, int(math.floor(0.95 * (n - 1))))]
+    return {
+        "shared_layers": shared_layers,
+        "sample_count": n,
+        "min_gap_mm": round(s_gaps[0], 4),
+        "median_gap_mm": round(med_gap, 4),
+        "p95_gap_mm": round(p95_gap, 4),
+        "max_gap_mm": round(s_gaps[-1], 4),
+        "min_center_mm": round(s_ctrs[0], 4),
+        "median_center_mm": round(med_ctr, 4),
+        "max_center_mm": round(s_ctrs[-1], 4),
+        "max_gap_location": max_gap_info,
+        "min_gap_location": min_gap_info,
+    }
+
+
+def _find_typec_ab_connector(
+    pads_p: list[dict[str, Any]],
+    pads_n: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Detect a shared USB Type-C connector with both ``A6/B6`` and ``A7/B7`` pads."""
+    by_ref_p: dict[str, dict[str, dict[str, Any]]] = collections.defaultdict(dict)
+    by_ref_n: dict[str, dict[str, dict[str, Any]]] = collections.defaultdict(dict)
+    for p in pads_p:
+        by_ref_p[p["ref"]][str(p["pin"]).upper()] = p
+    for p in pads_n:
+        by_ref_n[p["ref"]][str(p["pin"]).upper()] = p
+    for ref in sorted(set(by_ref_p.keys()) & set(by_ref_n.keys())):
+        mp, mn = by_ref_p[ref], by_ref_n[ref]
+        if {"A6", "B6"} <= set(mp.keys()) and {"A7", "B7"} <= set(mn.keys()):
+            return {
+                "ref": ref,
+                "A6": mp["A6"],
+                "B6": mp["B6"],
+                "A7": mn["A7"],
+                "B7": mn["B7"],
+            }
+        # Support swapped P/N pin assignment on connector
+        if {"A7", "B7"} <= set(mp.keys()) and {"A6", "B6"} <= set(mn.keys()):
+            return {
+                "ref": ref,
+                "A6": mn["A6"],
+                "B6": mn["B6"],
+                "A7": mp["A7"],
+                "B7": mp["B7"],
+                "swapped": True,
+            }
+    return None
+
+
+def _pick_endpoint_refs(
+    pads_p: list[dict[str, Any]],
+    pads_n: list[dict[str, Any]],
+    *,
+    exclude_ref: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Choose `(src_ref, dst_ref)` shared components for a differential pair."""
+    refs_p = {p["ref"] for p in pads_p if p["ref"] != exclude_ref}
+    refs_n = {p["ref"] for p in pads_n if p["ref"] != exclude_ref}
+    shared = sorted(refs_p & refs_n)
+    if not shared:
+        return None, None
+    if exclude_ref is not None:
+        # Prefer IC (U*) as receiver when multiple shared refs exist (e.g. ESD + MCU)
+        ics = [r for r in shared if r.upper().startswith("U")]
+        if ics:
+            return exclude_ref, ics[0]
+        return exclude_ref, shared[0]
+    if len(shared) == 1:
+        return None, shared[0]
+    # Pick the two shared refs with largest centroid distance
+    def _centroid(ref: str) -> tuple[float, float]:
+        pts = [p["c"] for p in pads_p + pads_n if p["ref"] == ref]
+        return (sum(x for x, _ in pts) / len(pts), sum(y for _, y in pts) / len(pts))
+
+    best_pair = (shared[0], shared[1])
+    best_d = -1.0
+    for i in range(len(shared)):
+        ci = _centroid(shared[i])
+        for j in range(i + 1, len(shared)):
+            cj = _centroid(shared[j])
+            d = math.hypot(ci[0] - cj[0], ci[1] - cj[1])
+            if d > best_d:
+                best_d = d
+                best_pair = (shared[i], shared[j])
+    return best_pair
+
+
+def typec_ab_bridge_stats(
+    net: str,
+    pads: list[dict[str, Any]],
+    tracks: list[dict[str, Any]],
+    arcs: list[dict[str, Any]],
+    vias: list[dict[str, Any]],
+    regions: list[dict[str, Any]],
+    ordered_layers: list[str],
+) -> dict[str, Any] | None:
+    """Return compact A/B bridge metrics for a single USB Type-C ``D+``/``D-`` net."""
+    by_ref: dict[str, dict[str, dict[str, Any]]] = collections.defaultdict(dict)
+    for p in pads:
+        by_ref[p["ref"]][str(p["pin"]).upper()] = p
+    conn_ref = None
+    pair_pins: tuple[str, str] | None = None
+    for ref, pmap in sorted(by_ref.items()):
+        if {"A6", "B6"} <= set(pmap.keys()):
+            conn_ref, pair_pins = ref, ("A6", "B6")
+            break
+        if {"A7", "B7"} <= set(pmap.keys()):
+            conn_ref, pair_pins = ref, ("A7", "B7")
+            break
+    if conn_ref is None or pair_pins is None:
+        return None
+    _, rx_ref = _pick_endpoint_refs(pads, pads, exclude_ref=conn_ref)
+    if rx_ref is not None:
+        others = [p for p in pads if p["ref"] == rx_ref]
+    else:
+        others = [p for p in pads if p["ref"] != conn_ref]
+    if not others:
+        return None
+    pa = by_ref[conn_ref][pair_pins[0]]
+    pb = by_ref[conn_ref][pair_pins[1]]
+    graph = _NetCopperGraph(net, pads, tracks, arcs, vias, regions, ordered_layers)
+    dst_ids = [p["id"] for p in others]
+    la, _ = graph.shortest_pad_distance(pa["id"], dst_ids)
+    lb, _ = graph.shortest_pad_distance(pb["id"], dst_ids)
+    if la is None or lb is None:
+        return None
+    total_len = total_net_copper_length_mm(tracks, arcs)
+    min_run = min(la, lb)
+    stub_mm = max(0.0, total_len - min_run)
+    d_ab = math.hypot(pa["c"][0] - pb["c"][0], pa["c"][1] - pb["c"][1])
+    return {
+        "connector": conn_ref,
+        "pins": list(pair_pins),
+        "d_ab_mm": round(d_ab, 4),
+        "len_a_mm": round(la, 4),
+        "len_b_mm": round(lb, 4),
+        "min_run_mm": round(min_run, 4),
+        "total_len_mm": round(total_len, 4),
+        "stub_mm": round(stub_mm, 4),
+    }
+
+
+def check_diff_pairs(
+    board: dict[str, Any],
+    route: dict[str, Any] | None = None,
+    *,
+    pairs: list[tuple[str, str]] | None = None,
+    auto: bool = True,
+    placements: dict[str, Any] | None = None,
+    skew_med_mm: float = 0.15,
+    skew_high_mm: float = 0.50,
+    max_gap_mm: float = 0.80,
+    gap_ratio: float = 2.5,
+    coupling_window_mm: float = 2.5,
+    sample_step_mm: float = 0.20,
+) -> dict[str, Any]:
+    """Audit differential pairs for end-to-end/same-face skew, decoupling, and via symmetry."""
+    ordered_layers = board_layers(board)
+    pads = effective_pad_geoms(board, placements)
+    tracks, vias, arcs, regions = iter_merged_primitives(board, route)
+
+    net_pads: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_tracks: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_arcs: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_vias: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_regions: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+
+    for p in pads:
+        if p["net"]:
+            net_pads[p["net"]].append(p)
+    for t in tracks:
+        if t["net"]:
+            net_tracks[t["net"]].append(t)
+    for a in arcs:
+        if a["net"]:
+            net_arcs[a["net"]].append(a)
+    for v in vias:
+        if v["net"]:
+            net_vias[v["net"]].append(v)
+    for reg in regions:
+        if reg["net"]:
+            net_regions[reg["net"]].append(reg)
+
+    active_nets = set(net_tracks.keys()) | set(net_arcs.keys()) | set(net_vias.keys())
+    all_net_names = set(net_pads.keys()) | active_nets
+
+    selected_pairs: list[tuple[str, str]] = []
+    seen_pairs: set[frozenset[str]] = set()
+    for p_net, n_net in pairs or []:
+        key = frozenset((p_net, n_net))
+        if key not in seen_pairs:
+            selected_pairs.append((p_net, n_net))
+            seen_pairs.add(key)
+    if auto or not pairs:
+        for p_net, n_net in auto_detect_diff_pairs(all_net_names, active_nets=active_nets):
+            key = frozenset((p_net, n_net))
+            if key not in seen_pairs:
+                selected_pairs.append((p_net, n_net))
+                seen_pairs.add(key)
+
+    pair_reports: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+
+    def _add_finding(
+        pair_label: str,
+        net_p: str,
+        net_n: str,
+        kind: str,
+        severity: str,
+        detail: str,
+        *,
+        layer: str = "",
+        x: float | None = None,
+        y: float | None = None,
+        metrics: dict[str, Any] | None = None,
+    ) -> None:
+        item: dict[str, Any] = {
+            "pair": pair_label,
+            "net_p": net_p,
+            "net_n": net_n,
+            "kind": kind,
+            "severity": severity,
+            "detail": detail,
+            "layer": layer,
+        }
+        if x is not None and y is not None:
+            item["x"] = round(float(x), 4)
+            item["y"] = round(float(y), 4)
+        if metrics:
+            item["metrics"] = metrics
+        findings.append(item)
+
+    for net_p, net_n in selected_pairs:
+        pair_label = f"{net_p}/{net_n}"
+        pp = net_pads.get(net_p, [])
+        pn = net_pads.get(net_n, [])
+        tp = net_tracks.get(net_p, [])
+        tn = net_tracks.get(net_n, [])
+        ap = net_arcs.get(net_p, [])
+        an = net_arcs.get(net_n, [])
+        vp = net_vias.get(net_p, [])
+        vn = net_vias.get(net_n, [])
+        rp = net_regions.get(net_p, [])
+        rn = net_regions.get(net_n, [])
+
+        total_p = total_net_copper_length_mm(tp, ap)
+        total_n = total_net_copper_length_mm(tn, an)
+        gp = _NetCopperGraph(net_p, pp, tp, ap, vp, rp, ordered_layers)
+        gn = _NetCopperGraph(net_n, pn, tn, an, vn, rn, ordered_layers)
+
+        segs_p = _segment_records_for_net(tp, ap)
+        segs_n = _segment_records_for_net(tn, an)
+        coupling = _sample_coupling_gaps(
+            segs_p,
+            segs_n,
+            pads_p=pp,
+            pads_n=pn,
+            max_gap_mm=max_gap_mm,
+            sample_step_mm=sample_step_mm,
+            coupling_window_mm=coupling_window_mm,
+        )
+
+        report: dict[str, Any] = {
+            "pair": pair_label,
+            "net_p": net_p,
+            "net_n": net_n,
+            "total_length_p_mm": round(total_p, 4),
+            "total_length_n_mm": round(total_n, 4),
+            "via_count_p": len(vp),
+            "via_count_n": len(vn),
+            "coupling": coupling,
+            "is_typec_dual_face": False,
+        }
+
+        typec = _find_typec_ab_connector(pp, pn)
+        if typec is not None:
+            conn_ref = typec["ref"]
+            swapped = bool(typec.get("swapped"))
+            g_6 = gn if swapped else gp
+            g_7 = gp if swapped else gn
+            pads_6 = pn if swapped else pp
+            pads_7 = pp if swapped else pn
+            tot_6 = total_n if swapped else total_p
+            tot_7 = total_p if swapped else total_n
+            _, rx_ref = _pick_endpoint_refs(pads_6, pads_7, exclude_ref=conn_ref)
+            rx_ids_6 = [p["id"] for p in pads_6 if p["ref"] == rx_ref] if rx_ref else [p["id"] for p in pads_6 if p["ref"] != conn_ref]
+            rx_ids_7 = [p["id"] for p in pads_7 if p["ref"] == rx_ref] if rx_ref else [p["id"] for p in pads_7 if p["ref"] != conn_ref]
+
+            # Choose exact shared receiver pad pair distance if multiple pads on RX ref
+            len_a6, rx_a6 = g_6.shortest_pad_distance(typec["A6"]["id"], rx_ids_6)
+            len_b6, _ = g_6.shortest_pad_distance(typec["B6"]["id"], rx_ids_6)
+            len_a7, rx_a7 = g_7.shortest_pad_distance(typec["A7"]["id"], rx_ids_7)
+            len_b7, _ = g_7.shortest_pad_distance(typec["B7"]["id"], rx_ids_7)
+
+            report["is_typec_dual_face"] = True
+            report["typec_connector"] = conn_ref
+            report["receiver"] = rx_ref
+            report["receiver_pads"] = {"D+": rx_a6, "D-": rx_a7}
+            if None not in (len_a6, len_b6, len_a7, len_b7):
+                assert len_a6 is not None and len_b6 is not None and len_a7 is not None and len_b7 is not None
+                skew_a = len_a6 - len_a7
+                skew_b = len_b6 - len_b7
+                cross_a6_b7 = len_a6 - len_b7
+                cross_b6_a7 = len_b6 - len_a7
+                stub_6 = max(0.0, tot_6 - min(len_a6, len_b6))
+                stub_7 = max(0.0, tot_7 - min(len_a7, len_b7))
+                launch_6 = "A6" if len_a6 <= len_b6 else "B6"
+                launch_7 = "A7" if len_a7 <= len_b7 else "B7"
+                diff_6 = abs(len_a6 - len_b6)
+                diff_7 = abs(len_a7 - len_b7)
+                cross_face = (
+                    (diff_6 >= 0.25 and diff_7 >= 0.25 and ((launch_6 == "A6" and launch_7 == "B7") or (launch_6 == "B6" and launch_7 == "A7")))
+                    or (
+                        min(abs(skew_a), abs(skew_b)) > skew_high_mm
+                        and max(abs(cross_a6_b7), abs(cross_b6_a7)) <= skew_med_mm
+                    )
+                )
+                report["typec"] = {
+                    "len_a6_mm": round(len_a6, 4),
+                    "len_b6_mm": round(len_b6, 4),
+                    "len_a7_mm": round(len_a7, 4),
+                    "len_b7_mm": round(len_b7, 4),
+                    "skew_a6_a7_mm": round(skew_a, 4),
+                    "skew_b6_b7_mm": round(skew_b, 4),
+                    "cross_a6_b7_mm": round(cross_a6_b7, 4),
+                    "cross_b6_a7_mm": round(cross_b6_a7, 4),
+                    "launch_p": launch_6,
+                    "launch_n": launch_7,
+                    "stub_p_mm": round(stub_6, 4),
+                    "stub_n_mm": round(stub_7, 4),
+                    "cross_face_launch": cross_face,
+                }
+                cx, cy = typec[launch_6]["c"]
+                if cross_face:
+                    _add_finding(
+                        pair_label,
+                        net_p,
+                        net_n,
+                        "CROSS_FACE_USB_LAUNCH",
+                        "HIGH",
+                        (
+                            f"Type-C {conn_ref} cross-face launch detected ({launch_6}/{launch_7}): "
+                            f"cross skew A6-B7={cross_a6_b7:+.4f}mm / B6-A7={cross_b6_a7:+.4f}mm masks "
+                            f"true same-face skew A6-A7={skew_a:+.4f}mm, B6-B7={skew_b:+.4f}mm"
+                        ),
+                        layer=next(iter(typec[launch_6]["layers"]), ""),
+                        x=cx,
+                        y=cy,
+                        metrics=report["typec"],
+                    )
+                worst_skew = max(abs(skew_a), abs(skew_b))
+                if worst_skew > skew_high_mm:
+                    _add_finding(
+                        pair_label,
+                        net_p,
+                        net_n,
+                        "DIFF_SKEW",
+                        "HIGH",
+                        (
+                            f"Type-C {conn_ref} same-face skew exceeds {skew_high_mm:.2f}mm: "
+                            f"A6-A7={skew_a:+.4f}mm, B6-B7={skew_b:+.4f}mm"
+                        ),
+                        layer=next(iter(typec[launch_6]["layers"]), ""),
+                        x=cx,
+                        y=cy,
+                        metrics=report["typec"],
+                    )
+                elif worst_skew > skew_med_mm:
+                    _add_finding(
+                        pair_label,
+                        net_p,
+                        net_n,
+                        "DIFF_SKEW",
+                        "MEDIUM",
+                        (
+                            f"Type-C {conn_ref} same-face skew exceeds {skew_med_mm:.2f}mm: "
+                            f"A6-A7={skew_a:+.4f}mm, B6-B7={skew_b:+.4f}mm"
+                        ),
+                        layer=next(iter(typec[launch_6]["layers"]), ""),
+                        x=cx,
+                        y=cy,
+                        metrics=report["typec"],
+                    )
+        else:
+            src_ref, dst_ref = _pick_endpoint_refs(pp, pn)
+            len_p: float | None = None
+            len_n: float | None = None
+            if src_ref and dst_ref:
+                src_p = [p["id"] for p in pp if p["ref"] == src_ref]
+                dst_p = [p["id"] for p in pp if p["ref"] == dst_ref]
+                src_n = [p["id"] for p in pn if p["ref"] == src_ref]
+                dst_n = [p["id"] for p in pn if p["ref"] == dst_ref]
+                if src_p and dst_p:
+                    len_p, _ = gp.shortest_pad_distance(src_p[0], dst_p)
+                if src_n and dst_n:
+                    len_n, _ = gn.shortest_pad_distance(src_n[0], dst_n)
+            if len_p is None or len_n is None:
+                len_p, len_n = total_p, total_n
+                method = "total_copper"
+            else:
+                method = "end_to_end"
+            skew = len_p - len_n
+            report["endpoints"] = {"src": src_ref, "dst": dst_ref, "method": method}
+            report["path_length_p_mm"] = round(len_p, 4)
+            report["path_length_n_mm"] = round(len_n, 4)
+            report["skew_mm"] = round(skew, 4)
+            if abs(skew) > skew_high_mm:
+                _add_finding(
+                    pair_label,
+                    net_p,
+                    net_n,
+                    "DIFF_SKEW",
+                    "HIGH",
+                    f"differential skew {skew:+.4f}mm exceeds {skew_high_mm:.2f}mm ({method}: {len_p:.4f} vs {len_n:.4f}mm)",
+                    metrics={"skew_mm": round(skew, 4), "len_p_mm": round(len_p, 4), "len_n_mm": round(len_n, 4), "method": method},
+                )
+            elif abs(skew) > skew_med_mm:
+                _add_finding(
+                    pair_label,
+                    net_p,
+                    net_n,
+                    "DIFF_SKEW",
+                    "MEDIUM",
+                    f"differential skew {skew:+.4f}mm exceeds {skew_med_mm:.2f}mm ({method}: {len_p:.4f} vs {len_n:.4f}mm)",
+                    metrics={"skew_mm": round(skew, 4), "len_p_mm": round(len_p, 4), "len_n_mm": round(len_n, 4), "method": method},
+                )
+
+        # Coupling gap check (localized excursion / decoupling bulge)
+        mg = coupling.get("max_gap_mm")
+        med = coupling.get("median_gap_mm")
+        if mg is not None and med is not None:
+            if mg > max_gap_mm and mg > gap_ratio * max(med, 0.05):
+                loc = coupling.get("max_gap_location") or {}
+                sev = "HIGH" if mg > 1.20 else "MEDIUM"
+                _add_finding(
+                    pair_label,
+                    net_p,
+                    net_n,
+                    "DIFF_DECOUPLED",
+                    sev,
+                    (
+                        f"localized decoupling on {loc.get('layer', '')}: "
+                        f"max edge gap {mg:.3f}mm > {max_gap_mm:.2f}mm and "
+                        f"{mg / max(med, 0.05):.2f}x median {med:.3f}mm"
+                    ),
+                    layer=str(loc.get("layer", "")),
+                    x=loc.get("x"),
+                    y=loc.get("y"),
+                    metrics=coupling,
+                )
+
+        # Via transition symmetry check
+        if len(vp) != len(vn):
+            _add_finding(
+                pair_label,
+                net_p,
+                net_n,
+                "DIFF_VIA_ASYMMETRY",
+                "MEDIUM",
+                f"asymmetric layer-transition via count: {net_p}={len(vp)} vs {net_n}={len(vn)}",
+                metrics={"via_count_p": len(vp), "via_count_n": len(vn)},
+            )
+
+        pair_reports.append(report)
+
+    summary = dict(sorted(collections.Counter(f["kind"] for f in findings).items()))
+    high_count = sum(1 for f in findings if f["severity"] == "HIGH")
+    med_count = sum(1 for f in findings if f["severity"] == "MEDIUM")
+    return {
+        "ok": len(findings) == 0,
+        "pair_count": len(pair_reports),
+        "finding_count": len(findings),
+        "high_count": high_count,
+        "medium_count": med_count,
+        "summary": summary,
+        "thresholds": {
+            "skew_med_mm": float(skew_med_mm),
+            "skew_high_mm": float(skew_high_mm),
+            "max_gap_mm": float(max_gap_mm),
+            "gap_ratio": float(gap_ratio),
+            "coupling_window_mm": float(coupling_window_mm),
+        },
+        "pairs": pair_reports,
+        "findings": findings,
+    }

@@ -32,8 +32,11 @@ from pcbtwin.checks._geom import (
 )
 
 _DEFAULT_POWER_GND_RE = re.compile(
-    r"^(?:GND|PGND|AGND|DGND|HGND|SGND|CGND|EARTH|CHASSIS|"
+    r"^(?:(?:GND|PGND|AGND|DGND|HGND|SGND|CGND|EARTH|CHASSIS|"
     r"VCC|VDD|VSS|VBAT|VIN|VBUS|VM|VPWR|VSYS|VCORE|"
+    r"AVCC|AVDD|DVDD|DVSS|AVSS|PVDD|PVSS|VREF|VDDIO|VCCA|VCCD)"
+    r"(?:[_-](?!EN$|DIS$|DET$|MON(?:[_-]|$)|SEL$|RST$|CTRL$|CTL$|SENSE$|FAULT$|FLAG$|"
+    r"PG$|OK$|STAT$|SW$|FB$|GATE$|DRV$|SHDN$|ON$|OFF$)[A-Z0-9]+)*|"
     r"[+-]?\d+(?:V\d*|\.\d+V).*|PWR[_-].*)$",
     re.IGNORECASE,
 )

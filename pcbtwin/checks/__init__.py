@@ -20,6 +20,7 @@ from pcbtwin.checks.b2b_mate import check_b2b_mate, classify_b2b_gender
 from pcbtwin.checks.bom_sync import audit_bom_sync, load_bom_rows
 from pcbtwin.checks.clearance import check_clearance
 from pcbtwin.checks.cutout import check_cutouts
+from pcbtwin.checks.diff_pair import auto_detect_diff_pairs, check_diff_pairs
 from pcbtwin.checks.fab_dfm import check_fab_dfm
 from pcbtwin.checks.gerber_audit import (
     audit_gerber_dir,
@@ -92,6 +93,8 @@ __all__ = [
     "check_b2b_mate",
     "classify_b2b_gender",
     "check_cutouts",
+    "auto_detect_diff_pairs",
+    "check_diff_pairs",
     "check_fab_dfm",
     "audit_bom_sync",
     "load_bom_rows",

@@ -111,12 +111,13 @@ python -I tools/twin_ctl.py start <board_dir>
 
 > **强制铁律（`check ≠ DRC`）**：`pcbtwin check` 默认只验证同网连通与飞线（输出 `drc_checked: false`），**绝不检查异网铜箔短路或净距**！严禁仅凭 `pcbtwin check` 的 `err: 0` 或中间态 `scenario.json` 宣布完工。
 
-所有格式导出、坐标舍入或合并生成**最终交付文件本体（如 `final_board.json`）**之后，必须直接在最终文件本体上实跑以下四道门禁并全部归零/通过才算完工：
+所有格式导出、坐标舍入或合并生成**最终交付文件本体（如 `final_board.json`）**之后，必须直接在最终文件本体上实跑以下五道门禁并全部归零/通过才算完工：
 
-1. **全层全网（含 `GND` 与通孔穿透）铜箔净距与短路核验**：运行 `pcbtwin clearance-check <final_board.json> --min-clearance <limit>`（或 `pcbtwin check <final_board.json> --with-clearance`），确认全铜层（`TOP/L2/.../BOT`）异网对象（含 `GND` 及通孔在所有穿经层上的焊环）**`0` 短路**、**`0` `< min_clearance` 违规**，并记录全局最小异网净距（含/不含 `GND`）。
-2. **单文件工艺缺陷审计（拆分功率散热孔与非 POFV 细间距信号盘中孔）**：直接运行单文件 `pcbtwin audit <final_board.json>`（无需再手工拼接 `scenario.json`），明确将大面积功率/EP 散热过孔归类为 `POWER_PAD_EDGE_VIA`（`INFO`），并强制要求**非 POFV/VIPPO 细间距 SMD 信号焊盘盘中孔/咬边 `NIBBLING_VIA = 0`（`HIGH`）**及 `ACUTE_JUNCTION = 0`、`DEGENERATE_SEG = 0`、`TINY_SEG = 0`、`BAD_CORNER = 0`、`ASYMMETRIC_DUAL_VIA = 0`（除非板厂明确采用 VIPPO/POFV 工艺）。
-3. **制板原始几何、原生参考平面与绕行审计**：运行 `pcbtwin fab-check <final_board.json>` 确认**`0` 新增 Error**（钻孔边到边 `≥0.20 mm`、无信号闭环；同器件固定封装孔距违例标记 `same_component: true` 并降为 `warning`），核查连续参考平面为原生带孔洞 `regions`（严禁碎条带与贪心连地脚本），并运行 `pcbtwin detour-audit <final_board.json>` 确认无单线无意义大绕行、U 型折返或麻花线（多脚并联直通电源母线已自动归类为 `parallel_power_bus_info` 不误报）。
-4. **分层高清 PNG 肉眼审图**：渲染并逐层打开查看 `TOP/L2/.../BOT/ALL` 高清图，核对参考平面完整、弧束流畅、无视觉瑕疵与隐蔽碰撞。
+1. **全层全网（含 `GND` 与通孔穿透）铜箔净距与裕量核验**：运行 `pcbtwin clearance-check <final_board.json> --min-clearance <limit>`（或 `pcbtwin check <final_board.json> --with-clearance`），确认全铜层（`TOP/L2/.../BOT`）异网对象（含 `GND` 及通孔在所有穿经层上的焊环）**`0` 短路**、**`0` `< min_clearance` 违规**；多层高密板收尾**再跑一次 `pcbtwin clearance-check <final_board.json> --min-clearance 0.15`**，清查非瓶颈走廊里不必要贴 `0.10 mm` 底线的拥挤热点。
+2. **单文件工艺缺陷审计（默认非 POFV 阻容/IC 禁盘中孔门禁）**：直接运行单文件 `pcbtwin audit <final_board.json>`（默认非 POFV；仅明确指定 POFV/VIPPO 工艺时传 `--allow-pofv` 或 `--pofv-pads`），确认 **`VIA_IN_PAD_NON_POFV = 0`**、**`NIBBLING_VIA = 0`（`HIGH`）**及 `ACUTE_JUNCTION = 0`、`DEGENERATE_SEG = 0`、`TINY_SEG = 0`、`BAD_CORNER = 0`、`ASYMMETRIC_DUAL_VIA = 0`（大面积功率/EP 散热过孔与 BGA 球阵自动豁免，功率边孔单独归为 `POWER_PAD_EDGE_VIA` `INFO`）。
+3. **差分对物理偏斜与耦合审计**：存在 USB / Type-C / 以太网 / CAN / HDMI 等差分对时，运行 `pcbtwin diff-check <final_board.json>`，确认 **`CROSS_FACE_USB_LAUNCH = 0`**（严禁 `A6/B7` 交叉发射掩盖同面偏斜）、`DIFF_SKEW`、`DIFF_DECOUPLED` 与 `DIFF_VIA_ASYMMETRY` 均达标。
+4. **制板原始几何、原生参考平面与绕行审计**：运行 `pcbtwin fab-check <final_board.json>` 确认**`0` 新增 Error**（钻孔边到边 `≥0.20 mm`、无信号闭环；同器件固定封装孔距违例标记 `same_component: true` 并降为 `warning`），核查连续参考平面为原生带孔洞 `regions`（严禁碎条带与贪心连地脚本），并运行 `pcbtwin detour-audit <final_board.json>` 确认无单线无意义大绕行、U 型折返或麻花线（多脚并联直通电源母线归类为 `parallel_power_bus_info`，紧凑 Type-C A/B 短桥归类为 `typec_ab_bridge_info`）。
+5. **分层高清 PNG 肉眼审图**：渲染并逐层打开查看 `TOP/L2/.../BOT/ALL` 高清图，核对参考平面完整、弧束流畅、无视觉瑕疵与隐蔽碰撞。
 
 ---
 
@@ -133,7 +134,8 @@ python -I tools/twin_ctl.py start <board_dir>
 | `pcbtwin clearance-check <board.json> [scenario.json] [--min-clearance 0.10]` | **全层全网（含 `GND` 与通孔穿透）欧氏铜箔短路与最小净距核验**，输出含/不含 `GND` 全局最小净距 |
 | `pcbtwin padfix / arcify / finalize` | 垂直出盘 → 同心递增原生圆弧 → BGA 微区边界切段扩宽三件套 |
 | `pcbtwin region` / `pcbtwin taper` | 生成双层齐边实心 `Region` 铜皮与 `C1` 相切渐变防鼓包铜皮 |
-| `pcbtwin audit <board.json> [scenario.json] [--montage-dir DIR]` | 单文件或双文件全板 45° Y/T 酸阱、`DEGENERATE_SEG` 舍入微段、V 顶/Z 折、啃边过孔、鼓包扫描 + 逐网独立高亮拼图 |
+| `pcbtwin audit <board.json> [scenario.json] [--allow-pofv] [--pofv-pads ...] [--montage-dir DIR]` | 单文件或双文件全板 45° Y/T 酸阱、`DEGENERATE_SEG` 舍入微段、V 顶/Z 折、默认非 POFV `VIA_IN_PAD_NON_POFV`、啃边过孔、鼓包扫描 + 逐网独立高亮拼图 |
+| `pcbtwin diff-check <board.json> [scenario.json] [--pair P:N ...]` | 跨板通用差分对审计：端到端物理偏斜、USB Type-C 同面 `A6/A7` 与 `B6/B7` 真实配对与交叉发射拦截、共层耦合边距分布及过孔对称性 |
 | `pcbtwin detour-audit <board.json> [scenario.json]` | 收敛后全局绕行比（`L/MST`）、高耸 U 型折返与短距 S 形“麻花线”（`PRETZEL` 单枝折返/累计转角）审计 |
 | `pcbtwin b2b-check <base.json> <mate.json> --pair CN1:CN3 ...` | 跨板 B2B / 邮票孔三维装配世界坐标逐针物理配对、单轴镜像 `5V↔GND` 死短路拦截与公母料号互补校验（`SAME_GENDER_B2B_PAIR`） |
 | `pcbtwin cutout-check <board.json> [scenario.json]` | 板内机械开槽（`ISBOARDCUTOUT` / NPTH 槽）铣断拦截与内/外铣边 `≥0.50 mm` 净空检查 |

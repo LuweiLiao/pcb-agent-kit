@@ -139,6 +139,78 @@ def _track_straight_segments(track: dict[str, Any]) -> list[tuple[tuple[float, f
     return [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
 
 
+def _is_pofv_exempt_pad(
+    pad: dict[str, Any],
+    pkg: str,
+    allow_pofv: bool,
+    pofv_set: set[str],
+) -> bool:
+    """Return True if a centered/enclosed via-in-pad on ``pad`` is exempt from non-POFV gating.
+
+    Exempts:
+    - Explicit ``allow_pofv=True`` or pad/ref listed in ``pofv_pads``
+    - Large exposed/thermal/power pads (``area >= 4.0 mm^2`` or ``min(w, h) >= 2.0 mm``)
+    - BGA / FBGA / TFBGA / WLCSP / CSP ball pads
+    - Compact IC exposed thermal pads (e.g. ``QFN``/``HVSON``/``WSON`` ``EP`` / pin ``0`` with
+      ``min(w, h) >= 1.2 mm`` and ``area >= 2.0 mm^2``)
+    - Connector mechanical shield/mounting anchor tabs (``pin`` in ``0/SH/SHIELD/MP/MT/MH``)
+    - Bare circular ``_FREE_PADS`` testpoints (no soldered component -> no wicking/tombstoning)
+    """
+    if allow_pofv:
+        return True
+    pid = str(pad.get("id") or "")
+    ref = str(pad.get("ref") or "")
+    pin = str(pad.get("pin") or "")
+    if pid in pofv_set or ref in pofv_set or f"{ref}.*" in pofv_set:
+        return True
+
+    pw = float(pad.get("w", 0.0))
+    ph = float(pad.get("h", 0.0))
+    pmin = min(pw, ph)
+    parea = pw * ph
+    if parea >= 4.0 or pmin >= 2.0:
+        return True
+
+    pkg_s = str(pkg or "")
+    if pkg_s and _BGA_PKG_RE.search(pkg_s):
+        return True
+
+    pin_up = pin.upper()
+    if pmin >= 1.2 and parea >= 2.0 and pkg_s:
+        if pin_up in _EP_PIN_NAMES and (_THERMAL_IC_RE.search(pkg_s) or _EP_PKG_RE.search(pkg_s)):
+            return True
+        if _EP_PKG_RE.search(pkg_s) and pin.isdigit():
+            m_cnt = _IC_PIN_COUNT_RE.search(pkg_s)
+            if m_cnt and int(pin) > int(m_cnt.group(1)):
+                return True
+
+    if pin_up in _SHIELD_PIN_NAMES and pmin >= 0.6 and parea >= 0.9 and pkg_s and _SHIELD_CONN_RE.search(pkg_s):
+        return True
+
+    if ref == "_FREE_PADS" and str(pad.get("shape") or "").lower() == "circle" and pin_up.startswith("TP"):
+        return True
+
+    return False
+
+
+_BGA_PKG_RE = re.compile(
+    r"(?:^|[^A-Z0-9])(?:T?F?BGA|W?L?CSP|CSP|PBGA|CBGA|UBGA|VFBGA|LFBGA|DSBGA)(?:$|[^A-Z0-9])",
+    re.IGNORECASE,
+)
+_EP_PKG_RE = re.compile(r"(?:^|[^A-Z0-9])EP(?:[0-9._-]|$)", re.IGNORECASE)
+_THERMAL_IC_RE = re.compile(
+    r"(?:QFN|DFN|SON|WSON|HVSON|PDFN|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)",
+    re.IGNORECASE,
+)
+_IC_PIN_COUNT_RE = re.compile(
+    r"(?:QFN|DFN|SON|WSON|HVSON|PDFN|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)[-_]?(\d+)",
+    re.IGNORECASE,
+)
+_SHIELD_CONN_RE = re.compile(r"(?:USB|TYPE[-_]?C|CONN|SHIELD|JACK|SD[-_]?CARD|TF[-_]?CARD)", re.IGNORECASE)
+_EP_PIN_NAMES = {"0", "EP", "PAD", "TAB", "THERMAL", "GND_EP", "SLUG", "SHIELD"}
+_SHIELD_PIN_NAMES = {"0", "SH", "SHIELD", "MP", "MT", "MH"}
+
+
 def scan_craft_defects(
     board: dict[str, Any],
     route: dict[str, Any] | None,
@@ -147,6 +219,8 @@ def scan_craft_defects(
     placements: dict[str, Any] | None = None,
     bulge_ratio: float = 1.6,
     short_seg_mm: float = 0.25,
+    allow_pofv: bool = False,
+    pofv_pads: set[str] | None = None,
 ) -> dict[str, Any]:
     """Scan all routed nets for geometric craftsmanship defects.
 
@@ -171,6 +245,8 @@ def scan_craft_defects(
         ``{"summary": {kind: count}, "findings": [...], "total": int}``.
     """
     skip = {"GND"} if skip_nets is None else set(skip_nets)
+    pofv_set = set(pofv_pads or ())
+    comps_meta = board.get("comps") or {}
     layers_all = board_layers(board)
     pads = effective_pad_geoms(board, placements)
     tracks, vias, _arcs, regions = iter_merged_primitives(board, route)
@@ -587,17 +663,34 @@ def scan_craft_defects(
                 inter_area = vg.intersection(p["g"]).area
                 if inter_area <= 1e-4:
                     continue
-                if p["g"].buffer(0.015).contains(vg):
-                    continue  # cleanly inside pad (valid VIPPO)
                 dc = math.hypot(vx - p["c"][0], vy - p["c"][1])
-                if dc <= 0.025:
-                    continue  # centered VIPPO (e.g. round BGA ball)
                 ov_ratio = inter_area / max(vg.area, 1e-9)
                 pad_layer = next(iter(p["layers"])) if len(p["layers"]) == 1 else "MULTI"
                 pw = float(p.get("w", 0.0))
                 ph = float(p.get("h", 0.0))
                 pmin = min(pw, ph)
                 parea = pw * ph
+                comp_d = comps_meta.get(p["ref"]) or {}
+                pkg = str(comp_d.get("pkg") or comp_d.get("footprint") or "")
+                in_pad_clean = p["g"].buffer(0.015).contains(vg)
+                if in_pad_clean or dc <= 0.025:
+                    if _is_pofv_exempt_pad(p, pkg, allow_pofv, pofv_set):
+                        continue
+                    add_finding(
+                        net,
+                        pad_layer,
+                        "VIA_IN_PAD_NON_POFV",
+                        "HIGH",
+                        (vx, vy),
+                        [v["id"], p["id"]],
+                        (
+                            f"non-POFV via-in-pad on {p['id']} ({pkg or 'SMD'}, "
+                            f"{pw:.2f}x{ph:.2f}mm, dc={dc:.3f}mm, drill={v['h']:.2f}mm, "
+                            f"overlap={ov_ratio:.0%}); route short exit stub before dropping via "
+                            f"or pass --allow-pofv / --pofv-pads"
+                        ),
+                    )
+                    continue
                 pad_regs = [rg for lay_r in p["layers"] for rg in reg_by_layer.get(lay_r, [])]
                 in_power_pour = False
                 if pmin >= 0.40 and pad_regs:
@@ -1579,6 +1672,77 @@ def _classify_parallel_power_bus(
     }
 
 
+def _classify_typec_ab_bridge(
+    net: str,
+    pad_recs: list[dict[str, Any]],
+    tracks: list[dict[str, Any]],
+    arcs: list[dict[str, Any]],
+    vias: list[dict[str, Any]],
+    regions: list[dict[str, Any]],
+    ordered_layers: list[str],
+    u_turns: list[dict[str, Any]],
+    pretzels: list[dict[str, Any]],
+    *,
+    actual: float,
+    mst: float,
+    min_ratio: float,
+    min_extra_mm: float,
+    max_compact_stub_mm: float = 5.5,
+) -> dict[str, Any] | None:
+    """Detect compact USB Type-C A/B dual-face short bridges (A6/B6 or A7/B7).
+
+    Returns annotation metadata for ``detour-audit``; sets ``exempt=True`` only
+    when ``u_turns==0``, ``pretzels==0``, the A/B stub is compact, and removing
+    the redundant face-bridge overhead brings the main trunk back within the
+    detour thresholds. Genuine large decoupling bulges or U-turns stay flagged.
+    """
+    if len(pad_recs) < 3 or mst <= 1e-6:
+        return None
+    from pcbtwin.checks.diff_pair import typec_ab_bridge_stats
+
+    ab = typec_ab_bridge_stats(net, pad_recs, tracks, arcs, vias, regions, ordered_layers)
+    if ab is None:
+        return None
+    conn_ref = ab["connector"]
+    pin_set = set(ab["pins"])
+    others = [p["c"] for p in pad_recs if p["ref"] != conn_ref]
+    pa_pt = next((p["c"] for p in pad_recs if p["ref"] == conn_ref and str(p["pin"]).upper() == ab["pins"][0]), None)
+    pb_pt = next((p["c"] for p in pad_recs if p["ref"] == conn_ref and str(p["pin"]).upper() == ab["pins"][1]), None)
+    if not others or pa_pt is None or pb_pt is None:
+        return None
+    mst_single = min(_mst_length_mm(others + [pa_pt]), _mst_length_mm(others + [pb_pt]))
+    eff_len = ab["min_run_mm"]
+    eff_extra = max(0.0, eff_len - mst_single) if mst_single > 1e-6 else 0.0
+    eff_ratio = (eff_len / mst_single) if mst_single > 1e-6 else 1.0
+    compact_stub = ab["stub_mm"] <= max_compact_stub_mm
+    exempt = (
+        not u_turns
+        and not pretzels
+        and compact_stub
+        and not (eff_ratio >= min_ratio and eff_extra >= min_extra_mm)
+    )
+    return {
+        "net": net,
+        "kind": "TYPEC_AB_BRIDGE",
+        "connector": conn_ref,
+        "pins": sorted(pin_set),
+        "actual_length_mm": round(actual, 3),
+        "pad_mst_mm": round(mst, 3),
+        "detour_ratio": round(actual / mst, 3),
+        "ab_stub_mm": round(ab["stub_mm"], 3),
+        "effective_single_length_mm": round(eff_len, 3),
+        "effective_single_mst_mm": round(mst_single, 3),
+        "effective_extra_mm": round(eff_extra, 3),
+        "effective_detour_ratio": round(eff_ratio, 3),
+        "compact_stub": compact_stub,
+        "exempt": exempt,
+        "note": (
+            f"Type-C {conn_ref} {'/'.join(sorted(pin_set))} dual-face short bridge "
+            f"(stub={ab['stub_mm']:.2f}mm, trunk={eff_len:.2f}mm / MST={mst_single:.2f}mm = {eff_ratio:.3f}x)"
+        ),
+    }
+
+
 def scan_detour_audit(
     board: dict[str, Any],
     route: dict[str, Any] | None,
@@ -1599,17 +1763,21 @@ def scan_detour_audit(
     to identify nets that benefit from shortest-path shortening, channel straightening, and 1-neighbor swaps.
     """
     skip = {"GND"} if skip_nets is None else set(skip_nets)
+    ordered_layers = board_layers(board)
     pads = effective_pad_geoms(board, placements)
-    tracks, vias, arcs, _regions = iter_merged_primitives(board, route)
+    tracks, vias, arcs, regions = iter_merged_primitives(board, route)
 
     net_pads: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+    net_pad_recs: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     net_tracks: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     net_arcs: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     net_vias: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    net_regions: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
 
     for p in pads:
         if p["net"] and p["net"] not in skip:
             net_pads[p["net"]].append(p["c"])
+            net_pad_recs[p["net"]].append(p)
     for t in tracks:
         if t["net"] and t["net"] not in skip:
             net_tracks[t["net"]].append(t)
@@ -1619,6 +1787,9 @@ def scan_detour_audit(
     for v in vias:
         if v["net"] and v["net"] not in skip:
             net_vias[v["net"]].append(v)
+    for rg in regions:
+        if rg["net"] and rg["net"] not in skip:
+            net_regions[rg["net"]].append(rg)
 
     routed_nets = sorted(set(net_tracks.keys()) | set(net_arcs.keys()) | set(net_vias.keys()))
     if skip_power:
@@ -1626,6 +1797,7 @@ def scan_detour_audit(
     net_rows: list[dict[str, Any]] = []
     flagged: list[dict[str, Any]] = []
     parallel_power_bus_info: list[dict[str, Any]] = []
+    typec_ab_bridge_info: list[dict[str, Any]] = []
     total_length = 0.0
     total_mst = 0.0
     total_vias = 0
@@ -1650,6 +1822,7 @@ def scan_detour_audit(
 
         reasons: list[str] = []
         pbus_info: dict[str, Any] | None = None
+        typec_info: dict[str, Any] | None = None
         if ratio is not None and ratio >= min_ratio and extra >= min_extra_mm:
             pbus_info = _classify_parallel_power_bus(
                 net,
@@ -1663,10 +1836,28 @@ def scan_detour_audit(
                 min_ratio=min_ratio,
                 min_extra_mm=min_extra_mm,
             )
-            if pbus_info is None:
-                reasons.append("DETOUR_RATIO")
-            else:
+            if pbus_info is not None:
                 parallel_power_bus_info.append(pbus_info)
+            else:
+                typec_info = _classify_typec_ab_bridge(
+                    net,
+                    net_pad_recs[net],
+                    net_tracks[net],
+                    net_arcs[net],
+                    net_vias[net],
+                    net_regions[net],
+                    ordered_layers,
+                    u_turns,
+                    pretzels,
+                    actual=actual,
+                    mst=mst,
+                    min_ratio=min_ratio,
+                    min_extra_mm=min_extra_mm,
+                )
+                if typec_info is not None:
+                    typec_ab_bridge_info.append(typec_info)
+                if typec_info is None or not typec_info["exempt"]:
+                    reasons.append("DETOUR_RATIO")
         if u_turns:
             reasons.append("U_TURN")
         if pretzels:
@@ -1684,7 +1875,12 @@ def scan_detour_audit(
             "flagged": bool(reasons),
             "reasons": reasons,
             "parallel_power_bus": pbus_info is not None,
+            "typec_ab_bridge": typec_info is not None,
         }
+        if typec_info is not None:
+            row["typec_ab_bridge_exempt"] = bool(typec_info["exempt"])
+            row["effective_detour_ratio"] = typec_info["effective_detour_ratio"]
+            row["ab_stub_mm"] = typec_info["ab_stub_mm"]
         net_rows.append(row)
         total_length += actual
         total_mst += mst
@@ -1706,6 +1902,8 @@ def scan_detour_audit(
         "flagged_count": len(flagged),
         "parallel_power_bus_count": len(parallel_power_bus_info),
         "parallel_power_bus_info": parallel_power_bus_info,
+        "typec_ab_bridge_count": len(typec_ab_bridge_info),
+        "typec_ab_bridge_info": typec_ab_bridge_info,
         "total_nets": len(net_rows),
         "total_length_mm": round(total_length, 3),
         "total_mst_mm": round(total_mst, 3),
