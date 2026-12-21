@@ -145,7 +145,7 @@ GND 走线和过孔由用户处理时，单独列为“待用户布线和打孔�
 1. PCB DRC 为 0（报告先确认查完，见上节）。改过焊盘网络的，存盘、关闭、重开后再跑，否则连通缓存旧，会误报。
 2. 未布通为 0。
 3. **叠层对称性、真实板厚与阻抗复核通过**（`pcbtwin stackup-audit --nominal-thickness ... --check-trace ...`，拦截扩删层遗留默认 `12.6 mil` 介质、非对称压合与阻抗失配，并同步核查所有克隆姊妹板，`LV-22` / `AP-51`）。
-4. **真实 RS-274X Gerber + DRL 极性合并审计通过**（`pcbtwin gerber-audit`，核查 2 oz 微缝、窄颈、钻孔壁厚、邮票半孔切向环宽、阻焊桥与禁膏焊盘，消除原始 `FILL`/`POURED` 假阳性）。
+4. **真实 RS-274X Gerber + DRL 极性合并审计通过**（`pcbtwin gerber-audit`，支持目录或 `.zip`，核查 2 oz 微缝、窄颈、钻孔壁厚、邮票半孔切向环宽、阻焊桥、禁膏焊盘与**丝印擦塞油盖油过孔钻孔投影 `SILK_ON_PLUGGED_VIA_HOLE`**；对 `DNP`/裸测试盘仍出膏的原生包可用 `--strip-paste-refs` 剥离锡膏开口并复验 `0.00000 mm²`）。
 5. 原理图编译后 ERC 无 error；warning 逐条过，保留哪些由用户定。
 6. 原理图和 PCB 器件对照：两边多出的都为 0；三方物料与单板导入 BOM 同步核验通过（`pcbtwin bom-audit`）。
 7. 逐脚网络对照：原理图每个引脚的网对 PCB 每个焊盘的网（并可输出 `pcbtwin sch-contract` 硬件-固件接口契约 JSON 供 BSP/单测对账）。允许的差异只有单脚网的命名（原理图自动起名、PCB 空网），其余都要查清。
@@ -188,6 +188,6 @@ GND 走线和过孔由用户处理时，单独列为“待用户布线和打孔�
    - 统一导出标准 **Gerber / ODB++** 与叠层参数，对接 **MATLAB RF PCB / Antenna Toolbox**（通过 `matlab-read-pcb-layout` 导入版图 → `matlab-analyze-em` 跑 MoM/FEM 全波 S 参数与场分布、`matlab-analyze-pcb-pdn` 跑电源层直流 IR-Drop 与电流密度热点、`matlab-model-via` 评估高速换层过孔与回流地孔）。
    - AD 与嘉立创导出的制板文件共用同一套流程，不依赖 EDA 内置简化计算器。**使用嘉立创 EDA Pro 导出 ODB++ 导入 ANSYS SIwave/Icepak 或 MATLAB 前，必按 [eda-easyeda-pro.md §2.4](eda-easyeda-pro.md#24-odb-导出与工业级-em--pdn--热仿真对接避坑) 覆写精确铜厚（修正 1 oz 默认值）、核补空网 `FILL` 铜区并按真实孔壁镀铜占比设置过孔截面积。**
 3. **PCB 热仿真与整机散热**
-   - **快速定位铜皮焦耳热瓶颈**：先用 `matlab-analyze-pcb-pdn` 提取大电流铜皮电流密度与直流功率损耗热点，叠加 IPC-2152 载流温升核算。
+   - **快速定位铜皮焦耳热瓶颈**：先用 `matlab-analyze-pcb-pdn`（或双网格有限差分直流场求解）提取大电流铜皮电流密度与直流功率损耗热点，叠加 IPC-2152 载流温升核算；注意多相功率层局部改孔/扩铜后必须同时校核**多相等电位总母线**与**各相单独满流激励**下的全层 `1 mm²` 最大功率密度（防总损微降而单相入口局部热点反升），且穿孔截面只计最长单段连续铜宽（严禁将多段碎铜条宽度相加，`C-PWR-07`）。
    - **严谨 3D 整机热仿真（含铝壳、导热硅胶垫、对流与环境温度）**：导出精确 PCBA 3D STEP 与叠层热导参数，送入 **Ansys Icepak / SolidWorks Flow Simulation / FloTHERM / COMSOL**（或使用 MATLAB PDE Toolbox 做简化多层板热传导求解）。
 

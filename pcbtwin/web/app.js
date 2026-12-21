@@ -801,7 +801,8 @@ function fit() {
 
 async function main() {
   board = await (await fetch('data/board.json')).json();
-  modules = (await (await fetch('data/modules.json')).json()).modules;
+  const moduleData = await fetch('data/modules.json');
+  modules = moduleData.ok ? (await moduleData.json()).modules : [];
   for (const m of modules) { modMap[m.name] = m; for (const r of m.refs) modOf[r] = m.name; }
   for (const r in board.comps) {
     const c = board.comps[r]; const sx = c.mirror ? -1 : 1;
@@ -841,7 +842,8 @@ async function main() {
   $('btnCopy').addEventListener('click', async () => {
     const to = prompt('新方案名（英文/数字/中文都行）', 'plan-' + new Date().toISOString().slice(5, 16).replace(/[-:T]/g, ''));
     if (!to) return;
-    await api('/api/scenario/' + encodeURIComponent(panes.A.name) + '/copy', { method: 'POST', body: JSON.stringify({ to }) });
+    const result = await api('/api/scenario/' + encodeURIComponent(panes.A.name) + '/copy', { method: 'POST', body: JSON.stringify({ to }) });
+    if (!result.ok) { alert(result.error || '复制失败'); return; }
     await refreshList(); $('scA').value = to; await loadScenario(panes.A, to);
   });
   $('btnUndo').addEventListener('click', doUndo);

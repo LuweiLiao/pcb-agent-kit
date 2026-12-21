@@ -76,6 +76,7 @@ The installer:
 - **#2 EasyEDA Pro**: [docs/setup-easyeda.md](docs/setup-easyeda.md)
 - **#3 KiCad 10.99**: [docs/setup-kicad.md](docs/setup-kicad.md)
 - **Orca Hardware PCB Assistant Bot（一键复刻同款 Orca 硬件 PCB 助手）**: [docs/setup-orca-bot.md](docs/setup-orca-bot.md)
+- **PCBTwin Web multi-agent write lock（多 Agent 轮流布线）**: [docs/pcbtwin-write-lock.md](docs/pcbtwin-write-lock.md)
 - **End-to-End 8-Layer BGA Flight-Controller SOP**: [docs/workflow-flight-controller.md](docs/workflow-flight-controller.md)
 
 ---
@@ -89,6 +90,10 @@ pcbtwin parse-easyeda path/to/project.eprj3 board.json
 
 # 2. Launch interactive dark-theme Web digital twin review server
 pcbtwin serve path/to/board_dir --port 8796
+
+# With PT_BOARD set to the absolute board directory, in another terminal
+pcbtwin pt lock status
+pcbtwin pt lock run worker-A --wait 120 -- pcbtwin pt ls work
 
 # 3. Connectivity & ratsnest check (honors component placement overrides)
 pcbtwin check board.json scenario.json

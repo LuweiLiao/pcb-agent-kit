@@ -1,5 +1,8 @@
 /* pcbtwin 扩展样式：只管新加的左侧网络树（#xtree）、右侧对话（#xchat）、顶栏状态（.xag 等），配色跟 twin-core 的 style.css 一致 */
 #xtree { width: 300px; display: flex; flex-direction: column; background: #252526; border-right: 1px solid #3f3f46; min-height: 0; }
+#bar #btnCopy:disabled { background: #3b3b3b; color: #aaa; border-color: #555; cursor: not-allowed; }
+#xwriter { padding: 5px 10px; background: #1d3032; color: #91dfc7; overflow-wrap: anywhere; }
+#xwriter.busy { background: #403424; color: #ffd08c; }
 #xchat { width: 340px; display: flex; flex-direction: column; background: #252526; border-left: 1px solid #3f3f46; min-height: 0; }
 #side_panel.xhide { display: none; }
 .xhd { padding: 4px 10px; font-weight: 600; color: #fff; background: #333337; border-bottom: 1px solid #3f3f46; }

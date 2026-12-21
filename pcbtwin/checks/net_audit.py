@@ -10,7 +10,9 @@ Detects autorouter and hand-routing craftsmanship defects across all nets in a
 - ``NIBBLING_VIA``: via partially overlapping an SMD pad edge instead of centered VIPPO or cleanly outside
 - ``WIDTH_BULGE``: abrupt wide-to-narrow track end-cap bulge without a C1 taper region
 - ``ASYMMETRIC_DUAL_VIA``: dual transition vias hanging off one side or partially unconnected
-- Plus secondary checks: ``BAD_CORNER`` (non-diagonal >50 deg bend), ``TINY_SEG``, ``END_HOOK``
+- ``NON_ORTHO_TEE``: 3-way open-copper signal fork without a collinear straight trunk
+- ``PAD_ACUTE_NOTCH``: oblique track entering a rectangular SMD pad edge forming an exposed <75 deg concave copper acid-trap wedge
+- Plus secondary checks: ``BAD_CORNER`` (non-diagonal >50 deg bend, intra-polyline or cross-track), ``TINY_SEG``, ``END_HOOK``
 """
 from __future__ import annotations
 
@@ -22,6 +24,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry.polygon import orient
+from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from pcbtwin.checks._geom import (
@@ -583,6 +587,32 @@ def scan_craft_defects(
                             tids,
                             f"{len(uniq_sorted)}-way junction min_angle={min_ang:.1f}deg ({loc_tag})",
                         )
+                    elif len(uniq_sorted) == 3 and not is_power_or_gnd_net(net):
+                        max_pair_ang = max(
+                            _ang_between(
+                                (uniq_sorted[a][0], uniq_sorted[a][1]),
+                                (uniq_sorted[b][0], uniq_sorted[b][1]),
+                            )
+                            for a in range(3)
+                            for b in range(a + 1, 3)
+                        )
+                        if max_pair_ang < 174.0:
+                            vp = _on_via_or_pad(net, layer, jp)
+                            covered_reg = any(
+                                rg["g"].buffer(0.02).contains(Point(jp)) for rg in layer_regs
+                            )
+                            if vp is None and not covered_reg:
+                                tids = sorted({d[2] for d in dirs})
+                                add_finding(
+                                    net,
+                                    layer,
+                                    "NON_ORTHO_TEE",
+                                    "LOW",
+                                    jp,
+                                    tids,
+                                    f"3-way non-orthogonal signal fork min_angle={min_ang:.1f}deg "
+                                    f"without collinear trunk (open-copper)",
+                                )
                 elif len(uniq_dirs) == 2:
                     tids = sorted({d[2] for d in dirs})
                     if len(tids) >= 2:
@@ -603,6 +633,34 @@ def scan_craft_defects(
                                 tids,
                                 f"cross-track acute join angle={ang:.1f}deg ({loc_tag})",
                             )
+                        elif 80.0 <= ang <= 125.0:
+                            vp = _on_via_or_pad(net, layer, jp)
+                            covered_reg = any(
+                                rg["g"].buffer(0.02).contains(Point(jp)) for rg in layer_regs
+                            )
+                            if vp is None and not covered_reg:
+                                u0 = (uniq_dirs[0][0], uniq_dirs[0][1])
+                                u1 = (uniq_dirs[1][0], uniq_dirs[1][1])
+                                if _is_diag(u0) and _is_diag(u1) and ang <= 105.0:
+                                    add_finding(
+                                        net,
+                                        layer,
+                                        "V_SPIKE",
+                                        "HIGH",
+                                        jp,
+                                        tids,
+                                        f"cross-track sharp diagonal V-spike interior={ang:.1f}deg (open-copper)",
+                                    )
+                                else:
+                                    add_finding(
+                                        net,
+                                        layer,
+                                        "BAD_CORNER",
+                                        "HIGH",
+                                        jp,
+                                        tids,
+                                        f"cross-track {180.0 - ang:.1f}deg bend (interior {ang:.1f}deg, open-copper)",
+                                    )
 
                 # 2b. WIDTH_BULGE check: wide track end-cap exposed against a much narrower track
                 widths = [d[4] for d in dirs if d[4] > 1e-6]
@@ -648,6 +706,122 @@ def scan_craft_defects(
                                     f"width jump {w_big:.3f}mm -> {w_small:.3f}mm "
                                     f"(ratio={w_big / w_small:.2f} >= {bulge_ratio:.2f}) without taper region",
                                 )
+
+            # 2c. PAD_ACUTE_NOTCH check: oblique track entering rectangular/polygon SMD pad edge
+            # forming an exposed <75 deg concave copper acid-trap wedge on merged copper
+            for p in layer_pads:
+                if p["th"]:
+                    continue
+                pshape = str(p.get("shape") or "").lower()
+                if pshape in {"circle", "round", "oval", "ellipse"}:
+                    continue
+                pad_g = p["g"]
+                pad_rot = float(p.get("arot", 0.0))
+                pad_touch_box = pad_g.buffer(0.015)
+                pad_contain_box = pad_g.buffer(0.02)
+                oblique_segs: list[dict[str, Any]] = []
+                for s in slist:
+                    if not pad_touch_box.intersects(s["ls"]):
+                        continue
+                    if pad_contain_box.contains(s["ls"]):
+                        continue
+                    seg_ang = math.degrees(math.atan2(s["u"][1], s["u"][0]))
+                    rel_mod = abs((seg_ang - pad_rot) % 90.0)
+                    if 12.0 <= rel_mod <= 78.0:
+                        oblique_segs.append(s)
+                if not oblique_segs:
+                    continue
+
+                clip_env = pad_g.buffer(0.65, quad_segs=12)
+                cu_parts: list[Any] = [pad_g]
+                oblique_bufs: list[Any] = []
+                oblique_ids = {id(s) for s in oblique_segs}
+                for s in slist:
+                    if clip_env.intersects(s["ls"]):
+                        tb = s["ls"].buffer(
+                            max(float(s["w"]) * 0.5, 0.02),
+                            cap_style=1,
+                            join_style=1,
+                            quad_segs=12,
+                        )
+                        cu_parts.append(tb)
+                        if id(s) in oblique_ids:
+                            oblique_bufs.append(tb)
+                for rg in layer_regs:
+                    if clip_env.intersects(rg["g"]):
+                        cu_parts.append(rg["g"])
+                for v in net_vias[net]:
+                    vpt_loc = Point(v["x"], v["y"])
+                    if clip_env.intersects(vpt_loc):
+                        cu_parts.append(vpt_loc.buffer(max(v["d"], 1e-4) * 0.5, quad_segs=12))
+                for op in layer_pads:
+                    if op is not p and clip_env.intersects(op["g"]):
+                        cu_parts.append(op["g"])
+
+                merged_cu = unary_union(cu_parts).intersection(clip_env)
+                if merged_cu.is_empty:
+                    continue
+                merged_cu = merged_cu.simplify(0.0025, preserve_topology=True)
+                polys = (
+                    [merged_cu]
+                    if merged_cu.geom_type == "Polygon"
+                    else [g for g in getattr(merged_cu, "geoms", ()) if g.geom_type == "Polygon"]
+                )
+                pad_bnd = pad_g.boundary
+                clip_bnd = clip_env.boundary
+                best_notch: tuple[float, tuple[float, float]] | None = None
+                for poly_raw in polys:
+                    if poly_raw.is_empty:
+                        continue
+                    poly_ccw = orient(poly_raw, sign=1.0)
+                    rings = [poly_ccw.exterior, *poly_ccw.interiors]
+                    for ring in rings:
+                        rcoords = list(ring.coords)[:-1]
+                        rn = len(rcoords)
+                        if rn < 3:
+                            continue
+                        for vi_idx in range(rn):
+                            p_curr = (float(rcoords[vi_idx][0]), float(rcoords[vi_idx][1]))
+                            pt_c = Point(p_curr)
+                            if pad_bnd.distance(pt_c) > 0.025:
+                                continue
+                            if clip_bnd.distance(pt_c) < 0.03:
+                                continue
+                            if not any(ob.boundary.distance(pt_c) <= 0.025 for ob in oblique_bufs):
+                                continue
+                            p_prev = (
+                                float(rcoords[(vi_idx - 1) % rn][0]),
+                                float(rcoords[(vi_idx - 1) % rn][1]),
+                            )
+                            p_next = (
+                                float(rcoords[(vi_idx + 1) % rn][0]),
+                                float(rcoords[(vi_idx + 1) % rn][1]),
+                            )
+                            e1, len1 = _vec(p_curr, p_prev)
+                            e2, len2 = _vec(p_curr, p_next)
+                            if len1 < 0.04 or len2 < 0.04:
+                                continue
+                            vin_x, vin_y = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
+                            vout_x, vout_y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+                            if (vin_x * vout_y - vin_y * vout_x) >= -1e-9:
+                                continue
+                            air_ang = _ang_between(e1, e2)
+                            if 10.0 <= air_ang < 75.0:
+                                if best_notch is None or air_ang < best_notch[0]:
+                                    best_notch = (air_ang, p_curr)
+
+                if best_notch is not None:
+                    ob_tids = sorted({s["tid"] for s in oblique_segs})
+                    add_finding(
+                        net,
+                        layer,
+                        "PAD_ACUTE_NOTCH",
+                        "MED",
+                        best_notch[1],
+                        [p["id"], *ob_tids],
+                        f"oblique track forms {best_notch[0]:.1f}deg concave copper acid-trap notch "
+                        f"against {p['id']} pad edge",
+                    )
 
         # ---- 3. NIBBLING_VIA / POWER_PAD_EDGE_VIA check ----
         # Distinguish large thermal/power pads (or power-plane-submerged wide pads)

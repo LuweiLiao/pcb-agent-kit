@@ -36,6 +36,7 @@ python -I tools/twin_ctl.py start <board_dir>
 | 命令 | 用途 |
 |---|---|
 | `pt.py wait` | 等网页消息（超时设 600000 ms）。退出码 `0` 有消息，`2` 超时（立刻再等不汇报），`3` 已有人在等（停） |
+| `pt.py lock status / run / acquire / renew / release` | **全板多 Agent 排队写锁**（同一板目录全部方案共用一把 FIFO 写锁，网页实时显示持锁人与排队数；推荐 `pcbtwin pt lock run worker-A --wait 120 --ttl 60 -- <cmd>` 取锁后再读最新方案、写入并自动续期/释放，整份替换强制校验 `ETag` + `If-Match` 防旧快照覆盖） |
 | `pt.py say "…"` | 在网页对话里回话 |
 | `pt.py look NET..` | 查该组网的焊盘（层/坐标/尺寸）、AD 现有线孔、周围 2 mm 邻网/器件与分类依据 |
 | `pt.py new SC NET..` | 从 `work` 复制方案 `SC`，并把这些网标为“重画”（不再计 AD 原线） |
@@ -134,7 +135,7 @@ python -I tools/twin_ctl.py start <board_dir>
 | `pcbtwin clearance-check <board.json> [scenario.json] [--min-clearance 0.10]` | **全层全网（含 `GND` 与通孔穿透）欧氏铜箔短路与最小净距核验**，输出含/不含 `GND` 全局最小净距 |
 | `pcbtwin padfix / arcify / finalize` | 垂直出盘 → 同心递增原生圆弧 → BGA 微区边界切段扩宽三件套 |
 | `pcbtwin region` / `pcbtwin taper` | 生成双层齐边实心 `Region` 铜皮与 `C1` 相切渐变防鼓包铜皮（PowerShell 传负坐标用 `--pt-a=-x,y` 等号语法） |
-| `pcbtwin audit <board.json> [scenario.json] [--allow-pofv] [--pofv-pads ...] [--montage-dir DIR]` | 单文件或双文件全板 45° Y/T 酸阱、`DEGENERATE_SEG` 舍入微段、V 顶/Z 折、默认非 POFV `VIA_IN_PAD_NON_POFV`、啃边过孔、鼓包扫描 + 逐网独立高亮拼图 |
+| `pcbtwin audit <board.json> [scenario.json] [--allow-pofv] [--pofv-pads ...] [--montage-dir DIR]` | 单文件或双文件全板 45° Y/T 酸阱、`DEGENERATE_SEG` 舍入微段、**跨独立线段裸铜 `90°` 直角（`BAD_CORNER`）与信号线非正交三岔（`NON_ORTHO_TEE`）**、**斜线入矩形焊盘边外露凹角酸阱（`PAD_ACUTE_NOTCH`）**、V 顶/Z 折、默认非 POFV `VIA_IN_PAD_NON_POFV`、啃边过孔、鼓包扫描 + 逐网独立高亮拼图 |
 | `pcbtwin diff-check <board.json> [scenario.json] [--pair P:N ...]` | 跨板通用差分对审计：端到端物理偏斜、USB Type-C 同面 `A6/A7` 与 `B6/B7` 真实配对与交叉发射拦截、共层耦合边距分布及过孔对称性 |
 | `pcbtwin detour-audit <board.json> [scenario.json]` | 收敛后全局绕行比（`L/MST`）、高耸 U 型折返与短距 S 形“麻花线”（`PRETZEL` 单枝折返/累计转角）审计 |
 | `pcbtwin b2b-check <base.json> <mate.json> --pair CN1:CN3 ...` | 跨板 B2B / 邮票孔三维装配世界坐标逐针物理配对、单轴镜像 `5V↔GND` 死短路拦截与公母料号互补校验（`SAME_GENDER_B2B_PAIR`） |
@@ -142,7 +143,7 @@ python -I tools/twin_ctl.py start <board_dir>
 | `pcbtwin fab-check <board.json> [scenario.json]` | 穿透宽松 DRC 查原始几何钻孔边距、异网阻焊桥、边缘/开槽焊盘边距与无负载信号闭环 |
 | `pcbtwin bom-audit <board.json> [--bom bom.csv]` | 原理图/PCB/单板 BOM（支持 `.csv`/`.json`/UTF-16 `.tsv`、`C1..C4` 位号区间展开及 `.epro2` `DEVICE`+`SCH_PAGE` 属性自动水合）三方参数同步、DNP 清理、`Comment` 模糊匹配、MLCC 耐压上限与方针孔径校验 |
 | `pcbtwin stackup-audit <board.PcbDoc\|board.epro2\|board.json\|stackup.json>` | 离线叠层总板厚、顶底镜像对称性、默认 `12.6 mil` 介质残留、**嘉立创多层板遗留默认 2 层 `LAYER_PHYS`（`STACKUP_MISSING_ACTIVE_COPPER_LAYERS`）**与实际参考面高速阻抗校验（`LV-22` / `AP-51` / `AP-55`） |
-| `pcbtwin gerber-audit <gerber_dir>` | 基于 `gerbonara` 对真实 RS-274X Gerber + DRL 极性合并审计（原生支持 Excellon `G85` 胶囊槽、多份 `PTH/Via.DRL` 自动去重与 `G36/G37` 微缝愈合，查 2 oz 微缝、窄颈、钻孔与槽壁距、邮票半孔环宽、阻焊桥与禁膏/DNP 焊盘） |
+| `pcbtwin gerber-audit <gerber_dir_or_zip>` | 基于 `gerbonara` 对真实 RS-274X Gerber 目录或 `.zip` + DRL 极性合并审计（原生支持 Excellon `G85` 胶囊槽、多份 `PTH/Via.DRL` 自动去重、`G36/G37` 微缝愈合、**`SILK_ON_PLUGGED_VIA_HOLE` 丝印擦塞油孔坑预警**与 **`--strip-paste-refs` / `--strip-paste-out` 自动剥离指定 `DNP`/探针盘 `GTP`/`GBP` 锡膏开口**，查 2 oz 微缝、窄颈、钻孔与槽壁距、邮票半孔环宽、阻焊桥与禁膏焊盘） |
 | `pcbtwin mech-fit --pcba-step <pcba.step> --shell <lid.step>` | 离线 OpenCascade（`OCP`）PCBA ↔ 外壳 B-Rep 干涉/净距/板厚公差 Z 扫查、1:1 激光镭雕 DXF、Parasolid `.x_t` 版本头、工程图 PDF `#808000` 悬空标注与发厂 `.xlsx` 伪公式校验（[mech-cad-release.md](mech-cad-release.md)） |
 | `pcbtwin sch-contract <source.SchDoc\|board.json>` | 离线提取 MCU 引脚、电源轨、分压比、LED 极性与总线接口契约 JSON，并与固件预期契约自动比对 |
 | `pcbtwin toolchain-sync` / `pcbtwin portfolio-check` | 跨多 Agent 自动统一校验/升级 PCB & CAD Skill 与 MCP 并清退旧版（`AP-52`）；只读巡检多硬件仓 Git 与阶段状态 |

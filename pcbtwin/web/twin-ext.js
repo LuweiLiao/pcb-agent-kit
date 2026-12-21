@@ -180,7 +180,7 @@ function onEvent(typ, d, seq) {
   else if (typ === 'agent') setAgent(d);
   else if (typ === 'server') chatAdd(`<span class="dim">${esc(d.text)}</span>`, 'sys');
 }
-const AG = { disconnected: ['agent 未连接', 'off'], connected: ['agent 已连接', 'on'], waiting: ['agent 已连接 · 在等待', 'wait'], working: ['agent 工作中', 'work'] };
+const AG = { disconnected: ['接单端未连接', 'off'], connected: ['接单端已连接', 'on'], waiting: ['正在等待派单', 'wait'], working: ['正在处理派单', 'work'] };
 function setAgent(st) {
   agentState = st.state;
   const [t, c] = AG[st.state] || [st.state, 'off'];
@@ -208,6 +208,16 @@ function bindChat() {
     catch (err) { alert('提交失败：' + err.message); }
   });
 }
+function showWriteLock(lock) {
+  const el = $('xwriter');
+  const busy = !!(lock.owner || lock.queued);
+  const message = lock.owner ? `${lock.owner} 正在布线 · 剩余 ${lock.remaining} 秒` : '写锁空闲';
+  el.textContent = message + (lock.queued ? ` · 排队 ${lock.queued}` : '');
+  el.title = busy ? message + '，可继续查看和检查。等待写锁释放后再修改。' : '所有方案共用一把写锁';
+  el.classList.toggle('busy', busy);
+  $('btnCopy').disabled = busy;
+}
+
 async function connectBus() {
   const log = await api('/api/log');          // 历史先补齐（分类和走线以磁盘为准，只显示记录），再从 seq 之后订阅
   replaying = true;
@@ -216,6 +226,7 @@ async function connectBus() {
   lastSeq = log.seq;
   const es = new EventSource('/api/events?since=' + lastSeq);
   for (const t of ['request', 'taken', 'say', 'proposal', 'review', 'net', 'route', 'agent', 'server']) es.addEventListener(t, (m) => onEvent(t, JSON.parse(m.data), +m.lastEventId));
+  es.addEventListener('write_lock', (m) => showWriteLock(JSON.parse(m.data)));
   es.addEventListener('hello', (m) => {
     const h = JSON.parse(m.data);
     if (h.web && ext.web && h.web !== ext.web) { location.reload(); return; }   // 前端文件改过：自动刷新
@@ -225,7 +236,11 @@ async function connectBus() {
     if (ext.helloSeen && core().onRoute) for (const P of [core().panes.A, core().panes.B]) if (P.name) core().onRoute(P.name);
     ext.helloSeen = true;
   });
-  es.onerror = () => { $('xsse').textContent = '对话 SSE 重连中'; $('xsse').className = 'xsse off'; };
+  es.onerror = () => {
+    $('xsse').textContent = '对话 SSE 重连中'; $('xsse').className = 'xsse off';
+    $('xwriter').textContent = '写锁状态待重连';
+    $('btnCopy').disabled = true;
+  };
   ext.es = es;
 }
 
@@ -240,7 +255,7 @@ function mount() {
     <div class="nbar xbar"><input id="xtreeQ" placeholder="筛选网名 / 组"><button id="xpickNone" title="清空勾选">清空勾选</button></div>
     <div id="xtreeBody"></div></div>`);
   $('main').insertAdjacentHTML('beforeend', `<div id="xchat">
-    <div class="xhd">对话</div><div id="xchatBody"></div>
+    <div class="xhd">对话</div><div id="xwriter" role="status">正在读取写锁状态</div><div id="xchatBody"></div>
     <div id="xcomposer"><div id="xsendNets" class="dim"></div>
       <textarea id="xreq" rows="3" placeholder="写要求（Ctrl+Enter 发送），勾选的网会一起带上"></textarea>
       <div class="xbtns"><button id="xsend" class="xpri">发送</button></div></div></div><div id="xdlg"></div>`);

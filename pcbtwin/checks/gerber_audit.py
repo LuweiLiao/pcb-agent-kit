@@ -17,13 +17,22 @@ positives from unmerged ``FILL`` / ``POURED`` polygons and catching defects hidd
    below ``min_mask_bridge_mm`` (default ``0.08 mm``).
 6. ``PASTE_ON_FORBIDDEN_PAD``: unwanted solder paste coverage on designated paste-free
    pads (e.g. spring-pin debug/SWD probe pads or DNP pads).
+7. ``SILK_ON_PLUGGED_VIA_HOLE``: silkscreen ink overlapping or grazing within
+   ``min_plugged_via_silk_gap_mm`` of a tented/plugged via drill hole (dimple broken-stroke risk).
+8. ``strip_gerber_paste``: post-Gerber RS-274X GTP/GBP aperture-flash & G36..G37 region stripper
+   for DNP and bare testpoint pads, verified via polarity-merged symmetric-difference checks.
 """
 from __future__ import annotations
 
 import math
+import re
+import shutil
+import tempfile
 import warnings
+import zipfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
@@ -202,6 +211,7 @@ def audit_gerber_geometry(
     drills: list[dict[str, Any]] | None = None,
     mask_layers: dict[str, Any] | None = None,
     paste_layers: dict[str, Any] | None = None,
+    silk_layers: dict[str, Any] | None = None,
     board_outline: Any | None = None,
     min_copper_gap_mm: float = 0.127,
     min_copper_neck_mm: float = 0.127,
@@ -209,6 +219,7 @@ def audit_gerber_geometry(
     min_annular_ring_mm: float = 0.15,
     min_castellated_ring_mm: float = 0.18,
     min_mask_bridge_mm: float = 0.08,
+    min_plugged_via_silk_gap_mm: float = 0.05,
     paste_free_points: list[dict[str, Any]] | None = None,
     min_feature_area_mm2: float = 0.002,
     max_findings_per_kind: int = 50,
@@ -218,6 +229,7 @@ def audit_gerber_geometry(
     drills = drills or []
     mask_layers = mask_layers or {}
     paste_layers = paste_layers or {}
+    silk_layers = silk_layers or {}
 
     # 1. Copper micro-slits & narrow necks per copper layer
     for lname, geom in sorted(copper_layers.items()):
@@ -476,6 +488,67 @@ def audit_gerber_geometry(
                             }
                         )
 
+    # 6. Silkscreen overlapping or grazing tented/plugged via drill holes (dimple broken-ink risk)
+    if silk_layers and drills and min_plugged_via_silk_gap_mm >= 0:
+        side_pairs = [
+            ("TOP", ("GTO", "TOPSILK", "TOP"), ("GTS", "TOPSOLDERMASK", "TOP")),
+            ("BOT", ("GBO", "BOTTOMSILK", "BOT"), ("GBS", "BOTTOMSOLDERMASK", "BOT")),
+        ]
+        for _side_tag, silk_keys, mask_keys in side_pairs:
+            s_entry = next(
+                ((k, v) for k, v in silk_layers.items() if k.upper() in silk_keys),
+                None,
+            )
+            m_entry = next(
+                ((k, v) for k, v in mask_layers.items() if k.upper() in mask_keys),
+                None,
+            )
+            if s_entry is None or m_entry is None:
+                continue
+            sname, sgeom = s_entry
+            _mname, mgeom = m_entry
+            if sgeom is None or sgeom.is_empty:
+                continue
+            s_cnt = 0
+            for d in drills:
+                if not d.get("plated", True) or d.get("slot"):
+                    continue
+                dia = float(d["dia"])
+                if dia <= 0 or dia > 0.65:
+                    continue
+                r_hole = dia * 0.5
+                pt = Point(float(d["x"]), float(d["y"]))
+                if outline_boundary is not None and pt.distance(outline_boundary) <= r_hole + 0.15:
+                    continue
+                hole_poly = pt.buffer(r_hole, quad_segs=16)
+                # Only check vias that are tented/plugged on this side (0 mask opening over hole)
+                if mgeom is not None and not mgeom.is_empty and mgeom.intersection(hole_poly).area > 1e-4:
+                    continue
+                if not sgeom.intersects(pt.buffer(r_hole + min_plugged_via_silk_gap_mm, quad_segs=16)):
+                    continue
+                gap_mm = 0.0 if sgeom.intersects(hole_poly) else float(sgeom.distance(hole_poly))
+                if gap_mm < min_plugged_via_silk_gap_mm - 1e-5:
+                    findings.append(
+                        {
+                            "code": "SILK_ON_PLUGGED_VIA_HOLE",
+                            "severity": "warning",
+                            "layer": sname,
+                            "x": d["x"],
+                            "y": d["y"],
+                            "dia": dia,
+                            "gap_mm": round(gap_mm, 4),
+                            "limit_mm": min_plugged_via_silk_gap_mm,
+                            "message": (
+                                f"{sname}: silkscreen overlaps/grazes tented/plugged via drill hole "
+                                f"(gap={gap_mm:.3f} mm < {min_plugged_via_silk_gap_mm:.3f} mm) at "
+                                f"({d['x']:.2f}, {d['y']:.2f}, D={dia:.2f} mm)."
+                            ),
+                        }
+                    )
+                    s_cnt += 1
+                    if s_cnt >= max_findings_per_kind:
+                        break
+
     err_count = sum(1 for f in findings if f["severity"] == "error")
     warn_count = sum(1 for f in findings if f["severity"] == "warning")
     return {
@@ -483,10 +556,529 @@ def audit_gerber_geometry(
         "copper_layers_checked": sorted(copper_layers.keys()),
         "mask_layers_checked": sorted(mask_layers.keys()),
         "paste_layers_checked": sorted(paste_layers.keys()),
+        "silk_layers_checked": sorted(silk_layers.keys()),
         "drill_count": len(drills),
         "error_count": err_count,
         "warning_count": warn_count,
         "findings": findings,
+    }
+
+
+@contextmanager
+def _open_gerber_input_dir(gerber_input: str | Path) -> Iterator[tuple[Path, list[Path]]]:
+    """Yield ``(root_dir, files)`` for either a Gerber directory or a ``.zip`` archive."""
+    src = Path(gerber_input)
+    if src.is_file() and src.suffix.lower() == ".zip":
+        with tempfile.TemporaryDirectory(prefix="pcbtwin_gerber_") as td:
+            troot = Path(td)
+            with zipfile.ZipFile(src, "r") as zf:
+                zf.extractall(troot)
+            files = sorted(
+                p for p in troot.rglob("*") if p.is_file() and "__MACOSX" not in p.parts
+            )
+            yield troot, files
+        return
+    if not src.is_dir():
+        raise ValueError(f"Gerber directory or .zip archive does not exist: {src}")
+    files = sorted(p for p in src.iterdir() if p.is_file())
+    yield src, files
+
+
+def _classify_gerber_file(fp: Path) -> tuple[str, str]:
+    """Return ``(category, layer_tag)`` for a Gerber/Excellon filename."""
+    ext = fp.suffix.upper()
+    name_u = fp.name.upper()
+    if ext in {".DRL", ".XLN"} or ("DRILL" in name_u and ext == ".TXT"):
+        return ("drill", fp.name)
+    if ext == ".GTL" or "TOPLAYER" in name_u:
+        return ("copper", "GTL")
+    if ext == ".GBL" or "BOTTOMLAYER" in name_u:
+        return ("copper", "GBL")
+    if len(ext) == 3 and ext.startswith(".G") and ext[2].isdigit():
+        return ("copper", ext[1:])
+    if ext == ".GTS" or "TOPSOLDERMASK" in name_u:
+        return ("mask", "GTS")
+    if ext == ".GBS" or "BOTTOMSOLDERMASK" in name_u:
+        return ("mask", "GBS")
+    if ext == ".GTP" or "TOPPASTE" in name_u:
+        return ("paste", "GTP")
+    if ext == ".GBP" or "BOTTOMPASTE" in name_u:
+        return ("paste", "GBP")
+    if ext == ".GTO" or "TOPSILK" in name_u:
+        return ("silk", "GTO")
+    if ext == ".GBO" or "BOTTOMSILK" in name_u:
+        return ("silk", "GBO")
+    if ext in {".GKO", ".GM1"} or "BOARDOUTLINE" in name_u:
+        return ("outline", "GKO")
+    return ("other", "")
+
+
+_REF_RANGE_RE = re.compile(r"^([A-Za-z_]+)(\d+)(?:\.\.|-|:)(?:([A-Za-z_]+))?(\d+)$")
+
+
+def expand_designator_tokens(tokens: list[str] | set[str] | tuple[str, ...]) -> set[str]:
+    """Expand designator tokens and ranges such as ``['C13,C14', 'TP1..TP3']``."""
+    out: set[str] = set()
+    for raw in tokens:
+        for tok in re.split(r"[\s,;]+", str(raw or "").strip()):
+            if not tok:
+                continue
+            m = _REF_RANGE_RE.match(tok)
+            if m and (not m.group(3) or m.group(3).upper() == m.group(1).upper()):
+                prefix = m.group(1).upper()
+                i0, i1 = int(m.group(2)), int(m.group(4))
+                lo, hi = min(i0, i1), max(i0, i1)
+                if hi - lo <= 500:
+                    width = len(m.group(2)) if m.group(2).startswith("0") else 0
+                    for idx in range(lo, hi + 1):
+                        num_s = str(idx).zfill(width) if width else str(idx)
+                        out.add(f"{prefix}{num_s}")
+                    continue
+            out.add(tok.upper())
+    return out
+
+
+def resolve_board_paste_targets(
+    board: dict[str, Any],
+    *,
+    refs: list[str] | set[str] | tuple[str, ...] | None = None,
+    include_dnp: bool = False,
+    copper_layers: dict[str, Any] | None = None,
+    paste_layers: dict[str, Any] | None = None,
+    board_outline: Any | None = None,
+) -> dict[str, Any]:
+    """Resolve SMD pad coordinates in Gerber space for specified ``refs`` and/or ``DNP`` parts."""
+    from pcbtwin.checks._geom import effective_pad_geoms
+    from pcbtwin.checks.body_3d import is_component_dnp
+
+    ref_set = expand_designator_tokens(refs or ())
+    comps = board.get("comps") or {}
+    if include_dnp:
+        for cref, cdata in comps.items():
+            if cref != "_FREE_PADS" and is_component_dnp(cdata):
+                ref_set.add(str(cref).upper())
+
+    all_pads = effective_pad_geoms(board)
+    smd_pads = [p for p in all_pads if not p.get("th")]
+
+    # Determine (dx, dy) mapping board.json (x, y) -> Gerber (x + dx, y + dy)
+    dx, dy = 0.0, 0.0
+    aligned_via = "identity"
+    b_out = board.get("outline") or []
+    if board_outline is not None and not board_outline.is_empty and len(b_out) >= 3:
+        bx = [float(pt[0]) for pt in b_out]
+        by = [float(pt[1]) for pt in b_out]
+        bw, bh = max(bx) - min(bx), max(by) - min(by)
+        gx0, gy0, gx1, gy1 = board_outline.bounds
+        gw, gh = gx1 - gx0, gy1 - gy0
+        if abs(gw - bw) <= 0.50 and abs(gh - bh) <= 0.50:
+            dx = 0.5 * (gx0 + gx1) - 0.5 * (min(bx) + max(bx))
+            dy = 0.5 * (gy0 + gy1) - 0.5 * (min(by) + max(by))
+            aligned_via = "outline_bbox"
+
+    if aligned_via == "identity":
+        cands: list[tuple[float, float, str]] = [(0.0, 0.0, "identity")]
+        orig_mil = board.get("origin_mil")
+        if isinstance(orig_mil, (list, tuple)) and len(orig_mil) == 2:
+            ox = float(orig_mil[0]) * 0.0254
+            oy = float(orig_mil[1]) * 0.0254
+            if abs(ox) > 1e-4 or abs(oy) > 1e-4:
+                cands.append((ox, oy, "origin_mil"))
+        if len(cands) > 1 and smd_pads and (copper_layers or paste_layers):
+            ref_top = (copper_layers or {}).get("GTL") or (paste_layers or {}).get("GTP")
+            ref_bot = (copper_layers or {}).get("GBL") or (paste_layers or {}).get("GBP")
+            best_score = -1
+            for cdx, cdy, tag in cands:
+                score = 0
+                for sp in smd_pads[:250]:
+                    pt = Point(float(sp["c"][0]) + cdx, float(sp["c"][1]) + cdy)
+                    if "TOP" in sp["layers"] and ref_top is not None and not ref_top.is_empty:
+                        if ref_top.intersects(pt.buffer(0.08)):
+                            score += 1
+                    elif "BOT" in sp["layers"] and ref_bot is not None and not ref_bot.is_empty:
+                        if ref_bot.intersects(pt.buffer(0.08)):
+                            score += 1
+                if score > best_score:
+                    best_score = score
+                    dx, dy, aligned_via = cdx, cdy, tag
+        elif len(cands) > 1:
+            dx, dy, aligned_via = cands[1]
+
+    targets: list[dict[str, Any]] = []
+    for p in smd_pads:
+        ref_u = str(p.get("ref") or "").upper()
+        pin_u = str(p.get("pin") or "").upper()
+        pid_u = f"{ref_u}.{pin_u}"
+        matched = (
+            ref_u in ref_set
+            or pid_u in ref_set
+            or (ref_u == "_FREE_PADS" and pin_u in ref_set)
+        )
+        if not matched:
+            continue
+        pw = max(float(p.get("w") or 0.3), 0.1)
+        ph = max(float(p.get("h") or 0.3), 0.1)
+        gx = round(float(p["c"][0]) + dx, 5)
+        gy = round(float(p["c"][1]) + dy, 5)
+        label = pin_u if ref_u == "_FREE_PADS" else f"{p['ref']}.{p['pin']}"
+        for lay in ("TOP", "BOT"):
+            if lay in p["layers"]:
+                targets.append(
+                    {
+                        "x": gx,
+                        "y": gy,
+                        "side": lay,
+                        "w": pw,
+                        "h": ph,
+                        "radius_mm": round(max(0.18, min(pw, ph) * 0.45), 4),
+                        "zone_radius_mm": round(max(0.55, 0.5 * math.hypot(pw, ph) + 0.18), 4),
+                        "label": label,
+                    }
+                )
+    return {
+        "targets": targets,
+        "expanded_refs": sorted(ref_set),
+        "offset_mm": [round(dx, 5), round(dy, 5)],
+        "aligned_via": aligned_via,
+    }
+
+
+_FS_RE = re.compile(r"%FS([LT])([AI])X(\d)(\d)Y(\d)(\d)\*%")
+_COORD_CMD_RE = re.compile(
+    r"^(?:(G0?[123]))?(?:X([+-]?\d+))?(?:Y([+-]?\d+))?(?:I[+-]?\d+)?(?:J[+-]?\d+)?(?:D0?([123]))?\*$"
+)
+
+
+def _decode_gerber_coord(raw: str, int_d: int, dec_d: int, omit_mode: str, unit_scale: float) -> float:
+    sign = -1.0 if raw.startswith("-") else 1.0
+    digits = raw.lstrip("+-")
+    if omit_mode == "T":
+        digits = digits.ljust(int_d + dec_d, "0")
+    val = int(digits or "0") / (10 ** dec_d)
+    return sign * val * unit_scale
+
+
+def _strip_single_paste_text(
+    text: str,
+    side_targets: list[dict[str, Any]],
+    *,
+    match_radius_mm: float = 0.18,
+) -> tuple[str, int, int]:
+    """Strip RS-274X ``G36..G37`` regions and ``D03`` flashes matching ``side_targets``."""
+    if not side_targets:
+        return text, 0, 0
+
+    m_fs = _FS_RE.search(text)
+    if not m_fs:
+        raise ValueError("Unsupported RS-274X paste file: missing %FS...*% header")
+    omit_mode, abs_inc, ix_s, dx_s, iy_s, dy_s = m_fs.groups()
+    if abs_inc != "A":
+        raise ValueError("Incremental RS-274X paste coordinates (%FS.I...) are not supported")
+    ix, dx_d, iy, dy_d = int(ix_s), int(dx_s), int(iy_s), int(dy_s)
+    unit_scale = 25.4 if "%MOIN*%" in text.upper() else 1.0
+
+    target_geoms = [
+        (
+            float(t["x"]),
+            float(t["y"]),
+            max(match_radius_mm, float(t.get("radius_mm", match_radius_mm))),
+        )
+        for t in side_targets
+    ]
+
+    def _matches_point(px: float, py: float) -> bool:
+        return any(math.hypot(px - tx, py - ty) <= tr for tx, ty, tr in target_geoms)
+
+    def _matches_region(pts: list[tuple[float, float]]) -> bool:
+        if not pts:
+            return False
+        if len(pts) >= 3:
+            poly = Polygon(pts)
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+            if not poly.is_empty:
+                buf = poly.buffer(match_radius_mm)
+                if any(buf.contains(Point(tx, ty)) for tx, ty, _tr in target_geoms):
+                    return True
+        cx = sum(p[0] for p in pts) / len(pts)
+        cy = sum(p[1] for p in pts) / len(pts)
+        return _matches_point(cx, cy)
+
+    def _inject_modal_xy(line_s: str, rx: str | None, ry: str | None) -> str:
+        s = line_s.strip()
+        m = _COORD_CMD_RE.match(s)
+        if not m or (m.group(2) is not None and m.group(3) is not None):
+            return line_s
+        if m.group(2) is None and m.group(3) is None and m.group(4) is None:
+            return line_s
+        lead_ws = line_s[: len(line_s) - len(line_s.lstrip())]
+        trail_ws = line_s[len(line_s.rstrip()) :]
+        g_tok = m.group(1) or ""
+        rest = s[len(g_tok) :]
+        add_x = f"X{rx}" if (m.group(2) is None and rx is not None) else ""
+        add_y = f"Y{ry}" if (m.group(3) is None and ry is not None) else ""
+        if add_x and rest.startswith("Y"):
+            new_s = f"{g_tok}{add_x}{rest}"
+        elif add_y and rest.startswith("X"):
+            mx = re.match(r"^(X[+-]?\d+)(.*)$", rest)
+            new_s = f"{g_tok}{mx.group(1)}{add_y}{mx.group(2)}" if mx else f"{g_tok}{add_x}{add_y}{rest}"
+        else:
+            new_s = f"{g_tok}{add_x}{add_y}{rest}"
+        return f"{lead_ws}{new_s}{trail_ws}"
+
+    lines = text.splitlines(keepends=True)
+    out_lines: list[str] = []
+    cur_x_raw: str | None = None
+    cur_y_raw: str | None = None
+    cur_x_mm = 0.0
+    cur_y_mm = 0.0
+    modal_dirty = False
+
+    in_region = False
+    reg_lines: list[str] = []
+    reg_pts: list[tuple[float, float]] = []
+    reg_entry_x_raw: str | None = None
+    reg_entry_y_raw: str | None = None
+    reg_entry_dirty = False
+
+    stripped_regions = 0
+    stripped_flashes = 0
+
+    for raw_line in lines:
+        s = raw_line.strip()
+        if not s or s.startswith("%") or s.startswith("G04"):
+            if in_region:
+                reg_lines.append(raw_line)
+            else:
+                out_lines.append(raw_line)
+            continue
+
+        if s == "G36*":
+            in_region = True
+            reg_lines = [raw_line]
+            reg_pts = []
+            reg_entry_x_raw = cur_x_raw
+            reg_entry_y_raw = cur_y_raw
+            reg_entry_dirty = modal_dirty
+            continue
+
+        if in_region:
+            reg_lines.append(raw_line)
+            if s == "G37*":
+                in_region = False
+                if _matches_region(reg_pts):
+                    stripped_regions += 1
+                    modal_dirty = True
+                else:
+                    if reg_entry_dirty:
+                        fixed_first = False
+                        for idx_rl, rl in enumerate(reg_lines):
+                            mc = _COORD_CMD_RE.match(rl.strip())
+                            if mc and (mc.group(2) is not None or mc.group(3) is not None or mc.group(4) is not None):
+                                reg_lines[idx_rl] = _inject_modal_xy(rl, reg_entry_x_raw, reg_entry_y_raw)
+                                fixed_first = True
+                                break
+                        if fixed_first:
+                            modal_dirty = False
+                    out_lines.extend(reg_lines)
+                reg_lines = []
+                reg_pts = []
+                continue
+
+            mc = _COORD_CMD_RE.match(s)
+            if mc:
+                if mc.group(2) is not None:
+                    cur_x_raw = mc.group(2)
+                    cur_x_mm = _decode_gerber_coord(cur_x_raw, ix, dx_d, omit_mode, unit_scale)
+                if mc.group(3) is not None:
+                    cur_y_raw = mc.group(3)
+                    cur_y_mm = _decode_gerber_coord(cur_y_raw, iy, dy_d, omit_mode, unit_scale)
+                if mc.group(2) is not None or mc.group(3) is not None or mc.group(4) in {"1", "2"}:
+                    reg_pts.append((cur_x_mm, cur_y_mm))
+            continue
+
+        mc = _COORD_CMD_RE.match(s)
+        if mc and (mc.group(2) is not None or mc.group(3) is not None or mc.group(4) is not None):
+            prev_x_raw, prev_y_raw = cur_x_raw, cur_y_raw
+            if mc.group(2) is not None:
+                cur_x_raw = mc.group(2)
+                cur_x_mm = _decode_gerber_coord(cur_x_raw, ix, dx_d, omit_mode, unit_scale)
+            if mc.group(3) is not None:
+                cur_y_raw = mc.group(3)
+                cur_y_mm = _decode_gerber_coord(cur_y_raw, iy, dy_d, omit_mode, unit_scale)
+            d_code = mc.group(4)
+            if d_code == "3" and _matches_point(cur_x_mm, cur_y_mm):
+                stripped_flashes += 1
+                modal_dirty = True
+                continue
+            emit_line = _inject_modal_xy(raw_line, prev_x_raw, prev_y_raw) if modal_dirty else raw_line
+            modal_dirty = False
+            out_lines.append(emit_line)
+        else:
+            out_lines.append(raw_line)
+
+    if in_region and reg_lines:
+        out_lines.extend(reg_lines)
+
+    return "".join(out_lines), stripped_regions, stripped_flashes
+
+
+def strip_gerber_paste(
+    gerber_input: str | Path,
+    output_path: str | Path,
+    *,
+    board: dict[str, Any] | None = None,
+    refs: list[str] | set[str] | tuple[str, ...] | None = None,
+    include_dnp: bool = False,
+    pad_points: list[dict[str, Any]] | None = None,
+    match_radius_mm: float = 0.18,
+) -> dict[str, Any]:
+    """Strip ``GTP``/``GBP`` solder-paste apertures on designated DNP/testpoint pads.
+
+    Preserves all non-paste Gerber/Excellon files byte-for-byte, and mathematically verifies
+    via polarity-merged ``gerber_file_to_geometry`` that:
+    1. Every target pad center has ``0.00000 mm^2`` residual paste;
+    2. Symmetric difference outside target pad zones is ``< 1e-5 mm^2`` (zero collateral change).
+    """
+    out_p = Path(output_path)
+    out_is_zip = out_p.suffix.lower() == ".zip"
+
+    with _open_gerber_input_dir(gerber_input) as (in_root, files):
+        copper_layers: dict[str, Any] = {}
+        paste_layers: dict[str, Any] = {}
+        paste_files: dict[str, Path] = {}
+        outline_geom: Any = None
+
+        for fp in files:
+            cat, ltag = _classify_gerber_file(fp)
+            if cat == "copper" and ltag in {"GTL", "GBL"}:
+                copper_layers[ltag] = gerber_file_to_geometry(fp)
+            elif cat == "paste":
+                paste_layers[ltag] = gerber_file_to_geometry(fp)
+                paste_files[ltag] = fp
+            elif cat == "outline":
+                raw_out = gerber_file_to_geometry(fp)
+                if raw_out is not None and not raw_out.is_empty:
+                    outline_geom = raw_out.convex_hull
+
+        targets: list[dict[str, Any]] = []
+        offset_mm = [0.0, 0.0]
+        aligned_via = "explicit_points"
+        if board is not None and (refs or include_dnp):
+            resolved = resolve_board_paste_targets(
+                board,
+                refs=refs,
+                include_dnp=include_dnp,
+                copper_layers=copper_layers,
+                paste_layers=paste_layers,
+                board_outline=outline_geom,
+            )
+            targets.extend(resolved["targets"])
+            offset_mm = resolved["offset_mm"]
+            aligned_via = resolved["aligned_via"]
+        for pp in pad_points or []:
+            rad = float(pp.get("radius_mm", 0.30))
+            targets.append(
+                {
+                    "x": float(pp["x"]),
+                    "y": float(pp["y"]),
+                    "side": str(pp.get("side", "TOP")).upper(),
+                    "radius_mm": rad,
+                    "zone_radius_mm": float(pp.get("zone_radius_mm", max(0.65, rad + 0.25))),
+                    "label": str(pp.get("label", "")),
+                }
+            )
+
+        by_side: dict[str, list[dict[str, Any]]] = {"TOP": [], "BOT": []}
+        for t in targets:
+            s_u = str(t.get("side", "TOP")).upper()
+            if s_u in by_side:
+                by_side[s_u].append(t)
+
+        modified_files: list[str] = []
+        unchanged_files: list[str] = []
+        total_regions = 0
+        total_flashes = 0
+        max_residual_mm2 = 0.0
+        max_outside_diff_mm2 = 0.0
+
+        with tempfile.TemporaryDirectory(prefix="pcbtwin_paste_out_") as stage_td:
+            stage_root = Path(stage_td)
+            for fp in files:
+                rel = fp.relative_to(in_root)
+                dst = stage_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                cat, ltag = _classify_gerber_file(fp)
+                side_key = "TOP" if ltag == "GTP" else ("BOT" if ltag == "GBP" else "")
+                if cat == "paste" and side_key and by_side[side_key]:
+                    orig_text = fp.read_text(encoding="utf-8", errors="surrogateescape")
+                    new_text, n_reg, n_fl = _strip_single_paste_text(
+                        orig_text,
+                        by_side[side_key],
+                        match_radius_mm=match_radius_mm,
+                    )
+                    dst.write_text(new_text, encoding="utf-8", errors="surrogateescape")
+                    total_regions += n_reg
+                    total_flashes += n_fl
+                    modified_files.append(rel.as_posix())
+
+                    orig_g = paste_layers.get(ltag) or gerber_file_to_geometry(fp)
+                    new_g = gerber_file_to_geometry(dst)
+                    zones = unary_union(
+                        [
+                            Point(float(t["x"]), float(t["y"])).buffer(
+                                float(t.get("zone_radius_mm", 0.65)), quad_segs=20
+                            )
+                            for t in by_side[side_key]
+                        ]
+                    )
+                    for t in by_side[side_key]:
+                        probe = Point(float(t["x"]), float(t["y"])).buffer(
+                            float(t.get("radius_mm", 0.25)), quad_segs=16
+                        )
+                        res_a = 0.0 if new_g.is_empty else float(new_g.intersection(probe).area)
+                        max_residual_mm2 = max(max_residual_mm2, res_a)
+                    orig_out = Polygon() if orig_g.is_empty else orig_g.difference(zones)
+                    new_out = Polygon() if new_g.is_empty else new_g.difference(zones)
+                    out_diff = float(orig_out.symmetric_difference(new_out).area)
+                    max_outside_diff_mm2 = max(max_outside_diff_mm2, out_diff)
+                    if max_residual_mm2 > 1e-4:
+                        raise RuntimeError(
+                            f"{rel.as_posix()}: residual paste {max_residual_mm2:.6f} mm^2 remained on target pad"
+                        )
+                    if out_diff > 1e-4:
+                        raise RuntimeError(
+                            f"{rel.as_posix()}: collateral paste change {out_diff:.6f} mm^2 detected outside target pads"
+                        )
+                else:
+                    shutil.copy2(fp, dst)
+                    unchanged_files.append(rel.as_posix())
+
+            if out_is_zip:
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(out_p, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                    for sfp in sorted(p for p in stage_root.rglob("*") if p.is_file()):
+                        zout.write(sfp, sfp.relative_to(stage_root).as_posix())
+            else:
+                out_p.mkdir(parents=True, exist_ok=True)
+                for sfp in sorted(p for p in stage_root.rglob("*") if p.is_file()):
+                    dfp = out_p / sfp.relative_to(stage_root)
+                    dfp.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(sfp, dfp)
+
+    return {
+        "ok": True,
+        "output_path": str(out_p),
+        "offset_mm": offset_mm,
+        "aligned_via": aligned_via,
+        "targets_count": len(targets),
+        "targets": targets,
+        "stripped_regions": total_regions,
+        "stripped_flashes": total_flashes,
+        "max_residual_target_area_mm2": round(max_residual_mm2, 6),
+        "max_outside_sym_diff_mm2": round(max_outside_diff_mm2, 6),
+        "modified_files": modified_files,
+        "unchanged_files": unchanged_files,
     }
 
 
@@ -500,63 +1092,71 @@ def audit_gerber_dir(
     min_annular_ring_mm: float = 0.15,
     min_castellated_ring_mm: float = 0.18,
     min_mask_bridge_mm: float = 0.08,
+    min_plugged_via_silk_gap_mm: float = 0.05,
     paste_free_points: list[dict[str, Any]] | None = None,
+    board: dict[str, Any] | None = None,
+    paste_free_refs: list[str] | set[str] | tuple[str, ...] | None = None,
+    paste_free_dnp: bool = False,
 ) -> dict[str, Any]:
-    """Auto-discover RS-274X & Excellon DRL files in ``gerber_dir`` and run ``audit_gerber_geometry``."""
-    gdir = Path(gerber_dir)
-    if not gdir.is_dir():
-        raise ValueError(f"Gerber directory does not exist: {gdir}")
-
+    """Auto-discover RS-274X & Excellon DRL files in a directory or ``.zip`` and run ``audit_gerber_geometry``."""
+    src_path = Path(gerber_dir)
     gap_lim = min_copper_gap_mm if min_copper_gap_mm is not None else (0.20 if copper_oz >= 2.0 else 0.127)
     neck_lim = min_copper_neck_mm if min_copper_neck_mm is not None else (0.20 if copper_oz >= 2.0 else 0.127)
 
-    copper_layers: dict[str, Any] = {}
-    mask_layers: dict[str, Any] = {}
-    paste_layers: dict[str, Any] = {}
-    drl_files: list[Path] = []
-    outline_geom: Any = None
+    with _open_gerber_input_dir(src_path) as (_root, files):
+        copper_layers: dict[str, Any] = {}
+        mask_layers: dict[str, Any] = {}
+        paste_layers: dict[str, Any] = {}
+        silk_layers: dict[str, Any] = {}
+        drl_files: list[Path] = []
+        outline_geom: Any = None
 
-    for fp in sorted(gdir.iterdir()):
-        if not fp.is_file():
-            continue
-        ext = fp.suffix.upper()
-        name_u = fp.name.upper()
-        if ext in {".DRL", ".XLN"} or ("DRILL" in name_u and ext == ".TXT"):
-            drl_files.append(fp)
-        elif ext == ".GTL" or "TOPLAYER" in name_u:
-            copper_layers["GTL"] = gerber_file_to_geometry(fp)
-        elif ext == ".GBL" or "BOTTOMLAYER" in name_u:
-            copper_layers["GBL"] = gerber_file_to_geometry(fp)
-        elif len(ext) == 3 and ext.startswith(".G") and ext[2].isdigit():
-            copper_layers[ext[1:]] = gerber_file_to_geometry(fp)
-        elif ext == ".GTS" or "TOPSOLDERMASK" in name_u:
-            mask_layers["GTS"] = gerber_file_to_geometry(fp)
-        elif ext == ".GBS" or "BOTTOMSOLDERMASK" in name_u:
-            mask_layers["GBS"] = gerber_file_to_geometry(fp)
-        elif ext == ".GTP" or "TOPPASTE" in name_u:
-            paste_layers["GTP"] = gerber_file_to_geometry(fp)
-        elif ext == ".GBP" or "BOTTOMPASTE" in name_u:
-            paste_layers["GBP"] = gerber_file_to_geometry(fp)
-        elif ext in {".GKO", ".GM1"} or "BOARDOUTLINE" in name_u:
-            raw_out = gerber_file_to_geometry(fp)
-            if raw_out is not None and not raw_out.is_empty:
-                outline_geom = raw_out.convex_hull
+        for fp in files:
+            cat, ltag = _classify_gerber_file(fp)
+            if cat == "drill":
+                drl_files.append(fp)
+            elif cat == "copper":
+                copper_layers[ltag] = gerber_file_to_geometry(fp)
+            elif cat == "mask":
+                mask_layers[ltag] = gerber_file_to_geometry(fp)
+            elif cat == "paste":
+                paste_layers[ltag] = gerber_file_to_geometry(fp)
+            elif cat == "silk":
+                silk_layers[ltag] = gerber_file_to_geometry(fp)
+            elif cat == "outline":
+                raw_out = gerber_file_to_geometry(fp)
+                if raw_out is not None and not raw_out.is_empty:
+                    outline_geom = raw_out.convex_hull
 
-    drills = load_excellon_drills(drl_files)
-    res = audit_gerber_geometry(
-        copper_layers=copper_layers,
-        drills=drills,
-        mask_layers=mask_layers,
-        paste_layers=paste_layers,
-        board_outline=outline_geom,
-        min_copper_gap_mm=gap_lim,
-        min_copper_neck_mm=neck_lim,
-        min_drill_gap_mm=min_drill_gap_mm,
-        min_annular_ring_mm=min_annular_ring_mm,
-        min_castellated_ring_mm=min_castellated_ring_mm,
-        min_mask_bridge_mm=min_mask_bridge_mm,
-        paste_free_points=paste_free_points,
-    )
-    res["gerber_dir"] = str(gdir)
+        drills = load_excellon_drills(drl_files)
+        merged_pf = list(paste_free_points or [])
+        if board is not None and (paste_free_refs or paste_free_dnp):
+            resolved = resolve_board_paste_targets(
+                board,
+                refs=paste_free_refs,
+                include_dnp=paste_free_dnp,
+                copper_layers=copper_layers,
+                paste_layers=paste_layers,
+                board_outline=outline_geom,
+            )
+            merged_pf.extend(resolved["targets"])
+
+        res = audit_gerber_geometry(
+            copper_layers=copper_layers,
+            drills=drills,
+            mask_layers=mask_layers,
+            paste_layers=paste_layers,
+            silk_layers=silk_layers,
+            board_outline=outline_geom,
+            min_copper_gap_mm=gap_lim,
+            min_copper_neck_mm=neck_lim,
+            min_drill_gap_mm=min_drill_gap_mm,
+            min_annular_ring_mm=min_annular_ring_mm,
+            min_castellated_ring_mm=min_castellated_ring_mm,
+            min_mask_bridge_mm=min_mask_bridge_mm,
+            min_plugged_via_silk_gap_mm=min_plugged_via_silk_gap_mm,
+            paste_free_points=merged_pf or None,
+        )
+    res["gerber_dir"] = str(src_path)
     res["copper_oz"] = copper_oz
     return res

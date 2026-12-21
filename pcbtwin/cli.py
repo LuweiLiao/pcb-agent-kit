@@ -1090,11 +1090,30 @@ def _cmd_mech_fit(args: argparse.Namespace) -> int:
 
 
 def _cmd_gerber_audit(args: argparse.Namespace) -> int:
-    from pcbtwin.checks import audit_gerber_dir
+    from pcbtwin.checks import audit_gerber_dir, strip_gerber_paste
 
     pf_pts = _load_json(args.paste_free) if args.paste_free else None
+    board = _load_json(args.board_json) if args.board_json else None
+    strip_refs = list(args.strip_paste_refs or [])
+    strip_dnp = bool(args.strip_paste_dnp)
+    audit_target = args.gerber_dir
+    strip_rep: dict[str, Any] | None = None
+
+    if args.strip_paste_out:
+        if board is None and not pf_pts:
+            raise SystemExit("--strip-paste-out requires --board-json (with --strip-paste-refs/--strip-paste-dnp) or --paste-free")
+        strip_rep = strip_gerber_paste(
+            args.gerber_dir,
+            args.strip_paste_out,
+            board=board,
+            refs=strip_refs or None,
+            include_dnp=strip_dnp,
+            pad_points=pf_pts,
+        )
+        audit_target = args.strip_paste_out
+
     report = audit_gerber_dir(
-        args.gerber_dir,
+        audit_target,
         copper_oz=args.copper_oz,
         min_copper_gap_mm=args.min_gap,
         min_copper_neck_mm=args.min_neck,
@@ -1102,23 +1121,35 @@ def _cmd_gerber_audit(args: argparse.Namespace) -> int:
         min_annular_ring_mm=args.min_ring,
         min_castellated_ring_mm=args.min_castellated_ring,
         min_mask_bridge_mm=args.min_mask_bridge,
+        min_plugged_via_silk_gap_mm=args.min_silk_via_gap,
         paste_free_points=pf_pts,
+        board=board,
+        paste_free_refs=strip_refs or None,
+        paste_free_dnp=strip_dnp,
     )
+    if strip_rep is not None:
+        report["paste_strip"] = strip_rep
     if args.output:
         _save_json(args.output, report)
-    print(
-        json.dumps(
-            {
-                "ok": report["ok"],
-                "copper_layers_checked": report["copper_layers_checked"],
-                "drill_count": report["drill_count"],
-                "error_count": report["error_count"],
-                "warning_count": report["warning_count"],
-                "findings_sample": report["findings"][:20],
-            },
-            ensure_ascii=False,
-        )
-    )
+    out_summary: dict[str, Any] = {
+        "ok": report["ok"],
+        "copper_layers_checked": report["copper_layers_checked"],
+        "silk_layers_checked": report.get("silk_layers_checked", []),
+        "drill_count": report["drill_count"],
+        "error_count": report["error_count"],
+        "warning_count": report["warning_count"],
+        "findings_sample": report["findings"][:20],
+    }
+    if strip_rep is not None:
+        out_summary["paste_strip"] = {
+            "output_path": strip_rep["output_path"],
+            "targets_count": strip_rep["targets_count"],
+            "stripped_regions": strip_rep["stripped_regions"],
+            "stripped_flashes": strip_rep["stripped_flashes"],
+            "max_residual_target_area_mm2": strip_rep["max_residual_target_area_mm2"],
+            "max_outside_sym_diff_mm2": strip_rep["max_outside_sym_diff_mm2"],
+        }
+    print(json.dumps(out_summary, ensure_ascii=False))
     return 0 if report["ok"] else 2
 
 
@@ -1683,8 +1714,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_mf.set_defaults(func=_cmd_mech_fit)
 
     # gerber-audit
-    p_ga = sub.add_parser("gerber-audit", help="Polarity-merged RS-274X Gerber + Excellon DRL pre-fab auditor (slits, necks, drills, annular rings, mask bridges, paste)")
-    p_ga.add_argument("gerber_dir", help="Directory containing Gerber + DRL manufacturing files")
+    p_ga = sub.add_parser("gerber-audit", help="Polarity-merged RS-274X Gerber + Excellon DRL pre-fab auditor (slits, necks, drills, annular rings, mask bridges, paste, plugged-via silk)")
+    p_ga.add_argument("gerber_dir", help="Directory or .zip archive containing Gerber + DRL manufacturing files")
     p_ga.add_argument("--copper-oz", type=float, default=1.0, help="Copper weight in oz (sets default 0.20 mm slit/neck floor for >=2 oz)")
     p_ga.add_argument("--min-gap", type=float, default=None, help="Minimum copper air-gap / micro-slit threshold in mm")
     p_ga.add_argument("--min-neck", type=float, default=None, help="Minimum copper neck / sliver threshold in mm")
@@ -1692,7 +1723,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ga.add_argument("--min-ring", type=float, default=0.15, help="Minimum plated annular ring in mm (default: 0.15)")
     p_ga.add_argument("--min-castellated-ring", type=float, default=0.18, help="Minimum castellated half-hole ring in mm (default: 0.18)")
     p_ga.add_argument("--min-mask-bridge", type=float, default=0.08, help="Minimum soldermask bridge width in mm (default: 0.08)")
+    p_ga.add_argument("--min-silk-via-gap", type=float, default=0.05, help="Minimum silkscreen gap to tented/plugged via drill hole in mm (default: 0.05)")
     p_ga.add_argument("--paste-free", default="", help="Optional JSON list of {x, y, side, radius_mm, label} paste-free pads")
+    p_ga.add_argument("--board-json", default="", help="Optional board.json for resolving DNP/ref paste-free pads and auto-aligning Gerber origin")
+    p_ga.add_argument("--strip-paste-refs", nargs="*", default=[], help="Designators or ranges (e.g. C13 C14 R31 TP1..TP3) to verify/strip from GTP/GBP paste")
+    p_ga.add_argument("--strip-paste-dnp", action="store_true", help="Also verify/strip all DNP components marked in --board-json from GTP/GBP paste")
+    p_ga.add_argument("--strip-paste-out", default="", help="Output directory or .zip path for paste-stripped Gerber package (audited after stripping)")
     p_ga.add_argument("-o", "--output", default="")
     p_ga.set_defaults(func=_cmd_gerber_audit)
 

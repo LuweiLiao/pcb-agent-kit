@@ -1,6 +1,10 @@
 """pcbtwin 布线工具：agent 接单时只用这一个命令，每个子命令几秒内出结果。
 板目录通过环境变量 PT_BOARD 或 --board 指定（默认 boards/default）。坐标 mm、板中心原点、y 向上。
 
+  pt.py lock status                     查看全板写锁、剩余秒数和排队人数
+  pt.py lock run NAME [--wait 120] [--ttl 120] -- 命令 参数...   取锁后运行，自动续期、释放
+  pt.py lock acquire NAME [--wait 120] [--ttl 120]             手动取锁，令牌放入 PT_LOCK_TOKEN
+  pt.py lock renew | release            手动续期或释放，仅持锁者可用
   pt.py wait                          等网页消息（≤570 s）；打印一条 JSON。退出码 0=有消息 2=超时 3=已有人在等
   pt.py say  "文字"                    在网页对话里回一句（就像在 Claude Code 里回话）
   pt.py bga  REF [行数]                  BGA 焊盘网格（找出线通道用）
@@ -19,6 +23,7 @@
   pt.py prop SC "名字" "说明" [--metrics '{json}'] [--shot 路径]   交方案（metrics 不给就用 meas 的结果）
   pt.py done                          告诉网页这一单结束（不交方案时用）
 """
+import argparse
 import json
 import math
 import os
@@ -37,14 +42,16 @@ import urllib.request
 CORE = os.path.dirname(os.path.abspath(__file__))
 H = os.path.dirname(CORE)
 BOARD = os.environ.get('PT_BOARD', 'boards/default')
-if '--board' in sys.argv:
+_options = sys.argv[:sys.argv.index('--')] if '--' in sys.argv else sys.argv
+if '--board' in _options:
     i = sys.argv.index('--board'); BOARD = sys.argv[i + 1]; del sys.argv[i:i + 2]
 BD = BOARD if os.path.isabs(BOARD) else os.path.join(H, BOARD)
 SHOTS = os.path.join(BD, 'state', 'shots')
 
 
 def url():
-    r = subprocess.run([sys.executable, '-I', os.path.join(CORE, 'twin_ctl.py'), 'url', BD], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, '-I', os.path.join(CORE, 'twin_ctl.py'), 'url', BD],
+                       capture_output=True, text=True, encoding='utf-8')
     u = r.stdout.strip()
     if not u.startswith('http'):
         sys.exit('孪生服务没在跑：python -I twin_ctl.py start ' + BOARD)
@@ -54,23 +61,81 @@ def url():
 U = None
 
 
-def api(method, path, body=None, timeout=30):
+def api(method, path, body=None, timeout=30, token=None):
     global U
     U = U or url()
     data = json.dumps(body, ensure_ascii=False).encode('utf-8') if body is not None else None
-    req = urllib.request.Request(U + path, data=data, method=method, headers={'Content-Type': 'application/json; charset=utf-8'})
+    headers = {'Content-Type': 'application/json; charset=utf-8'}
+    if token is None:
+        token = os.environ.get('PT_LOCK_TOKEN')
+    if token is not None and method != 'GET':
+        headers['X-PCBTwin-Lock'] = token
+    req = urllib.request.Request(U + path, data=data, method=method, headers=headers)
     try:
         return json.load(urllib.request.urlopen(req, timeout=timeout))
     except urllib.error.HTTPError as e:
         txt = e.read().decode('utf-8', 'replace')
         try:
-            return {'http': e.code, **json.loads(txt)}
+            result = {'http': e.code, **json.loads(txt)}
         except ValueError:
-            return {'http': e.code, 'error': txt[:300]}
+            result = {'http': e.code, 'error': txt[:300]}
+        if method != 'GET' or path == '/api/lock':
+            P(result)
+            raise SystemExit(1) from None
+        return result
 
 
 def P(x):
     print(json.dumps(x, ensure_ascii=False) if not isinstance(x, str) else x)
+
+
+def cmd_lock(args):
+    parser = argparse.ArgumentParser(prog='pt lock', description='全板写锁，时长单位为秒')
+    subs = parser.add_subparsers(dest='op', required=True)
+    for op in ('status', 'release', 'renew', 'acquire', 'run'):
+        sub = subs.add_parser(op)
+        if op in ('acquire', 'run'):
+            sub.add_argument('owner')
+            sub.add_argument('--ttl', type=int, default=120, help='有效期 1-600')
+            sub.add_argument('--wait', type=int, default=120, help='最长等待 0-590')
+    split = args.index('--') if '--' in args else len(args)
+    opt = parser.parse_args(args[:split])
+    if opt.op == 'status':
+        return P(api('GET', '/api/lock'))
+    if opt.op in ('release', 'renew'):
+        return P(api('POST', '/api/lock/' + opt.op, {}))
+
+    command = args[split + 1:]
+    if opt.op == 'run' and not command:
+        parser.error('run 需要 -- 命令 [参数...]')
+    if not 0 <= opt.wait <= 590 or not 1 <= opt.ttl <= 600:
+        parser.error('等待范围 0-590 秒，有效期范围 1-600 秒')
+    request = {'owner': opt.owner, 'ttl': opt.ttl, 'wait': opt.wait}
+    grant = api('POST', '/api/lock/acquire', request, timeout=opt.wait + 10)
+    if opt.op == 'acquire':
+        return P(grant)
+    token = grant['token']
+    try:
+        env = dict(os.environ, PT_BOARD=BD, PT_LOCK_TOKEN=token)
+        child = subprocess.Popen(command, env=env)
+        try:
+            while True:
+                try:
+                    code = child.wait(timeout=grant['ttl'] / 3)
+                    break
+                except subprocess.TimeoutExpired:
+                    api('POST', '/api/lock/renew', {}, timeout=min(10, grant['ttl'] / 3), token=token)
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+    finally:
+        api('POST', '/api/lock/release', {}, token=token)
+    raise SystemExit(code)
 
 
 def pt(s):
@@ -230,11 +295,11 @@ def cmd_clr(sc, nets, lim=0.1):
 
 
 def cmd_new(sc, nets):
-    r = api('POST', '/api/scenario/work/copy', {'to': sc})
+    r = api('POST', '/api/scenario/work/copy', {'to': sc, 'replace_nets': nets})
     if not r.get('ok'):
         P(r); sys.exit(1)
-    if nets:
-        r = api('POST', f'/api/scenario/{q(sc)}/design/replace_nets', {'nets': nets})
+    if nets and 'replace_nets' not in r:  # 旧服务分两步完成
+        api('POST', f'/api/scenario/{q(sc)}/design/replace_nets', {'nets': nets})
     P({'ok': True, 'scenario': sc, 'replace_nets': nets})
 
 
@@ -477,6 +542,8 @@ def main():
     if not a:
         print(__doc__); return
     c = a.pop(0)
+    if c == 'lock':
+        return cmd_lock(a)
     if c == 'wait':
         # 超时就接着等，直到真的有消息（或被停止/冲突）；总时长不超过 --max 秒（默认 560，留给 Bash 超时 600 s）
         import time as _t

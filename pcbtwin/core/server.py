@@ -15,6 +15,7 @@ import argparse
 import atexit
 import collections
 import datetime
+import hashlib
 import json
 import mimetypes
 import os
@@ -31,11 +32,18 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 H = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(H, 'tools'))
-import route_check as RC  # noqa: E402
-import route_store as RS  # noqa: E402
+if __package__:
+    from . import route_check as RC, route_store as RS, twin_ctl
+    from .write_lock import BoardLock, LockError, claim_directory
+else:
+    sys.path.insert(0, H)  # python -I server.py
+    import route_check as RC
+    import route_store as RS
+    import twin_ctl
+    from write_lock import BoardLock, LockError, claim_directory
 
-WEB = os.path.join(H, 'web')
+WEB = os.path.join(os.path.dirname(H), 'web')
+LOCK_HEADER = 'X-PCBTwin-Lock'
 REG_DIR = os.path.join(os.path.expanduser('~'), '.pcb-twin', 'instances')
 AVOID = {8793, 8794, 8795}          # 已有的三个孪生，绝不占
 PORT0 = 8796
@@ -44,6 +52,11 @@ SHOT_EXT = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg'}
 SCEN_RE = re.compile(r'^[\w\-.一-鿿]{1,64}$')
 DEFAULT_SC = 'work'
 mimetypes.add_type('application/javascript', '.js')     # Windows 注册表有时把 .js 配成 text/plain，模块脚本会被拒
+
+
+def route_etag(design):
+    data = json.dumps(design, sort_keys=True, separators=(',', ':')).encode()
+    return '"' + hashlib.sha256(data).hexdigest() + '"'
 
 
 def now():
@@ -128,6 +141,7 @@ class Twin:
         if self.board is None:
             sys.exit(f'没有 {self.board_path}，先跑 python -I tools/build_board.py {self.bdir}')
         self.cv = threading.Condition()
+        self.writer = BoardLock(self.cv)
         self.seq = 0
         self.events = collections.deque(maxlen=2000)        # (seq, type, obj)：SSE 补发和 /api/log 用
         self.queue = []                                     # 待领取的请求（用户请求 + 评审意见）
@@ -159,19 +173,30 @@ class Twin:
         '''snapshot = AD 当前（只读，设计为空，铜都在 board.json 里）；其余读 scenarios/<n>.json 的 route。'''
         if n == 'snapshot':
             return RS.empty_design()
-        p = self.scen_path(n)
-        if not os.path.exists(p):
-            raise KeyError(f'没有方案 {n}')
-        return RS.design_of(RS.load(p))
+        return RS.design_of(self.read_scenario(n))
+
+    def read_scenario(self, n):
+        # Only serialize file access, not the reader's analysis. On Windows an
+        # open reader can otherwise prevent os.replace during a concurrent edit.
+        with self.cv:
+            p = self.scen_path(n)
+            if not os.path.exists(p):
+                raise KeyError(f'没有方案 {n}')
+            return RS.load(p)
 
     def check(self, n):
-        mt = self.scen_mtime(n)
-        c = self.ck_cache.get(n)
-        if c and c[0] == mt:
-            return c[1]
-        ck = RC.check(self.board, self.design(n))
-        ck.update(mtime=mt, stale=False)
-        self.ck_cache[n] = (mt, ck)
+        with self.cv:
+            mt = self.scen_mtime(n)
+            c = self.ck_cache.get(n)
+            if c and c[0] == mt:
+                return c[1]
+            design = self.design(n)
+        ck = RC.check(self.board, design)
+        with self.cv:
+            stale = mt != self.scen_mtime(n)
+            ck.update(mtime=mt, stale=stale)
+            if not stale:
+                self.ck_cache[n] = (mt, ck)
         return ck
 
     # ---------- 事件 ----------
@@ -349,15 +374,35 @@ class Twin:
         return new
 
     # ---------- 走线 ----------
-    def route_op(self, op, d, sc=DEFAULT_SC):
+    def copy_scenario(self, src, dest, token, nets):
+        with self.cv:
+            self.writer.require(token, allow_single=True)
+            if not SCEN_RE.fullmatch(dest) or dest == 'snapshot' or os.path.exists(self.scen_path(dest)):
+                raise BadRequest(f'方案名 {dest} 不能用（已存在或含非法字符）')
+            route = self.design(src)
+            if nets:
+                if not isinstance(nets, list) or not all(isinstance(n, str) for n in nets):
+                    raise BadRequest('replace_nets 需提供网名列表')
+                route['replace_nets'] = sorted(set(nets))
+            RS.save(self.scen_path(dest), {'name': dest, 'route': route})
+            return route.get('replace_nets', [])
+
+    def route_op(self, op, d, sc=DEFAULT_SC, *, token=None, if_match=None):
         '''走线操作（twin-core rdesign 同名操作）：track / via / delete / delete_net / set_pts / replace。'''
         if sc == 'snapshot':
             raise ValueError('snapshot 是 AD 当前状态，只读')
         if not isinstance(d, dict):
             raise BadRequest('请求体要是 JSON 对象')
+        if not SCEN_RE.fullmatch(sc):
+            raise BadRequest('方案名无效')
         with self.cv:
+            self.writer.require(token, allow_single=op != 'replace')
             p = self.scen_path(sc)
             s = RS.load(p)
+            if op == 'replace' and not if_match:
+                raise LockError(428, '整份替换需要先读取方案并携带 If-Match')
+            if if_match is not None and if_match != route_etag(RS.design_of(s)):
+                raise LockError(412, '方案已变化，请重新读取并核对修改')
             s.setdefault('name', sc)
             if op == 'track':
                 r = RS.add_track(self.board, s, d['net'], d['layer'], d['pts'], d.get('w'))
@@ -382,15 +427,18 @@ class Twin:
                 r = {'drop_ad': {k: len(v) for k, v in dd.items()}}
             elif op == 'replace':      # 整份替换（agent 离线算好一次推上来）
                 route = d.get('route', d)
+                if not isinstance(route, dict):
+                    raise BadRequest('route 要是 JSON 对象')
                 for k, v in RS.empty_design().items():
                     route.setdefault(k, v)
                 s['route'] = route
                 r = RS.summary(s)
             else:
                 raise LookupError(op)
-            RS.save(p, s)
             summ = RS.summary(s)
-        self.emit('route', {'scenario': sc, 'op': op, 'summary': summ, 'by': d.get('by', '')}, persist=False)
+            RS.save(p, s)
+            self.ck_cache.pop(sc, None)
+            self.emit('route', {'scenario': sc, 'op': op, 'summary': summ, 'by': self.writer.owner or d.get('by', '')}, persist=False)
         return r
 
 
@@ -406,11 +454,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-cache')
         super().end_headers()
 
-    def js(self, obj, code=200):
+    def js(self, obj, code=200, *, etag=None):
         b = json.dumps(obj, ensure_ascii=False).encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(b)))
+        if etag is not None:
+            self.send_header('ETag', etag)
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
         self.wfile.write(b)
@@ -461,6 +511,7 @@ class Handler(BaseHTTPRequestHandler):
         def send(typ, obj, seq=None):
             head = f'id: {seq}\n' if seq is not None else ''
             self.wfile.write(f'{head}event: {typ}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n'.encode('utf-8'))
+        last_lock = None
         last_mt, cur, t_ping = None, (T.seq if last is None else last), time.time()
         try:
             if sc:
@@ -479,6 +530,11 @@ class Handler(BaseHTTPRequestHandler):
                         send('check', {'mtime': mt, 'sec': 0, 'stale': False})
                         wrote = True
                 else:
+                    lock = T.writer.status()
+                    if lock != last_lock:
+                        send('write_lock', lock)
+                        last_lock = lock
+                        wrote = True
                     new = [e for e in list(T.events) if e[0] > cur]
                     for seq, typ, obj in new:
                         send(typ, obj, seq)
@@ -501,6 +557,42 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return
 
+    def write_lock(self, method, seg):
+        T = self.T
+        if method == 'GET' and len(seg) == 1:
+            return self.js(T.writer.status())
+        if method != 'POST' or len(seg) != 2:
+            return self.js({'error': 'not found'}, 404)
+        d = self.body()
+        token = self.headers.get(LOCK_HEADER)
+        if seg[1] == 'acquire':
+            if token is not None:
+                raise LockError(409, '请勿重复取锁，持锁期间使用 renew 续期')
+            result = T.writer.acquire(d.get('owner'), d.get('ttl', 120), d.get('wait', 0),
+                                      lambda: _peer_gone(self.connection), lambda: T.stopping)
+            return self.js(result)
+        if seg[1] == 'renew':
+            return self.js(T.writer.renew(token))
+        if seg[1] == 'release':
+            return self.js(T.writer.release(token))
+        return self.js({'error': 'not found'}, 404)
+
+    def get_design(self, name):
+        design = self.T.design(name)
+        return self.js(design, etag=route_etag(design))
+
+    def edit_design(self, name, op):
+        try:
+            result = self.T.route_op(op, self.body(), name, token=self.headers.get(LOCK_HEADER),
+                                     if_match=self.headers.get('If-Match'))
+        except KeyError as e:
+            raise BadRequest(f'缺少字段或对象：{e}') from e
+        except LookupError:
+            return self.js({'error': 'unknown op'}, 404)
+        except (ValueError, TypeError) as e:
+            raise BadRequest(str(e)) from e
+        return self.js({'ok': True, 'result': result})
+
     # ---------- 前端方案接口 ----------
     def scenario(self, method, seg, q):
         T = self.T
@@ -511,7 +603,7 @@ class Handler(BaseHTTPRequestHandler):
         if n != 'snapshot' and not os.path.exists(T.scen_path(n)) and not (method == 'POST' and rest == ['copy']):
             return self.js({'error': f'没有方案 {n}'}, 404)
         if method == 'GET' and not rest:
-            s = RS.load(T.scen_path(n)) if n != 'snapshot' else {}
+            s = T.read_scenario(n) if n != 'snapshot' else {}
             return self.js({'name': n, 'placements': {}, 'skeleton': s.get('skeleton'), 'readonly': n == 'snapshot',
                             'mtime': T.scen_mtime(n)})
         if method == 'GET' and rest == ['metrics']:
@@ -525,16 +617,14 @@ class Handler(BaseHTTPRequestHandler):
         if method == 'POST' and rest in (['move'], ['flip']):
             return self.js({'error': '这块板只做布线，不挪件（器件位置以 PcbDoc 为准）'})
         if method == 'POST' and rest == ['copy']:
-            to = (self.body().get('to') or '').strip()
-            if not SCEN_RE.match(to) or to == 'snapshot' or os.path.exists(T.scen_path(to)):
-                return self.js({'error': f'方案名 {to} 不能用（已存在或含非法字符）'}, 400)
-            s = {'name': to, 'route': T.design(n) if n != 'snapshot' else RS.empty_design()}
-            RS.save(T.scen_path(to), s)
-            return self.js({'ok': True, 'name': to})
+            d = self.body()
+            to = (d.get('to') or '').strip()
+            nets = T.copy_scenario(n, to, self.headers.get(LOCK_HEADER), d.get('replace_nets'))
+            return self.js({'ok': True, 'name': to, 'replace_nets': nets})
         if rest[:1] == ['design']:
             op = rest[1] if len(rest) > 1 else ''
             if method == 'GET' and op == '':
-                return self.js(T.design(n))
+                return self.get_design(n)
             if method == 'GET' and op == 'check':
                 return self.js(T.check(n))
             if method == 'GET' and op == 'export_ad':       # 写回 AD 的清单（mil、AD 层名）；?nets=a,b 只出这些网
@@ -547,12 +637,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.js({'pours': json.load(open(pf, encoding='utf-8')).get('pours', []), 'stale': False})
                 return self.js({'pours': [], 'stale': False})
             if method == 'POST' and op:
-                try:
-                    return self.js({'ok': True, 'result': T.route_op(op, self.body(), n)})
-                except LookupError:
-                    return self.js({'error': 'unknown op'}, 404)
-                except (KeyError, ValueError, TypeError) as e:
-                    return self.js({'error': f'{type(e).__name__}: {e}'}, 400)
+                return self.edit_design(n, op)
         return self.js({'error': 'not found'}, 404)
 
     # ---------- 路由 ----------
@@ -577,8 +662,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.file(p)
         seg = path[5:].split('/')
         key = (method, seg[0])
+        if seg[0] == 'lock':
+            return self.write_lock(method, seg)
         if key == ('GET', 'health'):
-            return self.js(dict(SERVER_INFO, ok=True, agent=T.status()['state']))
+            return self.js(dict(SERVER_INFO, ok=True, agent=T.status()['state'], write_lock=True))
         if key == ('GET', 'board'):
             return self.file(T.board_path, 'application/json; charset=utf-8')
         if key == ('GET', 'facts'):
@@ -632,16 +719,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.agent(method, seg[1], q)
         if seg[0] == 'route':            # 默认方案 work 的走线（= /api/scenario/work/design），给 agent 用的短路径
             sc = q.get('sc', DEFAULT_SC)
+            if not SCEN_RE.fullmatch(sc):
+                raise BadRequest('方案名无效')
             if method == 'GET' and len(seg) == 1:
-                return self.js(T.design(sc))
+                return self.get_design(sc)
             if method in ('PUT', 'POST') and len(seg) <= 2:
                 op = seg[1] if len(seg) == 2 else 'replace'
-                try:
-                    return self.js({'ok': True, 'result': T.route_op(op, self.body(), sc)})
-                except LookupError:
-                    return self.js({'error': 'unknown op'}, 404)
-                except (KeyError, ValueError, TypeError) as e:
-                    return self.js({'error': f'{type(e).__name__}: {e}'}, 400)
+                return self.edit_design(sc, op)
         if key == ('POST', 'shutdown'):   # twin_ctl stop 先走这个，体面退出（删登记）
             if self.client_address[0] not in ('127.0.0.1', '::1'):
                 return self.js({'error': 'forbidden'}, 403)
@@ -690,6 +774,8 @@ class Handler(BaseHTTPRequestHandler):
             self.route(method)
         except (ConnectionError, BrokenPipeError):
             pass
+        except LockError as e:
+            self.js({'ok': False, 'error': str(e), 'lock': self.T.writer.status()}, e.status)
         except BadRequest as e:
             self.js({'error': str(e)}, 400)
         except KeyError as e:
@@ -725,13 +811,23 @@ HTTPD = None
 TWIN = None
 
 
+class TwinHTTPServer(ThreadingHTTPServer):
+    # Windows SO_REUSEADDR can deliver requests to either of two active boards.
+    if os.name == 'nt':
+        allow_reuse_address = False
+
+        def server_bind(self):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
+
+
 def bind(port):
     '''给了端口就只试它；否则 8796 起往上找，跳过 AVOID，最后绑 0。'''
     cands = [port] if port else [p for p in range(PORT0, PORT0 + 100) if p not in AVOID] + [0]
     last = None
     for p in cands:
         try:
-            s = ThreadingHTTPServer(('127.0.0.1', p), Handler)
+            s = TwinHTTPServer(('127.0.0.1', p), Handler)
         except OSError as e:
             last = e
             continue
@@ -770,6 +866,15 @@ def main():
     ap.add_argument('--port', type=int, default=0)
     ap.add_argument('--name', default='')
     a = ap.parse_args()
+    # A second service would otherwise have an independent in-memory writer.
+    for entry in twin_ctl.find(a.board_dir):
+        if twin_ctl.health(entry):
+            sys.exit(f"该板已有服务，请复用 {entry['url']}")
+    try:
+        guard = claim_directory(a.board_dir)
+    except RuntimeError as e:
+        sys.exit(str(e))
+    atexit.register(guard.close)
     TWIN = Twin(a.board_dir)
     Handler.T = TWIN
     HTTPD = bind(a.port)

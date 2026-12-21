@@ -25,8 +25,11 @@ from pcbtwin.checks.fab_dfm import check_fab_dfm
 from pcbtwin.checks.gerber_audit import (
     audit_gerber_dir,
     audit_gerber_geometry,
+    expand_designator_tokens,
     gerber_file_to_geometry,
     load_excellon_drills,
+    resolve_board_paste_targets,
+    strip_gerber_paste,
 )
 from pcbtwin.checks.body_3d import (
     check_body_collisions,
@@ -120,6 +123,9 @@ __all__ = [
     "load_excellon_drills",
     "audit_gerber_geometry",
     "audit_gerber_dir",
+    "expand_designator_tokens",
+    "resolve_board_paste_targets",
+    "strip_gerber_paste",
     "parse_ohms",
     "parse_altium_schdoc",
     "extract_board_contract",
