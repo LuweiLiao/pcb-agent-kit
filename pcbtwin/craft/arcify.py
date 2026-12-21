@@ -72,6 +72,8 @@ def arcify_route(
     min_radius_mm: float = 0.15,
     pad_margin_mm: float = 0.12,
     via_margin_mm: float = 0.12,
+    skip_nets: set[str] | list[str] | tuple[str, ...] | None = None,
+    lock_diff_pairs: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Convert polyline corners into native circular arcs with DRC protection.
 
@@ -95,6 +97,12 @@ def arcify_route(
         Straight exit distance outside same-net pads where arcs may not begin.
     via_margin_mm:
         Straight exit distance outside same-net via rims where arcs may not begin.
+    skip_nets:
+        Optional collection of net names left untouched (still checked as DRC obstacles).
+    lock_diff_pairs:
+        When ``True``, auto-detect differential pairs via
+        ``pcbtwin.checks.diff_pair.auto_detect_diff_pairs`` and lock their tracks
+        untouched to preserve matched skew and coupling.
 
     Returns
     -------
@@ -113,12 +121,63 @@ def arcify_route(
                 used_ids.add(str(item["id"]))
 
     tracks: list[dict[str, Any]] = []
+    raw_track_by_id: dict[str, dict[str, Any]] = {}
     for t in raw_tracks:
         t_copy = dict(t)
         if not t_copy.get("id"):
             t_copy["id"] = alloc_id(new_route, "t", used_ids)
+        raw_track_by_id[t_copy["id"]] = copy.deepcopy(t_copy)
         tracks.append(t_copy)
     byid = {t["id"]: t for t in tracks}
+
+    frozen_nets: set[str] = {str(n).strip() for n in (skip_nets or ()) if str(n).strip()}
+    locked_pairs: list[tuple[str, str]] = []
+    if lock_diff_pairs:
+        from pcbtwin.checks.diff_pair import auto_detect_diff_pairs
+
+        all_net_names: set[str] = set(str(n) for n in (board.get("nets") or {}) if n)
+        active_nets: set[str] = set()
+        replace_set = set(new_route.get("replace_nets", []) or [])
+        for c in (board.get("comps") or {}).values():
+            for p in c.get("pads") or []:
+                pn = str(p.get("net") or "")
+                if pn:
+                    all_net_names.add(pn)
+        for t in tracks:
+            tn = str(t.get("net") or "")
+            if tn:
+                all_net_names.add(tn)
+                active_nets.add(tn)
+        for a in existing_arcs:
+            an = str(a.get("net") or "")
+            if an:
+                all_net_names.add(an)
+                active_nets.add(an)
+        for v in new_route.get("vias", []) or []:
+            vn = str(v.get("net") or "")
+            if vn:
+                all_net_names.add(vn)
+                active_nets.add(vn)
+        for bt in board.get("tracks", []) or []:
+            bn = str(bt.get("net") or "") if isinstance(bt, dict) else str(bt[1] or "")
+            if bn:
+                all_net_names.add(bn)
+                if bn not in replace_set:
+                    active_nets.add(bn)
+        for ba in board.get("arcs", []) or []:
+            bn = str(ba.get("net") or "") if isinstance(ba, dict) else str(ba[1] or "")
+            if bn:
+                all_net_names.add(bn)
+                if bn not in replace_set:
+                    active_nets.add(bn)
+        locked_pairs = auto_detect_diff_pairs(all_net_names, active_nets=active_nets)
+        for np_name, nn_name in locked_pairs:
+            frozen_nets.add(np_name)
+            frozen_nets.add(nn_name)
+
+    frozen_track_ids: set[str] = {
+        t["id"] for t in tracks if str(t.get("net") or "") in frozen_nets
+    }
 
     pads = extract_pads(board, placements)
     pads_by_nl: dict[tuple[str, str], list[Any]] = collections.defaultdict(list)
@@ -431,8 +490,22 @@ def arcify_route(
         return [[round(x, 5), round(y, 5)] for x, y in pts], segs, spandrels
 
     def setup(t: dict[str, Any]) -> None:
-        P, cap, src = merged_pts(t)
         tid = t["id"]
+        if tid in frozen_track_ids:
+            P_raw = [(float(p[0]), float(p[1])) for p in t.get("pts", [])]
+            pp[tid] = P_raw
+            caps[tid] = [0.0] * max(0, len(P_raw) - 2)
+            srci[tid] = [("C", i) for i in range(1, len(P_raw) - 1)]
+            zeros = [(0.0, 0.0)] * max(0, len(P_raw) - 2)
+            rmax[tid] = list(zeros)
+            rleg[tid] = [0.0] * max(0, len(P_raw) - 2)
+            r_rad[tid] = list(zeros)
+            segi[tid] = [
+                (math.dist(P_raw[j], P_raw[j + 1]), False) for j in range(max(0, len(P_raw) - 1))
+            ]
+            tns[tid] = [0.0] * len(P_raw)
+            return
+        P, cap, src = merged_pts(t)
         pp[tid], caps[tid], srci[tid] = P, cap, src
         use, leg = plan_track(t, P, cap)
         rmax[tid] = use
@@ -825,6 +898,9 @@ def arcify_route(
 
     for t in tracks:
         tid = t["id"]
+        if tid in frozen_track_ids:
+            out_tracks.append(raw_track_by_id[tid])
+            continue
         P = pp[tid]
         for i in range(1, len(P) - 1):
             th_i, r_i = r_rad[tid][i - 1]
@@ -940,5 +1016,8 @@ def arcify_route(
         "unmerged_corners": sum(len(v) for v in unmerge.values()),
         "shrink_rounds": rounds_run,
         "remaining_conflicts": sum(len(v) for v in rem_bad.values()),
+        "skipped_nets": sorted(frozen_nets),
+        "skipped_tracks": len(frozen_track_ids),
+        "locked_diff_pairs": [f"{p}:{n}" for p, n in locked_pairs],
     }
     return new_route, stats

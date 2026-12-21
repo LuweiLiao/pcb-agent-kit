@@ -66,7 +66,7 @@ python -I tools/twin_ctl.py start <board_dir>
   - 线段横平竖直，只用 45° 倒角/转角（90° 仅限正交 T 接点），无锐角、无 45° Y 口酸阱、无锯齿和短碎段
   - 不从表层 IC 本体下面穿，不贴着别的引脚排走
   - 同一根线不 `A→B→A` 来回换层；两/三脚短距驱动、自举与模拟传感走线通常 `≤ 2` 孔（禁 `< 0.6 mm` 微距双孔跳线与单相长绕穿越 AFE 下方）；不挡住邻网还没布的出线通道
-  - 线宽默认相对工艺下限留安全裕量（常规信号 `≥ 0.127~0.15 mm`，仅细间距扇出局部 neckdown 允许下探，不盲套他板数值）
+  - 线宽默认相对工艺下限留安全裕量（常规信号 `≥ 0.127~0.15 mm`，细间距扇出同样不得低于 0.127 mm，非细间距区推荐至少 0.15 mm）
 - **晶振**：两根形状镜像、长度差极小、尽量不换层、不缩颈；负载电容紧挨晶振且连线对称；晶振区正下方相邻层不走异网。
 - **SPI / SDMMC / 高速总线**：同组并排同层、等间距、少换层；时钟线最短并拉开邻线间距；串阻贴近驱动端；等长组给实测长度差。
 - **I2C / UART / GPIO / LED（低速）**：可绕、可多孔，主动给高速线与电源主干让路；上拉电阻贴近 MCU 或总线中点。
@@ -122,32 +122,29 @@ python -I tools/twin_ctl.py start <board_dir>
 
 ---
 
-## 五、统一 CLI 入口速查（`pcb-agent-kit` 内置 `pcbtwin`）
+## 五、离线预检与工程治理命令速查（零打开 EDA 窗口）
 
-在新机器安装 `pcb-agent-kit` 后，上述全套离线解析、网页审签、工艺派生、显微镜审计、安规校核与增量同步均已统一封装为 `pcbtwin`（或 `python -m pcbtwin`）子命令，无需按板重造轮子：
+所有只读检查与发厂前门禁优先使用下列离线 `pcbtwin` 子命令（毫秒~秒级完成，绝不干扰用户桌面焦点）：
 
-| 子命令 | 功能 |
-|---|---|
-| `pcbtwin parse <board.PcbDoc\|project.eprj3\|board.epro2> <board.json>` | 离线解析 Altium `.PcbDoc` 或嘉立创 `.eprj3`/`.epro2`/`.epcb2`（含焊盘/走线/圆弧/铜区/板内铣槽与叠层） |
-| `pcbtwin parse-easyeda <source> <board.json>` | 显式解析嘉立创 `.eprj3`/`.epro2`/`.epcb2`/实时快照 JSON 为标准 `board.json` |
-| `pcbtwin serve <board_dir> [--port 8796]` | 启动深色交互网页数字孪生审签台 |
-| `pcbtwin check <board.json> [scenario.json] [--with-clearance]` | 连通性与飞线核对（动态叠加器件移位 `placements`；默认 `drc_checked: false`，加 `--with-clearance` 联动全层净距 DRC） |
-| `pcbtwin clearance-check <board.json> [scenario.json] [--min-clearance 0.10]` | **全层全网（含 `GND` 与通孔穿透）欧氏铜箔短路与最小净距核验**，输出含/不含 `GND` 全局最小净距 |
-| `pcbtwin padfix / arcify / finalize` | 垂直出盘 → 同心递增原生圆弧 → BGA 微区边界切段扩宽三件套 |
-| `pcbtwin region` / `pcbtwin taper` | 生成双层齐边实心 `Region` 铜皮与 `C1` 相切渐变防鼓包铜皮（PowerShell 传负坐标用 `--pt-a=-x,y` 等号语法） |
-| `pcbtwin audit <board.json> [scenario.json] [--allow-pofv] [--pofv-pads ...] [--montage-dir DIR]` | 单文件或双文件全板 45° Y/T 酸阱、`DEGENERATE_SEG` 舍入微段、**跨独立线段裸铜 `90°` 直角（`BAD_CORNER`）与信号线非正交三岔（`NON_ORTHO_TEE`）**、**斜线入矩形焊盘边外露凹角酸阱（`PAD_ACUTE_NOTCH`）**、V 顶/Z 折、默认非 POFV `VIA_IN_PAD_NON_POFV`、啃边过孔、鼓包扫描 + 逐网独立高亮拼图 |
-| `pcbtwin diff-check <board.json> [scenario.json] [--pair P:N ...]` | 跨板通用差分对审计：端到端物理偏斜、USB Type-C 同面 `A6/A7` 与 `B6/B7` 真实配对与交叉发射拦截、共层耦合边距分布及过孔对称性 |
-| `pcbtwin detour-audit <board.json> [scenario.json]` | 收敛后全局绕行比（`L/MST`）、高耸 U 型折返与短距 S 形“麻花线”（`PRETZEL` 单枝折返/累计转角）审计 |
-| `pcbtwin b2b-check <base.json> <mate.json> --pair CN1:CN3 ...` | 跨板 B2B / 邮票孔三维装配世界坐标逐针物理配对、单轴镜像 `5V↔GND` 死短路拦截与公母料号互补校验（`SAME_GENDER_B2B_PAIR`） |
-| `pcbtwin cutout-check <board.json> [scenario.json]` | 板内机械开槽（`ISBOARDCUTOUT` / NPTH 槽）铣断拦截与内/外铣边 `≥0.50 mm` 净空检查 |
-| `pcbtwin fab-check <board.json> [scenario.json]` | 穿透宽松 DRC 查原始几何钻孔边距、异网阻焊桥、边缘/开槽焊盘边距与无负载信号闭环 |
-| `pcbtwin bom-audit <board.json> [--bom bom.csv]` | 原理图/PCB/单板 BOM（支持 `.csv`/`.json`/UTF-16 `.tsv`、`C1..C4` 位号区间展开及 `.epro2` `DEVICE`+`SCH_PAGE` 属性自动水合）三方参数同步、DNP 清理、`Comment` 模糊匹配、MLCC 耐压上限与方针孔径校验 |
-| `pcbtwin stackup-audit <board.PcbDoc\|board.epro2\|board.json\|stackup.json>` | 离线叠层总板厚、顶底镜像对称性、默认 `12.6 mil` 介质残留、**嘉立创多层板遗留默认 2 层 `LAYER_PHYS`（`STACKUP_MISSING_ACTIVE_COPPER_LAYERS`）**与实际参考面高速阻抗校验（`LV-22` / `AP-51` / `AP-55`） |
-| `pcbtwin gerber-audit <gerber_dir_or_zip>` | 基于 `gerbonara` 对真实 RS-274X Gerber 目录或 `.zip` + DRL 极性合并审计（原生支持 Excellon `G85` 胶囊槽、多份 `PTH/Via.DRL` 自动去重、`G36/G37` 微缝愈合、**`SILK_ON_PLUGGED_VIA_HOLE` 丝印擦塞油孔坑预警**与 **`--strip-paste-refs` / `--strip-paste-out` 自动剥离指定 `DNP`/探针盘 `GTP`/`GBP` 锡膏开口**，查 2 oz 微缝、窄颈、钻孔与槽壁距、邮票半孔环宽、阻焊桥与禁膏焊盘） |
-| `pcbtwin mech-fit --pcba-step <pcba.step> --shell <lid.step>` | 离线 OpenCascade（`OCP`）PCBA ↔ 外壳 B-Rep 干涉/净距/板厚公差 Z 扫查、1:1 激光镭雕 DXF、Parasolid `.x_t` 版本头、工程图 PDF `#808000` 悬空标注与发厂 `.xlsx` 伪公式校验（[mech-cad-release.md](mech-cad-release.md)） |
-| `pcbtwin sch-contract <source.SchDoc\|board.json>` | 离线提取 MCU 引脚、电源轨、分压比、LED 极性与总线接口契约 JSON，并与固件预期契约自动比对 |
-| `pcbtwin toolchain-sync` / `pcbtwin portfolio-check` | 跨多 Agent 自动统一校验/升级 PCB & CAD Skill 与 MCP 并清退旧版（`AP-52`）；只读巡检多硬件仓 Git 与阶段状态 |
-| `pcbtwin hv-check` / `pcbtwin body-check` | IEC 60664-1 绕槽高压爬电校验 / 真实 3D 器件本体（含 `--tolerance-expand` 与 `--pad-clearance`）防撞校验 |
-| `pcbtwin gnd-solve [--sim-only \| --authorize-gnd]` | 多层 GND 铺铜孤岛仿真与细网格缝合求解（默认锁定，须显式 `--authorize-gnd` 解锁） |
-| `pcbtwin sync detect-overrides / plan / verify` | Altium 双向同步：冻结用户 AD 手改 → 生成原子写回清单（mil）→ 回读 `diff = (0, 0)` 签核 |
-| `pcbtwin sync-easyeda dump-js / plan / patch-epcb / verify` | 嘉立创双向同步：直改 `.epcb2` 并跑官方 `format validate` 热重载，或生成云端 `invoke` 批写入脚本（`plan --js-out` 先执行 `del_*` 删除旧图元再新建，`dump-js` 兼容 V4.1.128 `getState_Pad`/`getState_Hole`）+ `diff = (0, 0)` 核验 |
+| 命令 | 核心用途 | 典型触发时机 |
+|---|---|---|
+| `pcbtwin clearance-check` | **全层全网（含 `GND` 与通孔穿透）欧氏铜箔短路与最小净距扫描**（覆盖焊盘、线段、圆弧、铜区与通孔全层外径焊环，输出含/不含 `GND` 全局最小净距） | 布线收敛后、导出最终 `board.json` 后、发板前必跑门禁 |
+| `pcbtwin audit <board.json> [scenario.json] [--allow-pofv] [--pofv-pads ...]` | 单文件或双文件工艺缺陷扫描（急性角、`DEGENERATE_SEG` 舍入微段、`TINY_SEG`、**跨独立线段裸铜 `90°` 直角（`BAD_CORNER`）与信号线非正交三岔（`NON_ORTHO_TEE`）**、**斜线入矩形焊盘边外露凹角酸阱（`PAD_ACUTE_NOTCH`）**、默认非 POFV `VIA_IN_PAD_NON_POFV`、啃边孔、鼓包、不对称双孔；自动豁免 EP/BGA 与焊盘内部 `padfix` 正交入盘微段） | `padfix → arcify` 后与**最终交付 `board.json` 本体**必跑门禁 |
+| `pcbtwin diff-check <board.json> [scenario.json] [--pair P:N ...]` | 跨板通用差分对审计：端到端物理偏斜、USB Type-C 同面 `A6/A7` 与 `B6/B7` 真实配对与交叉发射拦截、共层耦合边距分布及过孔对称性 | 差分线布完后与**最终交付 `board.json` 本体**必跑门禁 |
+| `pcbtwin check <board.json> [scenario.json] [--with-clearance]` | 连通性与飞线检查；默认 `drc_checked: false`（不查短路），加 `--with-clearance` 联动全层铜箔净距 DRC | 逐批连通验证与终盘总检 |
+| `pcbtwin stackup-audit` | 离线读 `.PcbDoc`/`.epro2`/`.epcb2`/`board.json`/JSON 叠层，核查总板厚、镜像对称性、`12.6 mil` 默认介质残留、**嘉立创多层板未配物理叠层遗留默认 2 层 `LAYER_PHYS`（`STACKUP_MISSING_ACTIVE_COPPER_LAYERS`）**与实际参考面阻抗（`LV-22` / `AP-51` / `AP-55`） | 扩删层后、导 3D STEP 前、克隆新板、发板前 |
+| `pcbtwin bom-audit` | 核查原理图/PCB/单板 BOM（支持 `.csv`/`.json`/UTF-16 `.tsv`、位号区间如 `C1..C4` 自动展开及嘉立创 `.epro2` `DEVICE`+`SCH_PAGE` 属性自动水合）三方参数同步、DNP 清理、`Comment` 模糊匹配风险、MLCC 小封装耐压上限与方针孔径 | 备料与贴片下单前（`AP-48` / `AP-49`） |
+| `pcbtwin fab-check` | 穿透宽松 DRC 查原始几何钻孔边距、异网阻焊桥、边缘/开槽焊盘边距与无负载信号闭环 | 制板整改与发板前（`AP-46`） |
+| `pcbtwin gerber-audit` | 基于 `gerbonara` 对真实 RS-274X Gerber 目录或 `.zip` + DRL 做极性合并（原生支持 Excellon `G85` 金属化胶囊槽、多份 `PTH/Via.DRL` 自动去重、`G36/G37` 微缝愈合、**`SILK_ON_PLUGGED_VIA_HOLE` 丝印擦塞油孔坑预警**，以及 **`--strip-paste-refs` / `--strip-paste-out` 自动剥离指定 `DNP`/探针盘 `GTP`/`GBP` 锡膏开口并校验外部零变化**），查 2 oz 微缝、窄颈、钻孔与槽壁距、邮票半孔切向焊环、阻焊桥与禁膏焊盘 | 导出 Gerber 后、投板前终审（`AP-42` / `AP-55` / `AP-56`） |
+| `pcbtwin body-check` | 查真 3D 器件本体净距（含 `--tolerance-expand` 最大公差外扩、`--pad-clearance` 本体对邻件裸焊盘净距与自动跳过 `DNP`） | 布局定型与移件后（`PL-23` / `AP-50`） |
+| `pcbtwin mech-fit` | 离线 OpenCascade（`OCP`）查 PCBA STEP 与多件外壳 STEP 精确 B-Rep 干涉/净距/板厚公差 Z 扫查，并校验 1:1 激光镭雕 DXF、Parasolid `.x_t` `SCH_` 内核版本上限、工程图 PDF `#808000` 悬空标注与发厂 `.xlsx` 前导 `=` 伪公式 | 机电联合试装与发 CNC/镭雕前（[mech-cad-release.md](mech-cad-release.md) / `AP-53`） |
+| `pcbtwin sch-contract` | 离线解析 `.SchDoc` 或 `board.json` 提取 MCU 引脚、电源轨、分压比、LED 极性与总线契约 JSON，并与固件预期契约自动比对 | 硬件改版与固件 BSP 对齐（`C-B2B-07`） |
+| `pcbtwin b2b-check` / `cutout-check` / `hv-check` / `detour-audit` | 跨板三维焊盘逐针配对与**公母料号互补校验**（`SAME_GENDER_B2B_PAIR`）、板内铣槽截断与边距、IEC 60664-1 高压绕槽爬电、布线后绕行比与短距麻花线检测 | 对应专项审查与发板前门禁（`C-B2B-05/08`） |
+| `pcbtwin sync-easyeda` / `region taper` | 生成嘉立创 Pro 增量写回 JS（`plan --js-out` 先执行 `del_*` 删除旧线/弧/孔/铜区再新建）与 V4.1.128 兼容回读脚本（`dump-js` 支持 `getState_Pad`/`getState_Hole`）；PowerShell 传负坐标用 `--pt-a=-x,y` 等号语法 | 离线孪生写回嘉立创 Pro 与异宽相切收尾 |
+| `pcbtwin toolchain-sync` / `portfolio-check` | 跨多 Agent 统一校验/升级 PCB & CAD Skill 与 MCP（清退旧版），及只读巡检多硬件仓 Git/阶段状态 | 每日巡检与环境治理（`AP-52`） |
+
+## 离线精修复核
+
+- `fab-check --min-trace-width 0.127 --min-via-drill 0.15 --min-annular-ring 0.075` 按 5 mil 线宽、最小贯通过孔钻径及单边孔环 `(dia - drill) / 2` 独立验收，复核 `min_trace_width_measured_mm`、`sub_5mil_count`、`min_via_drill_measured_mm`、`min_annular_ring_measured_mm` 与 `MIN_VIA_DRILL`/`MIN_ANNULAR_RING`。核对板框、真实挖槽和原生禁布区，检查 `COPPER_IN_KEEPOUT`、`VIA_IN_KEEPOUT`。缺失禁区数据时另查原始定义。
+- `audit` 先按默认值运行，再显式传 `--include-gnd`（或空 `--skip-nets ""`）包含地网，并核对输出中的 `gnd_included: true` 与 `skip_nets: []`。对比分组和展开结果。长度 ≤ 0.001 mm 报 `DEGENERATE_SEG`，外露短段在 (0.001, 0.08) mm 报 `TINY_SEG`。核对 `via_contacts`、仅焊盘场景的 `unrouted_pad_findings`、死端孔总数 `dead_end_via_count` 和重复中心线的超计总长 `duplicate_overlap_mm`。不改动原始铜。
+- `padfix` 固定原孔中心，并校验全部改写候选不得在任意同网同层焊盘（含对端与中间经过焊盘）引入新的 `< 85°` 凹角酸阱（`PAD_ACUTE_NOTCH`）。用 `arcify --lock-diff-pairs` 保护差分对，另有需保留的网络可显式传 `--skip-nets`。随后重跑 `diff-check`、`detour-audit` 与三档 `clearance-check`，按 [验收记录](verification.md) 逐项复查。考场禁止使用任何寻路或自动接地功能。

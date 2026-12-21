@@ -30,6 +30,8 @@ from pcbtwin.checks._geom import (
     effective_pad_geoms,
     is_power_or_gnd_net,
     iter_merged_primitives,
+    outline_overlap_metrics,
+    region_polygon,
     unwrap_route,
 )
 
@@ -329,6 +331,9 @@ def check_fab_dfm(
     min_mask_web_mm: float = 0.075,
     default_mask_exp_mm: float = 0.0508,
     min_pad_edge_mm: float = 0.20,
+    min_trace_width_mm: float = 0.125,
+    min_via_drill: float = 0.15,
+    min_annular_ring: float = 0.075,
     skip_castellated: bool = False,
     include_power_loops: bool = False,
     skip_nets: set[str] | None = None,
@@ -356,6 +361,16 @@ def check_fab_dfm(
     min_pad_edge_mm:
         Minimum fixed-pad copper distance to ``board["outline"]`` and internal
         ``board["cutouts"]`` in mm (default ``0.20``).
+    min_trace_width_mm:
+        Minimum allowed track/arc centerline width in mm (default ``0.125``;
+        flags sub-5mil traces such as ``0.120 mm`` while passing ``0.127 mm``).
+        Pass ``0.0`` to disable trace-width gating.
+    min_via_drill:
+        Minimum allowed through-via finished drill diameter in mm (default ``0.15``).
+        Pass ``0.0`` to disable via-drill gating.
+    min_annular_ring:
+        Minimum allowed through-via annular ring ``(dia - drill) / 2`` in mm
+        (default ``0.075``). Pass ``0.0`` to disable annular-ring gating.
     skip_castellated:
         When ``True``, skips ``PAD_EDGE_CLEARANCE`` against the outer board outline
         for pads intentionally straddling or outside ``board["outline"]``.
@@ -475,6 +490,64 @@ def check_fab_dfm(
                         item["same_component"] = True
                     violations.append(item)
 
+    # 1b. Independent through-via drill & annular-ring DFM gates
+    min_via_drill_measured: float | None = None
+    min_annular_ring_measured: float | None = None
+    checked_through_vias = 0
+    for v in vias:
+        net = str(v.get("net") or "")
+        if net in skip:
+            continue
+        l1 = str(v.get("l1") or (layers[0] if layers else "TOP"))
+        l2 = str(v.get("l2") or (layers[-1] if layers else "BOT"))
+        if len(layers) >= 2 and l1 in layers and l2 in layers:
+            i1, i2 = layers.index(l1), layers.index(l2)
+            is_through = min(i1, i2) == 0 and max(i1, i2) == len(layers) - 1
+        else:
+            is_through = True
+        if not is_through:
+            continue
+        dia = float(v.get("d", v.get("size", v.get("dia", 0.0))))
+        drill = float(v.get("h", v.get("drill", 0.0)))
+        if drill <= 1e-6:
+            continue
+        checked_through_vias += 1
+        annular_ring = (dia - drill) / 2.0
+        if min_via_drill_measured is None or drill < min_via_drill_measured:
+            min_via_drill_measured = drill
+        if dia > 1e-6 and (min_annular_ring_measured is None or annular_ring < min_annular_ring_measured):
+            min_annular_ring_measured = annular_ring
+        if min_via_drill > 0.0 and drill < min_via_drill - 1e-6:
+            violations.append(
+                {
+                    "type": "MIN_VIA_DRILL",
+                    "severity": "error",
+                    "id": f"via:{v['id']}",
+                    "net": net,
+                    "dia_mm": round(dia, 4),
+                    "drill_mm": round(drill, 4),
+                    "annular_ring_mm": round(annular_ring, 4),
+                    "required_mm": round(min_via_drill, 4),
+                    "x": round(float(v["x"]), 4),
+                    "y": round(float(v["y"]), 4),
+                }
+            )
+        if min_annular_ring > 0.0 and dia > 1e-6 and annular_ring < min_annular_ring - 1e-6:
+            violations.append(
+                {
+                    "type": "MIN_ANNULAR_RING",
+                    "severity": "error",
+                    "id": f"via:{v['id']}",
+                    "net": net,
+                    "dia_mm": round(dia, 4),
+                    "drill_mm": round(drill, 4),
+                    "annular_ring_mm": round(annular_ring, 4),
+                    "required_mm": round(min_annular_ring, 4),
+                    "x": round(float(v["x"]), 4),
+                    "y": round(float(v["y"]), 4),
+                }
+            )
+
     # 2. Cross-net outer-layer pad solder-mask bridge (MASK_OVERLAP / MASK_SLIVER)
     for side_layer in ("TOP", "BOT"):
         side_pads: list[tuple[dict[str, Any], float]] = []
@@ -540,12 +613,29 @@ def check_fab_dfm(
                         )
 
     # 3. Fixed-pad copper clearance to outer board outline & internal cutouts / NPTH locating holes
+    # Defensively filter any cutout that geometrically duplicates the outer board outline.
     outline_poly = _poly_from_spec(board_eff.get("outline")) if board_eff.get("outline") else None
     cutout_polys: list[tuple[int, Polygon]] = []
     for idx, spec in enumerate(board_eff.get("cutouts", [])):
         cp = _poly_from_spec(spec)
-        if cp is not None:
-            cutout_polys.append((idx, cp))
+        if cp is None:
+            continue
+        if outline_poly is not None:
+            is_dup, iou, sym_diff = outline_overlap_metrics(outline_poly, cp)
+            if is_dup:
+                violations.append(
+                    {
+                        "type": "DUPLICATE_OUTLINE_CUTOUT",
+                        "severity": "warning",
+                        "target": f"cutout[{idx}]",
+                        "iou": round(iou, 6),
+                        "sym_diff_mm2": round(sym_diff, 6),
+                        "x": round(float(cp.centroid.x), 4),
+                        "y": round(float(cp.centroid.y), 4),
+                    }
+                )
+                continue
+        cutout_polys.append((idx, cp))
 
     if min_pad_edge_mm > 0.0 and (outline_poly is not None or cutout_polys):
         outline_bnd = outline_poly.boundary if outline_poly is not None else None
@@ -588,6 +678,232 @@ def check_fab_dfm(
                         }
                     )
 
+    # 3b. Minimum trace width check across all tracks and arcs
+    min_w_measured: float | None = None
+    sub_5mil_count = 0
+    for tr in tracks:
+        net = str(tr.get("net") or "")
+        if net in skip:
+            continue
+        w_val = float(tr.get("w", 0.0))
+        if w_val <= 1e-9:
+            continue
+        if min_w_measured is None or w_val < min_w_measured:
+            min_w_measured = w_val
+        if w_val < 0.127 - 1e-6:
+            sub_5mil_count += 1
+        if min_trace_width_mm > 0.0 and w_val < min_trace_width_mm - 1e-6:
+            pts = tr.get("pts", [])
+            mx, my = (
+                ((pts[0][0] + pts[-1][0]) * 0.5, (pts[0][1] + pts[-1][1]) * 0.5)
+                if pts
+                else (0.0, 0.0)
+            )
+            violations.append(
+                {
+                    "type": "MIN_TRACE_WIDTH",
+                    "severity": "error",
+                    "kind": "track",
+                    "id": str(tr.get("id") or ""),
+                    "net": net,
+                    "layer": str(tr.get("layer") or ""),
+                    "measured_mm": round(w_val, 4),
+                    "required_mm": round(min_trace_width_mm, 4),
+                    "x": round(float(mx), 4),
+                    "y": round(float(my), 4),
+                }
+            )
+    for ar in arcs:
+        net = str(ar.get("net") or "")
+        if net in skip:
+            continue
+        w_val = float(ar.get("w", 0.0))
+        if w_val <= 1e-9:
+            continue
+        if min_w_measured is None or w_val < min_w_measured:
+            min_w_measured = w_val
+        if w_val < 0.127 - 1e-6:
+            sub_5mil_count += 1
+        if min_trace_width_mm > 0.0 and w_val < min_trace_width_mm - 1e-6:
+            mid_ang = math.radians((float(ar["sa"]) + float(ar["ea"])) * 0.5)
+            ax = float(ar["cx"]) + float(ar["r"]) * math.cos(mid_ang)
+            ay = float(ar["cy"]) + float(ar["r"]) * math.sin(mid_ang)
+            violations.append(
+                {
+                    "type": "MIN_TRACE_WIDTH",
+                    "severity": "error",
+                    "kind": "arc",
+                    "id": str(ar.get("id") or ""),
+                    "net": net,
+                    "layer": str(ar.get("layer") or ""),
+                    "measured_mm": round(w_val, 4),
+                    "required_mm": round(min_trace_width_mm, 4),
+                    "x": round(ax, 4),
+                    "y": round(ay, 4),
+                }
+            )
+
+    # 3c. Optional PROHIBIT keepout intrusion checks when board["keepouts"] is populated
+    raw_keepouts = board_eff.get("keepouts") or []
+    if raw_keepouts:
+        layer_idx = {name: i for i, name in enumerate(layers)}
+        track_geoms_ko: list[tuple[dict[str, Any], Any]] = []
+        arc_geoms_ko: list[tuple[dict[str, Any], Any]] = []
+        via_geoms_ko: list[tuple[dict[str, Any], set[str], Any]] = []
+        reg_geoms_ko: list[tuple[dict[str, Any], Any]] = []
+        for tr in tracks:
+            net = str(tr.get("net") or "")
+            if net in skip:
+                continue
+            pts = tr.get("pts", [])
+            if len(pts) >= 2:
+                track_geoms_ko.append(
+                    (tr, LineString([(float(p[0]), float(p[1])) for p in pts]).buffer(max(float(tr.get("w", 0.0)), 0.0) * 0.5, quad_segs=8))
+                )
+        for ar in arcs:
+            net = str(ar.get("net") or "")
+            if net in skip:
+                continue
+            apts = arc_polyline(float(ar["cx"]), float(ar["cy"]), float(ar["r"]), float(ar["sa"]), float(ar["ea"]))
+            if len(apts) >= 2:
+                arc_geoms_ko.append(
+                    (ar, LineString(apts).buffer(max(float(ar.get("w", 0.0)), 0.0) * 0.5, quad_segs=8))
+                )
+        for v in vias:
+            net = str(v.get("net") or "")
+            if net in skip:
+                continue
+            l1 = str(v.get("l1", "TOP"))
+            l2 = str(v.get("l2", "BOT"))
+            if l1 in layer_idx and l2 in layer_idx:
+                lo, hi = sorted((layer_idx[l1], layer_idx[l2]))
+                vspan = set(layers[lo : hi + 1])
+            else:
+                vspan = set(layers)
+            via_geoms_ko.append(
+                (v, vspan, Point(float(v["x"]), float(v["y"])).buffer(max(float(v.get("d", 0.30)), 0.0) * 0.5, quad_segs=12))
+            )
+        for reg in _regions:
+            net = str(reg.get("net") or "")
+            if net in skip:
+                continue
+            rpoly = region_polygon(reg)
+            if not rpoly.is_empty:
+                reg_geoms_ko.append((reg, rpoly))
+
+        for ko_idx, ko in enumerate(raw_keepouts):
+            if not isinstance(ko, dict):
+                continue
+            ko_poly = _poly_from_spec(ko.get("poly") or ko.get("pts"))
+            if ko_poly is None:
+                continue
+            ko_id = str(ko.get("id") or f"ko_{ko_idx}")
+            ko_layer = str(ko.get("layer") or "MULTI").upper()
+            target_layers = set(layers) if ko_layer in ("MULTI", "ALL", "*") else {ko_layer}
+            p_types = {str(x).upper() for x in (ko.get("prohibit_types") or []) if str(x).strip()}
+            if p_types:
+                forbid_track = bool(p_types & {"TRACK", "TRACE"})
+                forbid_via = bool(p_types & {"VIA", "TRACK", "TRACE"})
+                forbid_pour = bool(p_types & {"FILL", "COPPER", "PLANE"})
+            else:
+                forbid_track = True
+                forbid_via = True
+                forbid_pour = True
+            ko_bounds = ko_poly.bounds
+
+            def _hit_area(geom: Any) -> float:
+                gb = geom.bounds
+                if gb[2] < ko_bounds[0] or ko_bounds[2] < gb[0] or gb[3] < ko_bounds[1] or ko_bounds[3] < gb[1]:
+                    return 0.0
+                if not ko_poly.intersects(geom):
+                    return 0.0
+                return float(ko_poly.intersection(geom).area)
+
+            if forbid_track:
+                for tr, tg in track_geoms_ko:
+                    tlay = str(tr.get("layer") or "")
+                    if tlay not in target_layers:
+                        continue
+                    area = _hit_area(tg)
+                    if area > 1e-4:
+                        ip = ko_poly.intersection(tg).representative_point()
+                        violations.append(
+                            {
+                                "type": "COPPER_IN_KEEPOUT",
+                                "severity": "error",
+                                "kind": "track",
+                                "id": str(tr.get("id") or ""),
+                                "keepout_id": ko_id,
+                                "layer": tlay,
+                                "net": str(tr.get("net") or ""),
+                                "overlap_area_mm2": round(area, 4),
+                                "x": round(float(ip.x), 4),
+                                "y": round(float(ip.y), 4),
+                            }
+                        )
+                for ar, ag in arc_geoms_ko:
+                    alay = str(ar.get("layer") or "")
+                    if alay not in target_layers:
+                        continue
+                    area = _hit_area(ag)
+                    if area > 1e-4:
+                        ip = ko_poly.intersection(ag).representative_point()
+                        violations.append(
+                            {
+                                "type": "COPPER_IN_KEEPOUT",
+                                "severity": "error",
+                                "kind": "arc",
+                                "id": str(ar.get("id") or ""),
+                                "keepout_id": ko_id,
+                                "layer": alay,
+                                "net": str(ar.get("net") or ""),
+                                "overlap_area_mm2": round(area, 4),
+                                "x": round(float(ip.x), 4),
+                                "y": round(float(ip.y), 4),
+                            }
+                        )
+            if forbid_via:
+                for v, vspan, vg in via_geoms_ko:
+                    if not (vspan & target_layers):
+                        continue
+                    area = _hit_area(vg)
+                    if area > 1e-4:
+                        violations.append(
+                            {
+                                "type": "VIA_IN_KEEPOUT",
+                                "severity": "error",
+                                "id": str(v.get("id") or ""),
+                                "keepout_id": ko_id,
+                                "layer": ko_layer,
+                                "net": str(v.get("net") or ""),
+                                "overlap_area_mm2": round(area, 4),
+                                "x": round(float(v["x"]), 4),
+                                "y": round(float(v["y"]), 4),
+                            }
+                        )
+            if forbid_pour:
+                for reg, rg in reg_geoms_ko:
+                    rlay = str(reg.get("layer") or "")
+                    if rlay not in target_layers:
+                        continue
+                    area = _hit_area(rg)
+                    if area > 1e-4:
+                        ip = ko_poly.intersection(rg).representative_point()
+                        violations.append(
+                            {
+                                "type": "COPPER_IN_KEEPOUT",
+                                "severity": "error",
+                                "kind": "region",
+                                "id": str(reg.get("id") or ""),
+                                "keepout_id": ko_id,
+                                "layer": rlay,
+                                "net": str(reg.get("net") or ""),
+                                "overlap_area_mm2": round(area, 4),
+                                "x": round(float(ip.x), 4),
+                                "y": round(float(ip.y), 4),
+                            }
+                        )
+
     # 4. Single-layer closed signal trace loops (REDUNDANT_TRACE_LOOP)
     by_nl = _extract_elementary_segments(tracks, arcs)
     loop_violations = _detect_trace_loops(
@@ -610,7 +926,16 @@ def check_fab_dfm(
         "error_count": error_count,
         "warning_count": warning_count,
         "checked_drills": len(drills),
+        "checked_through_vias": checked_through_vias,
         "checked_pads": len(pads),
+        "checked_keepouts": len(raw_keepouts),
+        "min_trace_width_mm": round(min_trace_width_mm, 4),
+        "min_trace_width_measured_mm": round(min_w_measured, 4) if min_w_measured is not None else None,
+        "sub_5mil_count": sub_5mil_count,
+        "min_via_drill_mm": round(min_via_drill, 4),
+        "min_via_drill_measured_mm": round(min_via_drill_measured, 4) if min_via_drill_measured is not None else None,
+        "min_annular_ring_mm": round(min_annular_ring, 4),
+        "min_annular_ring_measured_mm": round(min_annular_ring_measured, 4) if min_annular_ring_measured is not None else None,
         "counts": dict(sorted(counts.items())),
         "violations": violations,
     }

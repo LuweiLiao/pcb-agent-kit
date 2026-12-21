@@ -8,17 +8,22 @@ against opposite-net copper clearance via Shapely before applying it.
 from __future__ import annotations
 
 import copy
+from collections import Counter
 import math
 from typing import Any
 
 from shapely.geometry import LineString, Point
+from shapely.geometry.polygon import orient
+from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from ._geom import (
+    board_layers,
     board_outline,
     extract_copper_objects,
     extract_pads,
     track_geom,
+    via_layers_span,
 )
 
 
@@ -55,6 +60,15 @@ def _is_aligned(
     if hi < 1e-9:
         return True
     return min(pu, pv) < math.tan(math.radians(tol_deg)) * hi
+
+
+def _short_steps(pts):
+    """Compare undirected segments as a multiset, preserving input precision."""
+    return Counter(
+        tuple(sorted((tuple(a), tuple(b))))
+        for a, b in zip(pts, pts[1:])
+        if math.dist(a, b) < 0.08 - 1e-10
+    )
 
 
 def _clean_polyline(pts: list[tuple[float, float]]) -> list[list[float]]:
@@ -100,6 +114,98 @@ def _has_acute_turn(pts: list[list[float]]) -> bool:
         if math.degrees(math.acos(cos_a)) > 95.0:
             return True
     return False
+
+
+def _pad_acute_notches(
+    pts: list[Any],
+    width_mm: float,
+    pad: dict[str, Any],
+    *,
+    min_notch_deg: float = 85.0,
+) -> list[tuple[float, float, float]]:
+    """Return ``(x, y, air_angle_deg)`` for every concave ``< min_notch_deg`` air notch
+    formed by oblique segments of ``pts`` against ``pad``'s merged copper outline."""
+    if pad.get("th"):
+        return []
+    pshape = str(pad.get("shape") or "").lower()
+    if pshape in {"circle", "round"} or _roundish(pad["g"]):
+        return []
+    pad_g = pad["g"]
+    pad_rot = float(pad.get("arot", 0.0))
+    touch_buf = pad_g.buffer(0.015 + max(width_mm * 0.5, 0.0))
+    contain_buf = pad_g.buffer(0.02)
+    oblique_segs: list[LineString] = []
+    near_segs: list[LineString] = []
+    clip_env = pad_g.buffer(0.65, quad_segs=12)
+    for a, b in zip(pts, pts[1:]):
+        dx, dy = float(b[0]) - float(a[0]), float(b[1]) - float(a[1])
+        seg_len = math.hypot(dx, dy)
+        if seg_len <= 1e-6:
+            continue
+        ls = LineString([(float(a[0]), float(a[1])), (float(b[0]), float(b[1]))])
+        if clip_env.intersects(ls):
+            near_segs.append(ls)
+        if not touch_buf.intersects(ls) or contain_buf.contains(ls):
+            continue
+        seg_ang = math.degrees(math.atan2(dy, dx))
+        rel_mod = abs((seg_ang - pad_rot) % 90.0)
+        if 12.0 <= rel_mod <= 78.0:
+            oblique_segs.append(ls)
+    if not oblique_segs:
+        return []
+
+    hw = max(float(width_mm) * 0.5, 0.02)
+    oblique_bufs = [
+        ls.buffer(hw, cap_style=1, join_style=1, quad_segs=12) for ls in oblique_segs
+    ]
+    cu_parts: list[Any] = [pad_g]
+    for ls in near_segs:
+        cu_parts.append(ls.buffer(hw, cap_style=1, join_style=1, quad_segs=12))
+    merged = unary_union(cu_parts).intersection(clip_env)
+    if merged.is_empty:
+        return []
+    merged = merged.simplify(0.0025, preserve_topology=True)
+    polys = (
+        [merged]
+        if merged.geom_type == "Polygon"
+        else [g for g in getattr(merged, "geoms", ()) if g.geom_type == "Polygon"]
+    )
+    pad_bnd = pad_g.boundary
+    clip_bnd = clip_env.boundary
+    notches: list[tuple[float, float, float]] = []
+    for poly_raw in polys:
+        if poly_raw.is_empty:
+            continue
+        poly_ccw = orient(poly_raw, sign=1.0)
+        for ring in (poly_ccw.exterior, *poly_ccw.interiors):
+            rcoords = list(ring.coords)[:-1]
+            rn = len(rcoords)
+            if rn < 3:
+                continue
+            for vi in range(rn):
+                p_curr = (float(rcoords[vi][0]), float(rcoords[vi][1]))
+                pt_c = Point(p_curr)
+                if pad_bnd.distance(pt_c) > 0.025:
+                    continue
+                if clip_bnd.distance(pt_c) < 0.03:
+                    continue
+                if not any(ob.boundary.distance(pt_c) <= 0.025 for ob in oblique_bufs):
+                    continue
+                p_prev = (float(rcoords[(vi - 1) % rn][0]), float(rcoords[(vi - 1) % rn][1]))
+                p_next = (float(rcoords[(vi + 1) % rn][0]), float(rcoords[(vi + 1) % rn][1]))
+                dx1, dy1 = p_prev[0] - p_curr[0], p_prev[1] - p_curr[1]
+                dx2, dy2 = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+                l1, l2 = math.hypot(dx1, dy1), math.hypot(dx2, dy2)
+                if l1 < 0.04 or l2 < 0.04:
+                    continue
+                vin_x, vin_y = -dx1, -dy1
+                if (vin_x * dy2 - vin_y * dx2) >= -1e-9:
+                    continue
+                cos_a = max(-1.0, min(1.0, (dx1 * dx2 + dy1 * dy2) / (l1 * l2)))
+                air_ang = math.degrees(math.acos(cos_a))
+                if 10.0 <= air_ang < min_notch_deg:
+                    notches.append((p_curr[0], p_curr[1], air_ang))
+    return notches
 
 
 def padfix_route(
@@ -168,6 +274,53 @@ def padfix_route(
 
     ends = _rebuild_ends()
 
+    # Collect immutable same-net via center anchors across spanned copper layers so
+    # corner straightening (Strategy 1a/1b/2) never detaches a track from a via.
+    all_layers = board_layers(board)
+    replace_nets = set(new_route.get("replace_nets", []) or [])
+    drop_vias = {int(i) for i in ((new_route.get("drop_ad") or {}).get("vias") or [])}
+    via_anchors: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    for vi, v in enumerate(board.get("vias", []) or []):
+        if vi in drop_vias:
+            continue
+        if isinstance(v, dict):
+            vnet = str(v.get("net") or "")
+            if not vnet or vnet in replace_nets:
+                continue
+            vx, vy = float(v["x"]), float(v["y"])
+            vspan = via_layers_span(all_layers, v.get("l1"), v.get("l2"))
+        else:
+            vnet = str(v[4] or "")
+            if not vnet or vnet in replace_nets:
+                continue
+            vx, vy = float(v[0]), float(v[1])
+            l1 = str(v[5]) if len(v) > 5 else None
+            l2 = str(v[6]) if len(v) > 6 else None
+            vspan = via_layers_span(all_layers, l1, l2)
+        for lay in vspan:
+            via_anchors.setdefault((vnet, lay), []).append((vx, vy))
+    for v in new_route.get("vias", []) or []:
+        vnet = str(v.get("net") or "")
+        if not vnet:
+            continue
+        vx, vy = float(v["x"]), float(v["y"])
+        vspan = via_layers_span(all_layers, v.get("l1"), v.get("l2"))
+        for lay in vspan:
+            via_anchors.setdefault((vnet, lay), []).append((vx, vy))
+
+    via_anchor_tol = 0.02
+
+    def _preserves_vias(
+        cand_clean: list[list[float]],
+        attached_vias: list[tuple[float, float]],
+    ) -> bool:
+        if not attached_vias:
+            return True
+        if len(cand_clean) < 2:
+            return False
+        cand_ls = LineString([(p[0], p[1]) for p in cand_clean])
+        return all(cand_ls.distance(Point(vx, vy)) <= via_anchor_tol for vx, vy in attached_vias)
+
     def _is_clear(
         track: dict[str, Any],
         tid: str,
@@ -176,6 +329,15 @@ def padfix_route(
     ) -> tuple[bool, str]:
         if len(cand_pts) < 2:
             return False, "degenerate"
+        # Check the rounded result of every strategy, in either exit direction.
+        # Preserve pre-existing small steps, but never introduce another copy.
+        for a, b in _short_steps(cand_pts) - _short_steps(track["pts"]):
+            # The complete stroked step (not just its center) must fit in a
+            # same-layer pad to be invisible outside the pad copper.
+            step = LineString([a, b]).buffer(float(track["w"]) / 2, quad_segs=24)
+            if not any(p["net"] == track["net"] and track["layer"] in p["layers"]
+                       and not p["th"] and p["g"].covers(step) for p in pads):
+                return False, "new_short_segment"
         cand_g = LineString([(p[0], p[1]) for p in cand_pts]).buffer(
             float(track["w"]) / 2.0, quad_segs=12
         )
@@ -184,6 +346,38 @@ def padfix_route(
 
         t_net = str(track.get("net") or "")
         t_lay = str(track["layer"])
+        t_w = float(track["w"])
+        orig_pts = track["pts"]
+        cand_ls = LineString([(p[0], p[1]) for p in cand_pts])
+        orig_segs_set = {
+            tuple(sorted(((round(float(a[0]), 4), round(float(a[1]), 4)),
+                          (round(float(b[0]), 4), round(float(b[1]), 4)))))
+            for a, b in zip(orig_pts, orig_pts[1:])
+        }
+        new_seg_geoms = [
+            LineString([(float(a[0]), float(a[1])), (float(b[0]), float(b[1]))])
+            for a, b in zip(cand_pts, cand_pts[1:])
+            if tuple(sorted(((round(float(a[0]), 4), round(float(a[1]), 4)),
+                             (round(float(b[0]), 4), round(float(b[1]), 4))))) not in orig_segs_set
+        ]
+        if new_seg_geoms:
+            for p in pads:
+                if p["net"] != t_net or t_lay not in p["layers"] or p.get("th"):
+                    continue
+                check_buf = p["g"].buffer(0.05 + t_w * 0.5)
+                if not any(check_buf.intersects(sg) for sg in new_seg_geoms):
+                    continue
+                if not cand_ls.intersects(check_buf):
+                    continue
+                cand_notches = _pad_acute_notches(cand_pts, t_w, p)
+                if cand_notches:
+                    orig_notches = _pad_acute_notches(orig_pts, t_w, p)
+                    for nx, ny, nang in cand_notches:
+                        if not any(
+                            math.hypot(nx - ox, ny - oy) <= 0.15 and nang >= oang - 2.0
+                            for ox, oy, oang in orig_notches
+                        ):
+                            return False, "new_pad_acute_notch"
 
         if static_tree is not None:
             for j in static_tree.query(cand_g.buffer(min_clearance_mm + 0.05)):
@@ -273,15 +467,29 @@ def padfix_route(
                 and math.dist(q, F) > 1e-3
                 for q in ends.get((t_net, t_lay), [])
             )
+            layer_vias = via_anchors.get((t_net, t_lay), [])
+            orig_ls = LineString(P)
+            attached_vias = [q for q in layer_vias if orig_ls.distance(Point(q)) <= via_anchor_tol]
+            via_on_exit = any(
+                seg_ef.distance(Point(q)) <= via_anchor_tol
+                and math.dist(q, E) > 1e-3
+                and math.dist(q, F) > 1e-3
+                for q in layer_vias
+            )
+            via_at_f = any(math.dist(q, F) <= via_anchor_tol for q in layer_vias)
             pad_tag = f"{pad['ref']}.{pad['pin']}"
-            if has_t:
+            if has_t or via_on_exit or via_at_f:
                 skipped.append(
                     {
                         "track_id": tid,
                         "net": t_net,
                         "layer": t_lay,
                         "pad": pad_tag,
-                        "reason": "t_junction_on_exit",
+                        "reason": (
+                            "via_on_exit"
+                            if via_on_exit
+                            else ("via_anchor_protected" if via_at_f else "t_junction_on_exit")
+                        ),
                     }
                 )
                 continue
@@ -307,12 +515,15 @@ def padfix_route(
                         if side:
                             cand = cand[::-1]
                         cand_clean = _clean_polyline(cand)
-                        ok, why = _is_clear(t, tid, cand_clean, orig_in_outline)
-                        if ok:
-                            accepted_q = cand_clean
-                            accepted_mode = "orthogonal_inside_pad"
+                        if not _preserves_vias(cand_clean, attached_vias):
+                            skip_reason = "via_anchor_protected"
                         else:
-                            skip_reason = why
+                            ok, why = _is_clear(t, tid, cand_clean, orig_in_outline)
+                            if ok:
+                                accepted_q = cand_clean
+                                accepted_mode = "orthogonal_inside_pad"
+                            else:
+                                skip_reason = why
 
                     # Case 1b: F is outside the pad with a forward turn -> shift diagonal outward.
                     if accepted_q is None and (a[0] * d[0] + a[1] * d[1]) > 0:
@@ -329,6 +540,9 @@ def padfix_route(
                                 if side:
                                     cand = cand[::-1]
                                 cand_clean = _clean_polyline(cand)
+                                if not _preserves_vias(cand_clean, attached_vias):
+                                    skip_reason = "via_anchor_protected"
+                                    continue
                                 ok, why = _is_clear(t, tid, cand_clean, orig_in_outline)
                                 if ok:
                                     accepted_q = cand_clean
@@ -384,6 +598,9 @@ def padfix_route(
                         cand_clean = _clean_polyline(cand)
                         if _has_acute_turn(cand_clean):
                             skip_reason = "acute_turn"
+                            continue
+                        if not _preserves_vias(cand_clean, attached_vias):
+                            skip_reason = "via_anchor_protected"
                             continue
                         ok, why = _is_clear(t, tid, cand_clean, orig_in_outline)
                         if ok:

@@ -187,8 +187,8 @@ def test_fab_check_cli_exit_codes(tmp_path: Path):
     board = _base_board()
     board["comps"] = {}
     board["vias"] = [
-        {"id": "v1", "net": "SIG1", "x": 0.0, "y": 0.0, "d": 0.40, "h": 0.30},
-        {"id": "v2", "net": "SIG2", "x": 0.42, "y": 0.0, "d": 0.40, "h": 0.30},
+        {"id": "v1", "net": "SIG1", "x": 0.0, "y": 0.0, "d": 0.45, "h": 0.30},
+        {"id": "v2", "net": "SIG2", "x": 0.42, "y": 0.0, "d": 0.45, "h": 0.30},
     ]
     bp = tmp_path / "board.json"
     op = tmp_path / "fab_report.json"

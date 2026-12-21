@@ -12,6 +12,7 @@ from typing import Any
 
 from shapely.affinity import rotate
 from shapely.geometry import LineString, Point, Polygon, box
+from shapely.strtree import STRtree
 
 DEFAULT_LAYERS: tuple[str, ...] = ("TOP", "BOT")
 
@@ -214,6 +215,29 @@ def pad_polygon(
     return poly_g
 
 
+def _usage_flags(obj: dict[str, Any]) -> dict[str, bool]:
+    """Carry explicit purpose metadata through board and scenario normalization."""
+    role = str(obj.get("purpose") or obj.get("role") or obj.get("kind") or "").lower()
+    flags = {}
+    if role in {"testpoint", "test_point", "test", "tp"} or any(
+        obj.get(key) is True for key in ("testpoint", "test_point", "is_testpoint", "is_test_point")
+    ):
+        flags["testpoint"] = True
+    if role in {"ep", "thermal", "thermal_via", "exposed_pad"} or any(
+        obj.get(key) is True for key in ("thermal", "thermal_via", "is_thermal", "exposed_pad", "is_ep")
+    ):
+        flags["thermal"] = True
+    return flags
+
+
+def via_span(via: dict[str, Any], layers: list[str]) -> list[str]:
+    first, last = via.get("l1", "TOP"), via.get("l2", "BOT")
+    if first not in layers or last not in layers:
+        return layers
+    lo, hi = sorted((layers.index(first), layers.index(last)))
+    return layers[lo:hi + 1]
+
+
 def effective_pad_geoms(
     board: dict[str, Any],
     placements: dict[str, Any] | None = None,
@@ -267,6 +291,7 @@ def effective_pad_geoms(
             pin = str(pad.get("pin", idx + 1))
             rec: dict[str, Any] = {
                 "ref": ref,
+                **_usage_flags(pad),
                 "pin": pin,
                 "id": f"{ref}.{pin}",
                 "net": str(pad.get("net") or ""),
@@ -367,6 +392,65 @@ def region_polygon(reg: dict[str, Any]) -> Polygon:
     return poly.buffer(0)
 
 
+def straight_chains(edges, stops):
+    """Yield deterministic, oriented, unbranched runs on one net and layer.
+
+    Each edge keeps its source ID and width. Never snap distinct short steps to
+    each other. A T in the middle of a span interrupts consecutive turns but
+    must not manufacture a short segment in the input.
+    """
+    incident = {}
+    tree = STRtree([e["ls"] for e in edges])
+    for i, edge in enumerate(edges):
+        for p in (edge["a"], edge["b"]):
+            incident.setdefault(p, []).append(i)
+    cuts = {p for p, ids in incident.items() if len(ids) != 2 or stops(p)}
+    interior = set()
+    for p, ids in incident.items():
+        point = Point(p)
+        for j in tree.query(point, predicate="dwithin", distance=1e-8):
+            if j not in ids:
+                cuts.add(p)
+                interior.add(int(j))
+
+    def walk(start, i):
+        p = start
+        chain = []
+        while i not in used:
+            used.add(i)
+            edge = edges[i]
+            q = edge["b"] if p == edge["a"] else edge["a"]
+            chain.append((p, q, edge["tid"], i in interior))
+            if q in cuts:
+                break
+            left, right = incident[q]
+            p, i = q, right if left == i else left
+        return chain
+
+    used = set()
+    for p in sorted(cuts):
+        for i in incident[p]:
+            if i not in used:
+                yield walk(p, i), False
+    for i, edge in enumerate(edges):
+        if i not in used:
+            yield walk(edge["a"], i), True
+
+
+def _append_native_segments(t, tid, net, tracks, arcs):
+    """Import segment-only records without inventing links across disconnected runs."""
+    base = dict(id=tid, net=net, layer=str(t["layer"]), w=float(t["w"]))
+    for sg in t.get("segs") or []:
+        if not sg:
+            continue
+        if sg[0] == "L" and len(sg) >= 5:
+            pts = [(float(sg[1]), float(sg[2])), (float(sg[3]), float(sg[4]))]
+            tracks.append(dict(base, pts=pts, segs=None, grp=str(t.get("grp", ""))))
+        elif sg[0] == "A" and len(sg) >= 6:
+            cx, cy, r, sa, ea = map(float, sg[1:6])
+            arcs.append(dict(base, cx=cx, cy=cy, r=r, sa=sa, ea=ea))
+
+
 def iter_merged_primitives(
     board: dict[str, Any],
     route: dict[str, Any] | None,
@@ -389,7 +473,10 @@ def iter_merged_primitives(
             net = str(t.get("net") or "")
             if net in replace_nets:
                 continue
-            pts = [(float(p[0]), float(p[1])) for p in t.get("pts", [])]
+            pts = [(float(p[0]), float(p[1])) for p in t.get("pts") or []]
+            if len(pts) < 2 and t.get("segs"):
+                _append_native_segments(t, str(t.get("id", f"bt{idx}")),
+                                        str(t.get("net") or ""), tracks, arcs)
             if len(pts) >= 2:
                 tracks.append(
                     {
@@ -467,6 +554,7 @@ def iter_merged_primitives(
                     "y": float(v["y"]),
                     "d": float(v.get("d", v.get("dia", 0.30))),
                     "h": float(v.get("h", v.get("hole", 0.15))),
+                    **_usage_flags(v),
                     "l1": str(v.get("l1", "TOP")),
                     "l2": str(v.get("l2", "BOT")),
                 }
@@ -524,7 +612,10 @@ def iter_merged_primitives(
     # Scenario route copper
     for idx, t in enumerate(rt.get("tracks", [])):
         if isinstance(t, dict):
-            pts = [(float(p[0]), float(p[1])) for p in t.get("pts", [])]
+            pts = [(float(p[0]), float(p[1])) for p in t.get("pts") or []]
+            if len(pts) < 2 and t.get("segs"):
+                _append_native_segments(t, str(t.get("id", f"t{idx}")),
+                                        str(t.get("net") or ""), tracks, arcs)
             if len(pts) >= 2:
                 tracks.append(
                     {
@@ -590,6 +681,7 @@ def iter_merged_primitives(
                     "y": float(v["y"]),
                     "d": float(v.get("d", v.get("dia", 0.30))),
                     "h": float(v.get("h", v.get("hole", 0.15))),
+                    **_usage_flags(v),
                     "l1": str(v.get("l1", "TOP")),
                     "l2": str(v.get("l2", "BOT")),
                 }
@@ -752,3 +844,44 @@ def collect_copper(
             )
 
     return objs
+
+
+def outline_overlap_metrics(
+    outer_poly: Polygon,
+    cand_poly: Polygon,
+    *,
+    iou_thresh: float = 0.98,
+    sym_diff_frac: float = 0.01,
+) -> tuple[bool, float, float]:
+    """Return ``(is_duplicate, iou, sym_diff_area)`` comparing a candidate cutout against ``outer_poly``."""
+    if outer_poly.is_empty or cand_poly.is_empty or outer_poly.area <= 1e-6:
+        return False, 0.0, 0.0
+    b1, b2 = outer_poly.bounds, cand_poly.bounds
+    if b1[2] < b2[0] or b2[2] < b1[0] or b1[3] < b2[1] or b2[3] < b1[1]:
+        return False, 0.0, outer_poly.area + cand_poly.area
+    # Quick area ratio reject when candidate is clearly a small interior cutout.
+    area_ratio = cand_poly.area / outer_poly.area
+    if area_ratio < min(iou_thresh, 1.0 - sym_diff_frac) * 0.9:
+        return False, 0.0, abs(outer_poly.area - cand_poly.area)
+    inter = float(outer_poly.intersection(cand_poly).area)
+    union = float(outer_poly.union(cand_poly).area)
+    if union <= 1e-6:
+        return False, 0.0, 0.0
+    iou = inter / union
+    sym_diff = float(outer_poly.symmetric_difference(cand_poly).area)
+    is_dup = (iou > iou_thresh) or ((sym_diff / outer_poly.area) < sym_diff_frac)
+    return is_dup, iou, sym_diff
+
+
+def is_duplicate_outline_polygon(
+    outer_poly: Polygon,
+    cand_poly: Polygon,
+    *,
+    iou_thresh: float = 0.98,
+    sym_diff_frac: float = 0.01,
+) -> bool:
+    """Return True when ``cand_poly`` geometrically duplicates ``outer_poly``."""
+    matched, _, _ = outline_overlap_metrics(
+        outer_poly, cand_poly, iou_thresh=iou_thresh, sym_diff_frac=sym_diff_frac
+    )
+    return matched

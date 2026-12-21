@@ -271,14 +271,55 @@ def copper(board, design):
     drop = (design or {}).get('drop_ad', {})               # 只拆 AD 原有的部分对象（按 board.json 下标）
     dt, da, dv = set(drop.get('tracks', [])), set(drop.get('arcs', [])), set(drop.get('vias', []))
     for i, t in enumerate(board.get('tracks', [])):
-        if t[1] not in skip and i not in dt:
+        if i in dt:
+            continue
+        if isinstance(t, dict):
+            net = str(t.get('net') or '')
+            if net in skip:
+                continue
+            lay = str(t.get('layer') or '')
+            w = float(t.get('w', 0.0))
+            segs_spec = t.get('segs')
+            added_from_segs = False
+            if segs_spec:
+                for sg in segs_spec:
+                    if not sg:
+                        continue
+                    if sg[0] == 'L' and len(sg) >= 5:
+                        segs.setdefault(net, []).append(
+                            (lay, (float(sg[1]), float(sg[2])), (float(sg[3]), float(sg[4])), w)
+                        )
+                        added_from_segs = True
+                    elif sg[0] == 'A' and len(sg) >= 6:
+                        cx, cy, rad, a0, a1 = (float(sg[k]) for k in range(1, 6))
+                        if max(abs(a0), abs(a1)) <= 2.0 * math.pi + 1e-3:
+                            sa_r, ea_r = (a0, a1) if a1 > a0 else (a1, a0)
+                            sa_d, ea_d = math.degrees(sa_r), math.degrees(ea_r)
+                        else:
+                            sa_d, ea_d = a0, a1
+                        for n_a, l_a, p0, p1, w_a in _arc_segments((lay, net, cx, cy, rad, sa_d, ea_d, w)):
+                            segs.setdefault(n_a, []).append((l_a, p0, p1, w_a))
+                        added_from_segs = True
+            if not added_from_segs:
+                for a, b in zip(t.get('pts', []), t.get('pts', [])[1:]):
+                    segs.setdefault(net, []).append((lay, tuple(a), tuple(b), w))
+        elif t[1] not in skip:
             segs.setdefault(t[1], []).append((t[0], (t[2], t[3]), (t[4], t[5]), t[6]))
     for i, a in enumerate(board.get('arcs', [])):
-        if a[1] not in skip and i not in da:
+        if i in da:
+            continue
+        net_key = str(a.get('net') or '') if isinstance(a, dict) else a[1]
+        if net_key not in skip:
             for net, lay, p0, p1, w in _arc_segments(a):
                 segs.setdefault(net, []).append((lay, p0, p1, w))
     for i, v in enumerate(board.get('vias', [])):
-        if v[4] not in skip and i not in dv:
+        if i in dv:
+            continue
+        if isinstance(v, dict):
+            net = str(v.get('net') or '')
+            if net not in skip:
+                vias.setdefault(net, []).append((float(v['x']), float(v['y']), float(v['d'])))
+        elif v[4] not in skip:
             vias.setdefault(v[4], []).append((v[0], v[1], v[2]))
     for t in (design or {}).get('tracks', []):
         for a, b in zip(t['pts'], t['pts'][1:]):

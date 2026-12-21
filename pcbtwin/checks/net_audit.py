@@ -12,6 +12,8 @@ Detects autorouter and hand-routing craftsmanship defects across all nets in a
 - ``ASYMMETRIC_DUAL_VIA``: dual transition vias hanging off one side or partially unconnected
 - ``NON_ORTHO_TEE``: 3-way open-copper signal fork without a collinear straight trunk
 - ``PAD_ACUTE_NOTCH``: oblique track entering a rectangular SMD pad edge forming an exposed <75 deg concave copper acid-trap wedge
+- ``DUPLICATE_SEGMENT``: excess centerline overlap per net and layer.
+- ``DEAD_END_VIA``: non-ground annulus connected on fewer than two layers.
 - Plus secondary checks: ``BAD_CORNER`` (non-diagonal >50 deg bend, intra-polyline or cross-track), ``TINY_SEG``, ``END_HOOK``
 """
 from __future__ import annotations
@@ -32,6 +34,8 @@ from pcbtwin.checks._geom import (
     POWER_OR_GND_NET_RE,
     arc_polyline,
     board_layers,
+    straight_chains,
+    via_span,
     effective_pad_geoms,
     is_power_or_gnd_net,
     iter_merged_primitives,
@@ -217,6 +221,78 @@ _EP_PIN_NAMES = {"0", "EP", "PAD", "TAB", "THERMAL", "GND_EP", "SLUG", "SHIELD"}
 _SHIELD_PIN_NAMES = {"0", "SH", "SHIELD", "MP", "MT", "MH"}
 
 
+def _overlapping_lines(edges):
+    """Return each excess length once per copy, including partial retraces."""
+    lines = [e["ls"] for e in edges]
+    tree = STRtree(lines)
+    for i, line in enumerate(lines):
+        overlaps = []
+        ids = {edges[i]["tid"]}
+        for j in tree.query(line):
+            if j >= i:
+                continue
+            shared = line.intersection(lines[j])
+            if shared.length > 1e-9:
+                ids.add(edges[j]["tid"])
+                overlaps.append(shared)
+        if overlaps:
+            merged = unary_union(overlaps)
+            for piece in getattr(merged, "geoms", [merged]):
+                if piece.length > 1e-9:
+                    yield sorted(ids), piece
+
+
+def _via_contacts(vias, pads, edges_by_layer, arcs, regions, layers, comps):
+    """Measure copper on the plated annulus. A drill or an antipad is empty."""
+    copper = collections.defaultdict(list)
+    for pad in pads:
+        g = pad["g"]
+        if pad["hole"] > 0:
+            g = g.difference(Point(pad["c"]).buffer(pad["hole"] / 2, quad_segs=32))
+        for layer in pad["layers"]:
+            copper[layer].append(g)
+    for layer, edges in edges_by_layer.items():
+        for e in edges:
+            copper[layer].append(e["ls"].buffer(e["w"] / 2, quad_segs=24))
+    for arc in arcs:
+        pts = arc_polyline(arc["cx"], arc["cy"], arc["r"], arc["sa"], arc["ea"], steps_per_90=48)
+        copper[arc["layer"]].append(LineString(pts).buffer(arc["w"] / 2, quad_segs=24))
+    for region in regions:
+        copper[region["layer"]].append(region["g"])
+    trees = {layer: STRtree(items) for layer, items in copper.items()}
+
+    for via in vias:
+        pt = Point(via["x"], via["y"])
+        annulus = pt.buffer(via["d"] / 2, quad_segs=48).difference(
+            pt.buffer(via["h"] / 2, quad_segs=48)
+        )
+        span = via_span(via, layers)
+        contacts = [
+            layer for layer in span if layer in trees and any(
+                annulus.intersection(copper[layer][j]).area > 1e-10
+                for j in trees[layer].query(annulus)
+            )
+        ]
+        exemption = "testpoint" if via.get("testpoint") else None
+        if via.get("thermal"):
+            exemption = "declared thermal via"
+        for pad in pads:
+            if not pad["layers"].intersection(span) or not pad["g"].covers(pt):
+                continue
+            pin = pad["pin"].upper()
+            pkg = str(comps.get(pad["ref"], {}).get("pkg") or "")
+            if pad.get("testpoint") or pin.startswith("TP") or re.search(r"TEST[-_ ]?POINT", pkg, re.I):
+                exemption = "testpoint"
+            pin_count = _IC_PIN_COUNT_RE.search(pkg)
+            numbered_ep = (_EP_PKG_RE.search(pkg) and pin_count and pin.isdigit()
+                           and int(pin) > int(pin_count[1]))
+            if pad.get("thermal") or pin in {"EP", "THERMAL", "GND_EP", "SLUG"} or numbered_ep or (
+                pin == "0" and _THERMAL_IC_RE.search(pkg) and min(pad["w"], pad["h"]) >= 1.2
+            ):
+                exemption = "thermal pad"
+        yield via, contacts, exemption
+
+
 def scan_craft_defects(
     board: dict[str, Any],
     route: dict[str, Any] | None,
@@ -250,7 +326,11 @@ def scan_craft_defects(
     dict
         ``{"summary": {kind: count}, "findings": [...], "total": int}``.
     """
-    skip = {"GND"} if skip_nets is None else set(skip_nets)
+    skip = (
+        {"GND"}
+        if skip_nets is None
+        else {str(s).strip() for s in skip_nets if str(s).strip()}
+    )
     pofv_set = set(pofv_pads or ())
     comps_meta = board.get("comps") or {}
     layers_all = board_layers(board)
@@ -262,7 +342,14 @@ def scan_craft_defects(
     net_pads: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     net_regions: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
 
+    net_arcs: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for arc in _arcs:
+        net_arcs[arc["net"]].append(arc)
     for t in tracks:
+        for sg in t.get("segs") or ():
+            if sg and sg[0] == "A" and len(sg) >= 6:
+                cx, cy, r, sa, ea = map(float, sg[1:6])
+                net_arcs[t["net"]].append(dict(layer=t["layer"], w=t["w"], cx=cx, cy=cy, r=r, sa=sa, ea=ea))
         if t["net"] and t["net"] not in skip:
             net_tracks[t["net"]].append(t)
     for v in vias:
@@ -284,6 +371,10 @@ def scan_craft_defects(
     )
 
     findings: list[dict[str, Any]] = []
+
+    via_contacts = []
+    pending_pad_contacts = []
+    overlap_mm = 0.0
 
     def add_finding(
         net: str,
@@ -310,6 +401,8 @@ def scan_craft_defects(
     def _on_via_or_pad(net: str, layer: str, xy: tuple[float, float]) -> tuple[str, str] | None:
         pt = Point(xy)
         for v in net_vias[net]:
+            if layer not in via_span(v, layers_all):
+                continue
             if math.hypot(v["x"] - xy[0], v["y"] - xy[1]) < max(0.16, v["d"] / 2.0 + 0.02):
                 return ("via", v["id"])
         for p in net_pads[net]:
@@ -348,47 +441,95 @@ def scan_craft_defects(
         for rg in net_regions[net]:
             reg_by_layer[rg["layer"]].append(rg)
 
-        # ---- 1. Intra-polyline craftsmanship checks ----
+        # Normalize both grouped polylines and compact straight primitives.
+        # All shape checks below use the same topology, independent of source ID.
         for t in net_tracks[net]:
             layer = t["layer"]
             tid = t["id"]
-            w = t["w"]
-            raw_segs = _track_straight_segments(t)
-            segs: list[tuple[tuple[float, float], float, tuple[float, float], tuple[float, float]]] = []
-            for a, b in raw_segs:
+            for a, b in _track_straight_segments(t):
+                a, b = sorted((a, b))
                 u, length = _vec(a, b)
-                if length <= 1e-3:
-                    add_finding(
-                        net,
-                        layer,
-                        "DEGENERATE_SEG",
-                        "HIGH",
-                        ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0),
-                        [tid],
-                        f"degenerate micro/zero-length segment {length:.6f}mm <= 0.0010mm",
-                    )
-                    continue
-                segs.append((u, length, a, b))
-                by_layer[layer].append(
-                    {
-                        "a": a,
-                        "b": b,
-                        "u": u,
-                        "len": length,
-                        "tid": tid,
-                        "w": w,
-                        "ls": LineString([a, b]),
-                    }
-                )
+                if length <= 1e-3 + 1e-12:
+                    add_finding(net, layer, "DEGENERATE_SEG", "HIGH",
+                                ((a[0]+b[0])/2, (a[1]+b[1])/2), [tid],
+                                f"degenerate micro/zero-length segment {length:.6f}mm <= 0.0010mm")
+                edge = {"a": a, "b": b, "u": u, "len": length, "tid": tid,
+                        "w": t["w"], "ls": LineString([a, b])}
+                by_layer[layer].append(edge)
+                if 1e-3 + 1e-12 < length < 0.08 - 1e-10 and not _inside_smd_pad(net, layer, edge["ls"]):
+                    add_finding(net, layer, "TINY_SEG", "MED",
+                                ((a[0]+b[0])/2, (a[1]+b[1])/2), [tid],
+                                f"micro segment {length:.6f}mm")
 
-            # Only run consecutive-turn polyline checks when track has no arc seg breaks
-            has_arcs = bool(t.get("segs") and any(sg and sg[0] == "A" for sg in t["segs"]))
-            if not has_arcs and len(segs) >= 2:
+        if net_vias[net] and net.strip().upper() != "GND":
+            for via, contacts, exempt in _via_contacts(
+                net_vias[net], net_pads[net], by_layer, net_arcs[net],
+                net_regions[net], layers_all, comps_meta
+            ):
+                row = dict(net=net, id=via["id"], x=via["x"], y=via["y"],
+                           connected_layers=contacts, layer_count=len(contacts), exemption=exempt)
+                via_contacts.append(row)
+                if len(contacts) < 2 and not exempt:
+                    add_finding(net, contacts[0] if contacts else "NONE", "DEAD_END_VIA",
+                                "MEDIUM" if contacts else "HIGH", (via["x"], via["y"]), [via["id"]],
+                                f"connected layers: {', '.join(contacts) or 'none'}")
+                    findings[-1].update(row)
+                    # On a pad-only placement there are no routed paths yet. Report
+                    # single-pad contacts separately from the historic VIP count.
+                    if contacts and not (tracks or _arcs or regions):
+                        pending_pad_contacts.append(findings.pop())
+
+        inspected = collections.defaultdict(set)
+        for layer in sorted(by_layer):
+            edges = by_layer[layer]
+            edges.sort(key=lambda e: (e["a"], e["b"], e["w"], e["tid"]))
+            for ids, piece in _overlapping_lines(edges):
+                mid = piece.interpolate(0.5, normalized=True)
+                add_finding(net, layer, "DUPLICATE_SEGMENT", "MEDIUM", (mid.x, mid.y), ids,
+                            f"repeated centerline {piece.length:.6f}mm")
+                findings[-1].update(start=list(piece.coords[0]), end=list(piece.coords[-1]),
+                                    overlap_mm=round(piece.length, 9))
+                overlap_mm += piece.length
+            # Degenerate pieces must never become turn vectors.
+            edges[:] = [e for e in edges if e["len"] > 1e-3 + 1e-12]
+            stops = [p["g"] for p in net_pads[net] if layer in p["layers"]]
+            stops.extend(Point(v["x"], v["y"]) for v in net_vias[net] if layer in via_span(v, layers_all))
+            for arc in net_arcs[net]:
+                if arc["layer"] == layer:
+                    stops.append(LineString(arc_polyline(
+                        arc["cx"], arc["cy"], arc["r"], arc["sa"], arc["ea"], steps_per_90=48
+                    )))
+            stop_tree = STRtree(stops)
+
+            def at_stop(p):
+                return len(stop_tree.query(Point(p), predicate="dwithin", distance=1e-4)) > 0
+
+            # Exact copies are one physical edge. Keep all originals for the
+            # overlap report, width checks, contacts and merged-copper checks.
+            unique = {(e["a"], e["b"]): e for e in edges}
+            for chain, closed in straight_chains(list(unique.values()), at_stop):
+                if len(chain) < 2:
+                    continue
+                # Repeat two edges to inspect the seam of a cycle once.
+                run = chain + chain[:2] if closed else chain
+                segs = [(*_vec(a, b), a, b) for a, b, _, _ in run]
+
+                def source_ids(start, size):
+                    return sorted({edge[2] for edge in run[start:start + size]})
+
                 turns: list[tuple[int, float]] = []
                 for i in range(len(segs) - 1):
                     td = _turn_deg(segs[i][0], segs[i + 1][0])
                     turns.append((i, td))
+                    if i >= len(chain):
+                        continue
+                    vertex = segs[i][3]
+                    inspected[layer].add(vertex)
                     abs_td = abs(td)
+                    if abs_td <= 100 and any(
+                        reg["g"].distance(Point(vertex)) <= 0.02 for reg in reg_by_layer[layer]
+                    ):
+                        continue
                     if abs_td > 100.0:
                         # Interior angle < 80 deg: acute hairpin acid trap
                         add_finding(
@@ -397,7 +538,7 @@ def scan_craft_defects(
                             "ACUTE_JUNCTION",
                             "HIGH",
                             segs[i][3],
-                            [tid],
+                            source_ids(i, 2),
                             f"acute intra-track bend {td:.1f}deg (interior {180.0 - abs_td:.1f}deg)",
                         )
                     elif abs_td > 50.0:
@@ -408,7 +549,7 @@ def scan_craft_defects(
                                 "V_SPIKE",
                                 "HIGH",
                                 segs[i][3],
-                                [tid],
+                                source_ids(i, 2),
                                 f"sharp diagonal V-spike bend {td:.1f}deg",
                             )
                         elif not _bend_inside_smd_pad(net, layer, segs[i], segs[i + 1]):
@@ -418,14 +559,14 @@ def scan_craft_defects(
                                 "BAD_CORNER",
                                 "HIGH",
                                 segs[i][3],
-                                [tid],
+                                source_ids(i, 2),
                                 f"bend {td:.1f}deg > 50deg",
                             )
 
                 for k in range(len(turns) - 1):
                     i1, a1 = turns[k]
                     i2, a2 = turns[k + 1]
-                    if i2 == i1 + 1:
+                    if i2 == i1 + 1 and not run[i2][3]:
                         bl = segs[i2][1]
                         mid_xy = (
                             (segs[i2][2][0] + segs[i2][3][0]) / 2.0,
@@ -439,7 +580,7 @@ def scan_craft_defects(
                                     "V_SPIKE",
                                     "MED",
                                     mid_xy,
-                                    [tid],
+                                    source_ids(i1, 3),
                                     f"chamfered V/U-spike bridge={bl:.3f}mm (turns {a1:.0f},{a2:.0f})",
                                 )
                             elif bl < short_seg_mm:
@@ -449,7 +590,7 @@ def scan_craft_defects(
                                     "FALSE_90_CAP",
                                     "HIGH",
                                     mid_xy,
-                                    [tid],
+                                    source_ids(i1, 3),
                                     f"false 90-deg cap bridge={bl:.3f}mm < {short_seg_mm:.3f}mm",
                                 )
                         elif a1 * a2 < 0 and abs(a1) > 20.0 and abs(a2) > 20.0 and bl < kink_lim:
@@ -459,45 +600,31 @@ def scan_craft_defects(
                                 "Z_KINK",
                                 "MED",
                                 mid_xy,
-                                [tid],
+                                source_ids(i1, 3),
                                 f"short Z-kink bridge={bl:.3f}mm (turns {a1:.0f},{a2:.0f})",
                             )
 
-                if len(turns) >= 2:
-                    if segs[0][1] < 0.8 and turns[0][1] * turns[1][1] > 0 and segs[1][1] < 0.4:
+                if not closed and len(turns) >= 2:
+                    if segs[0][1] < 0.8 and turns[0][1] * turns[1][1] > 0 and segs[1][1] < 0.4 and not run[1][3]:
                         add_finding(
                             net,
                             layer,
                             "END_HOOK",
                             "LOW",
                             segs[0][3],
-                            [tid],
+                            source_ids(0, 3),
                             f"start hook seg0={segs[0][1]:.2f}mm seg1={segs[1][1]:.2f}mm",
                         )
-                    if segs[-1][1] < 0.8 and turns[-1][1] * turns[-2][1] > 0 and segs[-2][1] < 0.4:
+                    if segs[-1][1] < 0.8 and turns[-1][1] * turns[-2][1] > 0 and segs[-2][1] < 0.4 and not run[-2][3]:
                         add_finding(
                             net,
                             layer,
                             "END_HOOK",
                             "LOW",
                             segs[-1][2],
-                            [tid],
+                            source_ids(len(run) - 3, 3),
                             f"end hook seg-2={segs[-2][1]:.2f}mm seg-1={segs[-1][1]:.2f}mm",
                         )
-
-            for _u, length, a, b in segs:
-                if 0.015 < length < 0.08:
-                    if _inside_smd_pad(net, layer, LineString([a, b])):
-                        continue
-                    add_finding(
-                        net,
-                        layer,
-                        "TINY_SEG",
-                        "MED",
-                        ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0),
-                        [tid],
-                        f"micro segment {length:.4f}mm",
-                    )
 
         # ---- 2. Inter-segment junctions (ACUTE_JUNCTION + WIDTH_BULGE) ----
         for layer, slist in by_layer.items():
@@ -615,7 +742,7 @@ def scan_craft_defects(
                                 )
                 elif len(uniq_dirs) == 2:
                     tids = sorted({d[2] for d in dirs})
-                    if len(tids) >= 2:
+                    if jp not in inspected[layer] and len(dirs) >= 2:
                         ang = _ang_between(
                             (uniq_dirs[0][0], uniq_dirs[0][1]),
                             (uniq_dirs[1][0], uniq_dirs[1][1]),
@@ -751,6 +878,8 @@ def scan_craft_defects(
                     if clip_env.intersects(rg["g"]):
                         cu_parts.append(rg["g"])
                 for v in net_vias[net]:
+                    if layer not in via_span(v, layers_all):
+                        continue
                     vpt_loc = Point(v["x"], v["y"])
                     if clip_env.intersects(vpt_loc):
                         cu_parts.append(vpt_loc.buffer(max(v["d"], 1e-4) * 0.5, quad_segs=12))
@@ -1061,6 +1190,14 @@ def scan_craft_defects(
     defect_summary = dict(sorted(collections.Counter(f["kind"] for f in defect_findings).items()))
     return {
         "summary": summary,
+        "skip_nets": sorted(skip),
+        "gnd_included": "GND" not in {n.upper() for n in skip},
+        "duplicate_overlap_mm": round(overlap_mm, 9),
+        "via_contacts": via_contacts,
+        "unrouted_pad_findings": pending_pad_contacts,
+        "dead_end_via_count": sum(
+            row["layer_count"] < 2 and not row["exemption"] for row in via_contacts
+        ),
         "defect_summary": defect_summary,
         "findings": findings,
         "total": len(findings),
@@ -1292,7 +1429,11 @@ def render_net_montage(
         skip = set(skip_nets or set())
         target_nets = [n for n in nets if n and n not in skip]
     else:
-        skip = {"GND"} if skip_nets is None else set(skip_nets)
+        skip = (
+        {"GND"}
+        if skip_nets is None
+        else {str(s).strip() for s in skip_nets if str(s).strip()}
+    )
         candidates = (
             {n for n, ps in net_pads.items() if len(ps) >= 2}
             | set(net_tracks.keys())
@@ -1968,7 +2109,11 @@ def scan_detour_audit(
     Run after convergence and before ``padfix -> arcify -> finalize`` or cloud/EDA sync
     to identify nets that benefit from shortest-path shortening, channel straightening, and 1-neighbor swaps.
     """
-    skip = {"GND"} if skip_nets is None else set(skip_nets)
+    skip = (
+        {"GND"}
+        if skip_nets is None
+        else {str(s).strip() for s in skip_nets if str(s).strip()}
+    )
     ordered_layers = board_layers(board)
     comp_pkgs = {
         str(ref): str(comp.get("pkg") or "")

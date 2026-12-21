@@ -25,10 +25,11 @@ import math
 import re
 from typing import Any
 
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString, Point, Polygon
 from shapely.strtree import STRtree
 
 from pcbtwin.checks._geom import (
+    _transform_pad_poly,
     arc_polyline,
     board_layers,
     effective_pad_geoms,
@@ -309,8 +310,9 @@ class _NetCopperGraph:
                     self._add_edge(v_nodes[k], v_nodes[k + 1], 0.0)
 
         # 6. Anchor pads to their copper geometry without bypassing entry stubs.
-        # Only bridge off-center touching nodes with zero weight when no copper
-        # node already lands at the pad center within ``snap_tol``.
+        # Ensure copper nodes inside ``snap_tol`` of the pad center that did not
+        # merge under ``node_snap_tol`` are explicitly bridged to ``center_node``
+        # rather than leaving an orphaned pad-center node.
         existing_node_count = len(self.nodes)
         for p in pads:
             p_nodes: list[int] = []
@@ -319,15 +321,25 @@ class _NetCopperGraph:
             for lay in p["layers"]:
                 if lay not in ordered_layers:
                     continue
-                hit_center = False
-                for idx in range(existing_node_count):
-                    nlay, nx, ny = self.nodes[idx]
-                    if nlay == lay and math.hypot(nx - px, ny - py) <= snap_tol:
-                        hit_center = True
-                        break
                 center_node = self._get_or_add_node(lay, px, py)
                 p_nodes.append(center_node)
-                if not hit_center:
+                center_merged = center_node < existing_node_count
+                center_hits: list[tuple[float, int]] = []
+                for idx in range(existing_node_count):
+                    if idx == center_node:
+                        continue
+                    nlay, nx, ny = self.nodes[idx]
+                    if nlay == lay:
+                        d_c = math.hypot(nx - px, ny - py)
+                        if d_c <= snap_tol:
+                            center_hits.append((d_c, idx))
+                if center_hits:
+                    for d_c, idx in center_hits:
+                        # When center_node already merged with a copper node at the
+                        # pad center, preserve true stub distance d_c so explicit
+                        # short entry stubs are never bypassed with a 0.0 shortcut.
+                        self._add_edge(center_node, idx, d_c if center_merged else 0.0)
+                elif not center_merged:
                     for idx in range(existing_node_count):
                         nlay, nx, ny = self.nodes[idx]
                         if nlay != lay or idx == center_node:
@@ -457,6 +469,7 @@ def _sample_coupling_gaps(
     *,
     pads_p: list[dict[str, Any]] | None = None,
     pads_n: list[dict[str, Any]] | None = None,
+    all_pads: list[dict[str, Any]] | None = None,
     max_gap_mm: float = 0.80,
     sample_step_mm: float = 0.20,
     coupling_window_mm: float = 2.5,
@@ -468,11 +481,21 @@ def _sample_coupling_gaps(
     min_gap_info: dict[str, Any] | None = None
 
     # Build mandatory breakout exclusion zones around discrete/wide-pitched endpoint pads
-    # whose immutable pad-to-pad separation already exceeds ``max_gap_mm`` (e.g. 0603 AC-coupling
-    # caps, termination resistors, or non-adjacent RJ45 pins). Mid-trunk decoupling bulges remain
-    # 100% unmasked. Each zone is `(x0, y0, x1, y1, r)` (capsule for same-component pairs, circle
-    # when x0==x1 and y0==y1 for cross-component endpoints).
-    breakout_masks: dict[str, list[tuple[float, float, float, float, float]]] = collections.defaultdict(list)
+    # whose immutable pad-to-pad separation already exceeds ``max_gap_mm`` (e.g. wide-pitch
+    # TH connectors, multi-row headers, or adjacent discrete AC-coupling caps). Using an
+    # oriented fan-in corridor bounded to ``along in [-r_along, d + r_along]`` prevents
+    # masking off-axis mid-trunk or trombone decoupling excursions outside the pin span.
+    pads_by_ref: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    if all_pads:
+        for ap in all_pads:
+            ap_ref = ap.get("ref")
+            if ap_ref:
+                pads_by_ref[str(ap_ref)].append(ap)
+
+    # Entries are ``(x0, y0, x1, y1, r_perp_pos, r_perp_neg, r_along, mode)``
+    breakout_masks: dict[str, list[tuple[float, float, float, float, float, float, float, str]]] = (
+        collections.defaultdict(list)
+    )
     if pads_p and pads_n:
         for src_pads, opp_pads in ((pads_p, pads_n), (pads_n, pads_p)):
             for sp in src_pads:
@@ -485,7 +508,11 @@ def _sample_coupling_gaps(
                     opp_on_lay = [op for op in opp_pads if lay in (op.get("layers") or ())]
                     if not opp_on_lay:
                         continue
-                    d_min = min(math.hypot(sx - op["c"][0], sy - op["c"][1]) for op in opp_on_lay)
+                    nearest_opp = min(
+                        opp_on_lay,
+                        key=lambda op: math.hypot(sx - op["c"][0], sy - op["c"][1]),
+                    )
+                    d_min = math.hypot(sx - nearest_opp["c"][0], sy - nearest_opp["c"][1])
                     if d_min <= max_gap_mm + 0.15:
                         continue
                     same_ref_opp = (
@@ -497,26 +524,97 @@ def _sample_coupling_gaps(
                             key=lambda op: math.hypot(sx - op["c"][0], sy - op["c"][1]),
                         )
                         d_same = math.hypot(sx - nearest_same["c"][0], sy - nearest_same["c"][1])
-                        if d_same <= d_min + 1e-6:
+                        if d_same <= d_min + 1e-6 and d_same > 1e-6:
                             ox, oy = nearest_same["c"]
-                            r_cap = min(0.85 * d_same, d_same + 0.3)
-                            breakout_masks[lay].append((sx, sy, ox, oy, r_cap))
+                            ux = (ox - sx) / d_same
+                            uy = (oy - sy) / d_same
+                            pad_half = 0.5 * max(
+                                float(sp.get("w", 0.0)),
+                                float(sp.get("h", 0.0)),
+                                float(nearest_same.get("w", 0.0)),
+                                float(nearest_same.get("h", 0.0)),
+                            )
+                            # Straight entry + 45-degree fan-in allowance between connector pins.
+                            base_perp = min(4.2, max(0.85 * d_same, 0.5 * d_same + pad_half + 0.80))
+                            row_depth_pos = 0.0
+                            row_depth_neg = 0.0
+                            if s_ref:
+                                for sib in pads_by_ref.get(str(s_ref), ()):
+                                    if sib is sp or sib is nearest_same:
+                                        continue
+                                    if lay not in (sib.get("layers") or ()):
+                                        continue
+                                    dx_s = sib["c"][0] - sx
+                                    dy_s = sib["c"][1] - sy
+                                    along_s = dx_s * ux + dy_s * uy
+                                    if 0.0 <= along_s <= d_same:
+                                        perp_s = dx_s * (-uy) + dy_s * ux
+                                        if 0.35 <= abs(perp_s) <= 2.5:
+                                            sib_half = 0.5 * max(
+                                                float(sib.get("w", 0.0)),
+                                                float(sib.get("h", 0.0)),
+                                            )
+                                            depth = abs(perp_s) + sib_half
+                                            if perp_s > 0.0:
+                                                row_depth_pos = max(row_depth_pos, depth)
+                                            else:
+                                                row_depth_neg = max(row_depth_neg, depth)
+                            r_perp_pos = min(
+                                4.2,
+                                max(base_perp, row_depth_pos + 0.5 * d_same)
+                                if row_depth_pos > 0.0
+                                else base_perp,
+                            )
+                            r_perp_neg = min(
+                                4.2,
+                                max(base_perp, row_depth_neg + 0.5 * d_same)
+                                if row_depth_neg > 0.0
+                                else base_perp,
+                            )
+                            breakout_masks[lay].append(
+                                (sx, sy, ox, oy, r_perp_pos, r_perp_neg, 0.10, "corridor")
+                            )
+                            r_end = pad_half + 0.15
+                            breakout_masks[lay].append(
+                                (sx, sy, sx, sy, r_end, r_end, 0.0, "circle")
+                            )
                             continue
-                    r_mask = min(2.0, max(0.8, 0.95 * d_min))
-                    breakout_masks[lay].append((sx, sy, sx, sy, r_mask))
-
-    def _pt_to_seg_dist(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
-        dx, dy = x1 - x0, y1 - y0
-        l2 = dx * dx + dy * dy
-        if l2 <= 1e-12:
-            return math.hypot(px - x0, py - y0)
-        t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / l2))
-        return math.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+                    if d_min <= 4.0 and d_min > 1e-6:
+                        ox, oy = nearest_opp["c"]
+                        r_perp = min(3.0, max(0.8, 0.95 * d_min))
+                        breakout_masks[lay].append(
+                            (sx, sy, ox, oy, r_perp, r_perp, 0.10, "corridor")
+                        )
+                        r_end = min(1.5, max(0.8, 0.95 * d_min))
+                        breakout_masks[lay].append(
+                            (sx, sy, sx, sy, r_end, r_end, 0.0, "circle")
+                        )
+                    else:
+                        r_mask = min(2.0, max(0.8, 0.95 * d_min))
+                        breakout_masks[lay].append(
+                            (sx, sy, sx, sy, r_mask, r_mask, 0.0, "circle")
+                        )
 
     def _in_breakout_mask(lay: str, x: float, y: float) -> bool:
-        for x0, y0, x1, y1, mr in breakout_masks.get(lay, ()):
-            if _pt_to_seg_dist(x, y, x0, y0, x1, y1) <= mr:
-                return True
+        for x0, y0, x1, y1, r_pos, r_neg, r_along, mode in breakout_masks.get(lay, ()):
+            if mode == "corridor":
+                dx, dy = x1 - x0, y1 - y0
+                seg_len = math.hypot(dx, dy)
+                if seg_len <= 1e-9:
+                    if math.hypot(x - x0, y - y0) <= max(r_pos, r_neg):
+                        return True
+                    continue
+                ux, uy = dx / seg_len, dy / seg_len
+                along = (x - x0) * ux + (y - y0) * uy
+                if along < -r_along or along > seg_len + r_along:
+                    continue
+                perp_signed = (x - x0) * (-uy) + (y - y0) * ux
+                lim = r_pos if perp_signed >= 0.0 else r_neg
+                if abs(perp_signed) <= lim:
+                    return True
+            else:
+                if math.hypot(x - x0, y - y0) <= max(r_pos, r_neg):
+                    return True
         return False
 
     def _scan_direction(
@@ -884,6 +982,43 @@ def check_diff_pairs(
             item["metrics"] = metrics
         findings.append(item)
 
+    # Audit every connector once, including power-only parts and unrelated nets.
+    # aoutline is already in board coordinates unless a placement overrides it.
+    for ref, comp in board.get("comps", {}).items():
+        outline = comp.get("aoutline") or []
+        if len(outline) < 3:
+            continue
+        pins = {str(p.get("pin", "")).upper(): p.get("net") for p in comp.get("pads", [])}
+        ab = ({"A6", "B6", "A7", "B7"} <= pins.keys()
+              and pins["A6"] and pins["A7"] and pins["A6"] != pins["A7"]
+              and pins["A6"] == pins["B6"] and pins["A7"] == pins["B7"])
+        if not (ab or _TYPEC_PKG_RE.search(comp_pkgs[str(ref)])):
+            continue
+        override = (placements or {}).get(ref)
+        if override:
+            outline = _transform_pad_poly(outline, comp, override)
+        shell = Polygon(outline)
+        if not shell.is_valid:
+            shell = shell.buffer(0)
+        if shell.is_empty:
+            continue
+        for via in vias:
+            net = via["net"]
+            if net.strip().upper() == "GND":
+                continue
+            center = Point(via["x"], via["y"])
+            if shell.distance(center) >= via["d"] / 2:
+                continue
+            ring = center.buffer(via["d"] / 2, quad_segs=48).difference(
+                center.buffer(via["h"] / 2, quad_segs=48)
+            )
+            if ring.intersection(shell).area <= 1e-10:
+                continue
+            _add_finding(str(ref), net, "", "TYPEC_VIA_IN_SHELL", "MEDIUM",
+                         f"{via['id']} ({net}) under {ref} shell projection",
+                         layer="MULTI", x=via["x"], y=via["y"])
+            findings[-1].update(net=net, via_id=via["id"], connector=ref, x=via["x"], y=via["y"])
+
     for net_p, net_n in selected_pairs:
         pair_label = f"{net_p}/{net_n}"
         pp = net_pads.get(net_p, [])
@@ -909,6 +1044,7 @@ def check_diff_pairs(
             segs_n,
             pads_p=pp,
             pads_n=pn,
+            all_pads=pads,
             max_gap_mm=max_gap_mm,
             sample_step_mm=sample_step_mm,
             coupling_window_mm=coupling_window_mm,

@@ -361,12 +361,191 @@ def _poly_area_abs(pts: list[tuple[float, float]]) -> float:
     return abs(acc) * 0.5
 
 
+def _decode_poly_open_closed_mm(
+    poly: list,
+    *,
+    closed_tol_mm: float = 0.005,
+) -> tuple[bool, list[tuple[float, float]]]:
+    """Decode an EasyEDA `POLY` path into mm vertices while reporting whether it is self-closed."""
+    if not isinstance(poly, list) or not poly:
+        return False, []
+    head = poly[0]
+    if head in ("R", "CIRCLE"):
+        pts_mil = decode_single_polygon(poly)
+        return len(pts_mil) >= 3, [(x * MIL, y * MIL) for x, y in pts_mil]
+    segs_mil = _decode_stroke_segments(poly)
+    if not segs_mil:
+        return False, []
+    pts_mm: list[tuple[float, float]] = [(segs_mil[0][0][0] * MIL, segs_mil[0][0][1] * MIL)]
+    for _, p2 in segs_mil:
+        pts_mm.append((p2[0] * MIL, p2[1] * MIL))
+    gap = math.hypot(pts_mm[0][0] - pts_mm[-1][0], pts_mm[0][1] - pts_mm[-1][1])
+    if len(pts_mm) >= 4 and gap <= closed_tol_mm:
+        return True, pts_mm[:-1]
+    return False, pts_mm
+
+
+def _stitch_segments_to_rings(
+    segs_mm: list[tuple[bool, tuple[float, float], tuple[float, float]]],
+    *,
+    tol_mm: float = 0.05,
+) -> list[tuple[bool, list[tuple[float, float]]]]:
+    """Chain open outline fragments into closed rings by endpoint proximity."""
+    if not segs_mm:
+        return []
+
+    nodes: list[tuple[float, float]] = []
+
+    def _node_id(pt: tuple[float, float]) -> int:
+        px, py = pt
+        best_i = -1
+        best_d = tol_mm
+        for idx, (nx, ny) in enumerate(nodes):
+            d = math.hypot(px - nx, py - ny)
+            if d <= best_d:
+                best_d = d
+                best_i = idx
+        if best_i >= 0:
+            return best_i
+        nodes.append((px, py))
+        return len(nodes) - 1
+
+    edges: list[tuple[int, int, bool]] = []
+    seen_undir: dict[tuple[int, int], int] = {}
+    for is_bo, p1, p2 in segs_mm:
+        u = _node_id(p1)
+        v = _node_id(p2)
+        if u == v:
+            continue
+        key = (u, v) if u < v else (v, u)
+        if key in seen_undir:
+            if is_bo and not edges[seen_undir[key]][2]:
+                ei = seen_undir[key]
+                edges[ei] = (edges[ei][0], edges[ei][1], True)
+            continue
+        seen_undir[key] = len(edges)
+        edges.append((u, v, is_bo))
+
+    if not edges:
+        return []
+
+    adj: dict[int, list[int]] = collections.defaultdict(list)
+    for ei, (u, v, _) in enumerate(edges):
+        adj[u].append(ei)
+        adj[v].append(ei)
+
+    def _other(ei: int, u: int) -> int:
+        a, b, _ = edges[ei]
+        return b if u == a else a
+
+    def _turn_score(prev_u: int, cur_u: int, nxt_v: int) -> float:
+        px, py = nodes[prev_u]
+        cx, cy = nodes[cur_u]
+        nx, ny = nodes[nxt_v]
+        dx1, dy1 = cx - px, cy - py
+        dx2, dy2 = nx - cx, ny - cy
+        a1 = math.atan2(dy1, dx1)
+        a2 = math.atan2(dy2, dx2)
+        # Prefer rightmost/smallest exterior turn to hug outer boundary consistently.
+        return (a1 - a2) % (2.0 * math.pi)
+
+    used_edges: set[int] = set()
+    rings: list[tuple[bool, list[tuple[float, float]]]] = []
+
+    for start_ei in range(len(edges)):
+        if start_ei in used_edges:
+            continue
+        u0, v0, _ = edges[start_ei]
+        path_nodes = [u0, v0]
+        path_edges = [start_ei]
+        used_edges.add(start_ei)
+        pos: dict[int, int] = {u0: 0, v0: 1}
+        closed = False
+
+        while True:
+            cur = path_nodes[-1]
+            cands = [ei for ei in adj[cur] if ei not in used_edges]
+            if not cands:
+                break
+            if len(cands) == 1:
+                pick_ei = cands[0]
+            else:
+                prev_u = path_nodes[-2]
+                pick_ei = min(cands, key=lambda ei: _turn_score(prev_u, cur, _other(ei, cur)))
+            nxt = _other(pick_ei, cur)
+            used_edges.add(pick_ei)
+            path_edges.append(pick_ei)
+            if nxt in pos:
+                cut = pos[nxt]
+                ring_nodes = path_nodes[cut:]
+                ring_edges = path_edges[cut:]
+                ring_pts = [nodes[nid] for nid in ring_nodes]
+                if len(ring_pts) >= 3 and _poly_area_abs(ring_pts) > 1e-4:
+                    ring_is_bo = any(edges[ei][2] for ei in ring_edges)
+                    rings.append((ring_is_bo, ring_pts))
+                closed = True
+                break
+            pos[nxt] = len(path_nodes)
+            path_nodes.append(nxt)
+
+        # Fallback: single open chain whose remaining gap sits within tol_mm.
+        if not closed and len(path_nodes) >= 3:
+            p_start, p_end = nodes[path_nodes[0]], nodes[path_nodes[-1]]
+            if math.hypot(p_start[0] - p_end[0], p_start[1] - p_end[1]) <= tol_mm:
+                ring_pts = [nodes[nid] for nid in path_nodes]
+                if _poly_area_abs(ring_pts) > 1e-4:
+                    ring_is_bo = any(edges[ei][2] for ei in path_edges)
+                    rings.append((ring_is_bo, ring_pts))
+
+    return rings
+
+
+def _dedupe_outline_and_cutouts(
+    outer: list[tuple[float, float]],
+    candidates: list[list[tuple[float, float]]],
+) -> list[list[tuple[float, float]]]:
+    """Filter out duplicate board-outline polygons and duplicate cutouts via Shapely overlap."""
+    from shapely.geometry import Polygon
+    from pcbtwin.checks._geom import is_duplicate_outline_polygon
+
+    def _to_poly(ring: list[tuple[float, float]]) -> Any:
+        try:
+            g = Polygon(ring)
+            if not g.is_valid:
+                g = g.buffer(0)
+            parts = _iter_polygons(g)
+            return max(parts, key=lambda p: p.area) if parts else None
+        except Exception:
+            return None
+
+    outer_g = _to_poly(outer)
+    if outer_g is None:
+        return [c for c in candidates if c is not outer and _poly_area_abs(c) > 1e-4]
+
+    kept: list[list[tuple[float, float]]] = []
+    kept_geoms: list[Any] = []
+    for cand in candidates:
+        if cand is outer or _poly_area_abs(cand) <= 1e-4:
+            continue
+        cg = _to_poly(cand)
+        if cg is None:
+            continue
+        if is_duplicate_outline_polygon(outer_g, cg):
+            continue
+        if any(is_duplicate_outline_polygon(kg, cg) for kg in kept_geoms):
+            continue
+        kept.append(cand)
+        kept_geoms.append(cg)
+    return kept
+
+
 def _extract_outline_and_cutouts(
     records: list[tuple[dict, dict]]
 ) -> tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]:
     """Extract board outline (mm) and interior milled slots/cutouts (mm) from layer 11."""
-    polys: list[tuple[bool, list[tuple[float, float]]]] = []
-    segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    closed_polys: list[tuple[bool, list[tuple[float, float]]]] = []
+    open_segs: list[tuple[bool, tuple[float, float], tuple[float, float]]] = []
+    fallback_pts: list[tuple[float, float]] = []
 
     for h, b in records:
         t = h.get("type")
@@ -374,37 +553,103 @@ def _extract_outline_and_cutouts(
         if lid != LAYER_OUTLINE:
             continue
         if t == "POLY" and b.get("path"):
-            pts_mil = decode_single_polygon(b["path"])
-            if len(pts_mil) >= 3:
-                pts_mm = [(x * MIL, y * MIL) for x, y in pts_mil]
-                is_bo = str(b.get("polyType", "")).upper() == "BOARD_OUTLINE"
-                polys.append((is_bo, pts_mm))
+            is_bo = str(b.get("polyType", "")).upper() == "BOARD_OUTLINE"
+            is_closed, pts_mm = _decode_poly_open_closed_mm(b["path"], closed_tol_mm=0.005)
+            if is_closed and len(pts_mm) >= 3 and _poly_area_abs(pts_mm) > 1e-4:
+                closed_polys.append((is_bo, pts_mm))
+            elif len(pts_mm) >= 2:
+                fallback_pts.extend(pts_mm)
+                for p1, p2 in zip(pts_mm, pts_mm[1:]):
+                    if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 1e-5:
+                        open_segs.append((is_bo, p1, p2))
         elif t == "LINE":
-            segs.append(((b["startX"] * MIL, b["startY"] * MIL), (b["endX"] * MIL, b["endY"] * MIL)))
+            p1 = (b["startX"] * MIL, b["startY"] * MIL)
+            p2 = (b["endX"] * MIL, b["endY"] * MIL)
+            fallback_pts.extend([p1, p2])
+            if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 1e-5:
+                open_segs.append((False, p1, p2))
         elif t == "ARC":
             spts = _sample_arc_points(b["startX"], b["startY"], b["endX"], b["endY"], b.get("angle", 0.0))
             prev = (b["startX"] * MIL, b["startY"] * MIL)
+            fallback_pts.append(prev)
             for px, py in spts:
                 cur = (px * MIL, py * MIL)
-                segs.append((prev, cur))
+                fallback_pts.append(cur)
+                if math.hypot(cur[0] - prev[0], cur[1] - prev[1]) > 1e-5:
+                    open_segs.append((False, prev, cur))
                 prev = cur
 
-    if polys:
-        # Largest BOARD_OUTLINE (or largest polygon on layer 11) is the outer board outline
-        bo_polys = [p for is_bo, p in polys if is_bo]
-        pool = bo_polys if bo_polys else [p for _, p in polys]
+    if open_segs:
+        closed_polys.extend(_stitch_segments_to_rings(open_segs, tol_mm=0.05))
+
+    if closed_polys:
+        bo_polys = [p for is_bo, p in closed_polys if is_bo]
+        pool = bo_polys if bo_polys else [p for _, p in closed_polys]
         outer = max(pool, key=_poly_area_abs)
-        cutouts = [p for _, p in polys if p is not outer and _poly_area_abs(p) > 1e-4]
+        raw_cutouts = [p for _, p in closed_polys if p is not outer and _poly_area_abs(p) > 1e-4]
+        cutouts = _dedupe_outline_and_cutouts(outer, raw_cutouts)
         return outer, cutouts
 
-    if segs:
-        # Stitch layer-11 segments into a bounding polygon if no POLY exists
-        all_pts = [p for seg in segs for p in seg]
-        xs = [p[0] for p in all_pts]
-        ys = [p[1] for p in all_pts]
+    if fallback_pts:
+        xs = [p[0] for p in fallback_pts]
+        ys = [p[1] for p in fallback_pts]
         return [(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))], []
 
     return [], []
+
+
+def _extract_keepouts(
+    pcb_records: list[tuple[dict, dict]],
+    cu_map: dict[int, str],
+    ox: float,
+    oy: float,
+) -> list[dict[str, Any]]:
+    """Extract EasyEDA Pro ``REGION(regionType='PROHIBIT')`` keepout polygons in board mm."""
+    keepouts: list[dict[str, Any]] = []
+    for h, b in pcb_records:
+        if h.get("type") != "REGION":
+            continue
+        if str(b.get("regionType", "")).upper() != "PROHIBIT":
+            continue
+        lid = int(b.get("layerId", 0) or 0)
+        if lid == LAYER_MULTI:
+            layer_name = "MULTI"
+        elif lid in cu_map:
+            layer_name = cu_map[lid]
+        else:
+            continue
+        raw_pt = b.get("prohibitType")
+        if isinstance(raw_pt, list):
+            p_types = [str(x).upper() for x in raw_pt if str(x).strip()]
+        elif isinstance(raw_pt, str) and raw_pt.strip():
+            p_types = [raw_pt.strip().upper()]
+        else:
+            p_types = []
+        base_id = str(h.get("id") or f"ko_{len(keepouts)}")
+        name = str(b.get("name") or "")
+        subs = _extract_subpaths(b.get("path"))
+        for s_idx, sub in enumerate(subs):
+            pts_mil = decode_single_polygon(sub)
+            if len(pts_mil) < 3:
+                continue
+            pts_mm = [[_r4(x * MIL - ox), _r4(y * MIL - oy)] for x, y in pts_mil]
+            if _poly_area_abs([(p[0], p[1]) for p in pts_mm]) <= 1e-5:
+                continue
+            xs = [p[0] for p in pts_mm]
+            ys = [p[1] for p in pts_mm]
+            keepouts.append(
+                {
+                    "id": base_id if len(subs) == 1 else f"{base_id}#{s_idx}",
+                    "layer": layer_name,
+                    "layer_id": lid,
+                    "kind": "PROHIBIT",
+                    "prohibit_types": p_types,
+                    "name": name,
+                    "poly": pts_mm,
+                    "bounds": [_r4(min(xs)), _r4(min(ys)), _r4(max(xs)), _r4(max(ys))],
+                }
+            )
+    return keepouts
 
 
 def _normalize_poly_ring(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -1052,6 +1297,8 @@ def build_from_records(
             if p["net"]:
                 nets.setdefault(p["net"], []).append([ref, p["pin"], i])
 
+    keepouts = _extract_keepouts(pcb_records, cu_map, ox, oy)
+
     stats = {
         "tracks_by_layer": dict(collections.Counter(t[0] for t in tracks)),
         "arcs_by_layer": dict(collections.Counter(a[0] for a in arcs)),
@@ -1059,6 +1306,7 @@ def build_from_records(
         "pours_decoded": pours_decoded,
         "thermal_spokes_decoded": thermal_spokes_decoded,
         "cutouts": len(cutouts_abs),
+        "keepouts": len(keepouts),
         "stray_pads": stray_pads,
         "missing_footprints": missing_fps,
     }
@@ -1087,6 +1335,8 @@ def build_from_records(
         "compregions": [],
         "stats": stats,
     }
+    if keepouts:
+        board_out["keepouts"] = keepouts
     parsed_stackup = parse_easyeda_pcb_records_stackup(pcb_records, source=board_out["source"])
     if parsed_stackup is not None:
         board_out["stackup"] = parsed_stackup

@@ -74,6 +74,7 @@ def _cmd_parse(args: argparse.Namespace) -> int:
                 "vias": len(out["vias"]),
                 "regions": len(out["regions"]),
                 "cutouts": len(out.get("cutouts", [])),
+                "keepouts": len(out.get("keepouts", [])),
                 "layers": out["layers"],
                 "origin_mil": out["origin_mil"],
                 "stray_pads": s.get("stray_pads", 0),
@@ -107,6 +108,7 @@ def _cmd_parse_easyeda(args: argparse.Namespace) -> int:
                 "vias": len(out["vias"]),
                 "regions": len(out["regions"]),
                 "cutouts": len(out.get("cutouts", [])),
+                "keepouts": len(out.get("keepouts", [])),
                 "layers": out["layers"],
                 "origin_mil": out["origin_mil"],
                 "pours_decoded": s.get("pours_decoded", 0),
@@ -223,6 +225,7 @@ def _cmd_arcify(args: argparse.Namespace) -> int:
     board = _load_json(args.board)
     scen = _load_json(args.scenario)
     route, placements, wrapped = _unwrap_scenario(scen)
+    skip_nets = {s.strip() for s in str(args.skip_nets or "").split(",") if s.strip()}
     new_route, stats = arcify_route(
         board,
         route,
@@ -232,6 +235,8 @@ def _cmd_arcify(args: argparse.Namespace) -> int:
         min_radius_mm=args.min_radius,
         pad_margin_mm=args.pad_margin,
         via_margin_mm=args.via_margin,
+        skip_nets=skip_nets or None,
+        lock_diff_pairs=bool(args.lock_diff_pairs),
     )
     _save_json(args.output, _rewrap_scenario(scen, new_route, wrapped))
     print(json.dumps(stats, ensure_ascii=False))
@@ -316,7 +321,12 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     scen = _load_json(args.scenario) if args.scenario else {}
     route, placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
     board, route = apply_drop_ad(board, route)
-    skip = set(args.skip_nets) if args.skip_nets else None
+    if args.skip_nets is None:
+        skip: set[str] = set() if args.include_gnd else {"GND"}
+    else:
+        skip = {s.strip() for s in args.skip_nets if s and s.strip()}
+        if args.include_gnd:
+            skip = {n for n in skip if n.upper() != "GND"}
     report = scan_craft_defects(
         board,
         route,
@@ -348,7 +358,12 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                 "total": report["total"],
                 "defect_total": report.get("defect_total", report["total"]),
                 "info_total": report.get("info_total", 0),
+                "gnd_included": report.get("gnd_included", False),
+                "skip_nets": report.get("skip_nets", sorted(skip)),
                 "summary": report["summary"],
+                "duplicate_overlap_mm": report["duplicate_overlap_mm"],
+                "unrouted_pad_findings": report["unrouted_pad_findings"],
+                "dead_end_via_count": report["dead_end_via_count"],
                 "montage_pages": len(report.get("montage_pages", [])),
             },
             ensure_ascii=False,
@@ -577,6 +592,9 @@ def _cmd_fab_check(args: argparse.Namespace) -> int:
         min_mask_web_mm=args.min_mask_web,
         default_mask_exp_mm=args.mask_exp,
         min_pad_edge_mm=args.min_pad_edge,
+        min_trace_width_mm=args.min_trace_width,
+        min_via_drill=args.min_via_drill,
+        min_annular_ring=args.min_annular_ring,
         skip_castellated=args.skip_castellated,
         include_power_loops=args.include_power_loops,
         skip_nets=set(args.skip_nets) if args.skip_nets else None,
@@ -590,6 +608,14 @@ def _cmd_fab_check(args: argparse.Namespace) -> int:
                 "ok": res["ok"],
                 "error_count": res["error_count"],
                 "warning_count": res["warning_count"],
+                "min_trace_width_mm": res["min_trace_width_mm"],
+                "min_trace_width_measured_mm": res["min_trace_width_measured_mm"],
+                "sub_5mil_count": res["sub_5mil_count"],
+                "min_via_drill_mm": res["min_via_drill_mm"],
+                "min_via_drill_measured_mm": res["min_via_drill_measured_mm"],
+                "min_annular_ring_mm": res["min_annular_ring_mm"],
+                "min_annular_ring_measured_mm": res["min_annular_ring_measured_mm"],
+                "checked_keepouts": res["checked_keepouts"],
                 "counts": res["counts"],
                 "violations": len(res["violations"]),
             },
@@ -1387,6 +1413,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_arc.add_argument("--min-radius", type=float, default=0.15)
     p_arc.add_argument("--pad-margin", type=float, default=0.12)
     p_arc.add_argument("--via-margin", type=float, default=0.12)
+    p_arc.add_argument("--skip-nets", default="", help="Comma-separated net names to leave untouched (still checked as obstacles)")
+    p_arc.add_argument("--lock-diff-pairs", action="store_true", help="Auto-detect differential pairs and lock them untouched to preserve skew/coupling")
     p_arc.set_defaults(func=_cmd_arcify)
 
     # finalize
@@ -1430,7 +1458,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("board", help="board.json path")
     p_aud.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json path")
     p_aud.add_argument("--montage-dir", default="", help="Optional directory to write per-net PNG contact sheets")
-    p_aud.add_argument("--skip-nets", nargs="*", default=["GND"])
+    p_aud.add_argument(
+        "--skip-nets",
+        nargs="*",
+        default=None,
+        help="Net names to omit (default: GND when omitted; empty --skip-nets or --skip-nets \"\" audits all nets including GND)",
+    )
+    p_aud.add_argument(
+        "--include-gnd",
+        action="store_true",
+        help="Explicitly include GND in the audit (overrides default GND skip and strips GND from --skip-nets)",
+    )
     p_aud.add_argument("--bulge-ratio", type=float, default=1.6)
     p_aud.add_argument("--short-seg", type=float, default=0.25)
     p_aud.add_argument("--allow-pofv", action="store_true", help="Allow via-in-pad (VIPPO/POFV) on non-EP SMD pads")
@@ -1525,6 +1563,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_fab.add_argument("--min-mask-web", type=float, default=0.075, help="Minimum cross-net solder-mask bridge in mm (default: 0.075)")
     p_fab.add_argument("--mask-exp", type=float, default=0.0508, help="Default per-side solder-mask expansion in mm (default: 0.0508 = 2 mil)")
     p_fab.add_argument("--min-pad-edge", type=float, default=0.20, help="Minimum fixed-pad copper distance to board outline/cutouts in mm (default: 0.20)")
+    p_fab.add_argument("--min-trace-width", type=float, default=0.125, help="Minimum allowed track/arc width in mm (default: 0.125; 0 to disable)")
+    p_fab.add_argument("--min-via-drill", type=float, default=0.15, help="Minimum allowed through-via drill diameter in mm (default: 0.15; 0 to disable)")
+    p_fab.add_argument("--min-annular-ring", type=float, default=0.075, help="Minimum allowed through-via annular ring (dia - drill) / 2 in mm (default: 0.075; 0 to disable)")
     p_fab.add_argument("--skip-castellated", action="store_true", help="Skip outer-outline pad clearance check for edge-straddling castellated pads")
     p_fab.add_argument("--include-power-loops", action="store_true", help="Also report single-layer trace cycles on power/ground nets")
     p_fab.add_argument("--skip-nets", nargs="*", default=[])

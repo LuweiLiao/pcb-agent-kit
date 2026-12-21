@@ -176,5 +176,5 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
 
 ## 三、旧版兼容说明（V4.1.60 及更早无内置 CLI 客户端）
 
-- 若仍需维护 **V4.1.60** 或内置浏览器 Web 版等尚未内置官方 CLI 的旧环境，可选用第三方开源桥接项目 [zhoushoujianwork/easyeda-agent](https://github.com/zhoushoujianwork/easyeda-agent)（含超时与无头导出补丁的 Fork：[LuweiLiao/easyeda-agent](https://github.com/LuweiLiao/easyeda-agent)）。
+- 若仍需维护 **V4.1.60** 或内置浏览器 Web 版等尚未内置官方 CLI 的旧环境，可选用第三方开源桥接项目 [zhoushoujianwork/easyeda-agent](https://github.com/zhoushoujianwork/easyeda-agent)。
 - 官方内置 CLI 完整参考与实战案例见 [easyeda/easyeda-cli-skill](https://github.com/easyeda/easyeda-cli-skill) 与 [easyeda/using-easyeda-cli-to-design-pcb-with-ai](https://github.com/easyeda/using-easyeda-cli-to-design-pcb-with-ai)。
