@@ -109,7 +109,7 @@ pcbtwin taper  --net +3V3 --layer TOP --p1 0,0 --w1 0.50 --p2 0.8,0 --w2 0.20
 
 # 6. Microscope-grade audits (detour-ratio, U-turns, short-span S-curve 'pretzel' branches, 45° Y/T acid traps, V-spikes, nibbling vias, width bulges, per-net highlight montages)
 pcbtwin detour-audit board.json scenario.json -o detour_report.json
-pcbtwin audit board.json scenario_final.json --montage-dir ./net_montages
+pcbtwin audit board.json scenario_final.json --include-gnd --strict-45 --montage-dir ./net_montages
 
 # 7. High-voltage IEC 60664-1 creepage, internal cutout milling keepout, raw-geometry pre-fab DFM, three-way BOM/PCB sync, true 3D body/pad clearances & cross-board 3D B2B pad-mating check
 pcbtwin hv-check     board.json scenario_final.json --hv-config hv_nets.json --grade basic

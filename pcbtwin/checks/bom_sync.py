@@ -39,6 +39,21 @@ from pcbtwin.checks.body_3d import is_component_dnp
 _SPLIT_REFS_RE = re.compile(r"[\s,;]+")
 _PART_CODE_RE = re.compile(r"^C\d{3,10}$", re.IGNORECASE)
 _MECH_REF_RE = re.compile(r"^(?:H|MH|FID|MARK|TP|LOGO)\d+$", re.IGNORECASE)
+_VALID_REF_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_#-]*\d+[A-Za-z0-9_#-]*$")
+
+
+def _invalid_designator_reason(ref: str) -> str | None:
+    """Return an error description if ``ref`` is unannotated ('?') or lacks an alphabetic prefix (e.g. '234')."""
+    r = ref.strip()
+    if not r:
+        return "empty designator"
+    if "?" in r:
+        return "unannotated '?' placeholder designator"
+    if r.isdigit():
+        return "pure-numeric designator missing alphabetic component prefix (e.g. C/R/U/J)"
+    if not r[0].isalpha():
+        return "designator does not start with an alphabetic prefix"
+    return None
 
 # Generic / bare Comment patterns that EMS auto-matchers frequently mis-resolve
 _BARE_CAP_CODE_RE = re.compile(r"^\d{3}(?:/\d+V)?$", re.IGNORECASE)
@@ -347,6 +362,15 @@ def audit_bom_sync(
             mech_pcb_refs.add(ref)
             continue
 
+        bad_ref_reason = _invalid_designator_reason(ref)
+        if bad_ref_reason:
+            _add(
+                "INVALID_DESIGNATOR_FORMAT",
+                "error",
+                ref,
+                f"PCB component designator {ref!r} has {bad_ref_reason}",
+            )
+
         is_dnp = is_component_dnp(comp)
         part_code = _comp_part_code(comp)
         if part_code.upper() == "DNP":
@@ -468,6 +492,17 @@ def audit_bom_sync(
                     )
 
             for ref in refs:
+                bad_bom_ref = _invalid_designator_reason(ref)
+                if bad_bom_ref and not any(
+                    v["rule"] == "INVALID_DESIGNATOR_FORMAT" and v["ref"] == ref for v in violations
+                ):
+                    _add(
+                        "INVALID_DESIGNATOR_FORMAT",
+                        "error",
+                        ref,
+                        f"BOM row #{row_idx} designator {ref!r} has {bad_bom_ref}",
+                        row_index=row_idx,
+                    )
                 if ref in bom_seen_refs:
                     _add(
                         "BOM_DUPLICATE_REF",

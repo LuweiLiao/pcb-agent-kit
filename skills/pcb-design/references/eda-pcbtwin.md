@@ -141,10 +141,10 @@ python -I tools/twin_ctl.py start <board_dir>
 | `pcbtwin sch-contract` | 离线解析 `.SchDoc` 或 `board.json` 提取 MCU 引脚、电源轨、分压比、LED 极性与总线契约 JSON，并与固件预期契约自动比对 | 硬件改版与固件 BSP 对齐（`C-B2B-07`） |
 | `pcbtwin b2b-check` / `cutout-check` / `hv-check` / `detour-audit` | 跨板三维焊盘逐针配对与**公母料号互补校验**（`SAME_GENDER_B2B_PAIR`）、板内铣槽截断与边距、IEC 60664-1 高压绕槽爬电、布线后绕行比与短距麻花线检测 | 对应专项审查与发板前门禁（`C-B2B-05/08`） |
 | `pcbtwin sync-easyeda` / `region taper` | 生成嘉立创 Pro 增量写回 JS（`plan --js-out` 先执行 `del_*` 删除旧线/弧/孔/铜区再新建）与 V4.1.128 兼容回读脚本（`dump-js` 支持 `getState_Pad`/`getState_Hole`）；PowerShell 传负坐标用 `--pt-a=-x,y` 等号语法 | 离线孪生写回嘉立创 Pro 与异宽相切收尾 |
-| `pcbtwin toolchain-sync` / `portfolio-check` | 跨多 Agent 统一校验/升级 PCB & CAD Skill 与 MCP（清退旧版），及只读巡检多硬件仓 Git/阶段状态 | 每日巡检与环境治理（`AP-52`） |
+| `pcbtwin toolchain-sync` / `portfolio-check` | 跨多 Agent 统一校验/升级 PCB & CAD Skill 与 MCP（清退旧版，Windows 遇活跃会话占用 `.exe` 时自动尝试就地改名重试升级或记入 `deferred_locked` 留待下次自动清退），及只读巡检多硬件仓 Git/阶段状态 | 每日巡检与环境治理（`AP-52`） |
 
 ## 离线精修复核
 
-- `fab-check --min-trace-width 0.127 --min-via-drill 0.15 --min-annular-ring 0.075` 按 5 mil 线宽、最小贯通过孔钻径及单边孔环 `(dia - drill) / 2` 独立验收，复核 `min_trace_width_measured_mm`、`sub_5mil_count`、`min_via_drill_measured_mm`、`min_annular_ring_measured_mm` 与 `MIN_VIA_DRILL`/`MIN_ANNULAR_RING`。核对板框、真实挖槽和原生禁布区，检查 `COPPER_IN_KEEPOUT`、`VIA_IN_KEEPOUT`。缺失禁区数据时另查原始定义。
-- `audit` 先按默认值运行，再显式传 `--include-gnd`（或空 `--skip-nets ""`）包含地网，并核对输出中的 `gnd_included: true` 与 `skip_nets: []`。对比分组和展开结果。长度 ≤ 0.001 mm 报 `DEGENERATE_SEG`，外露短段在 (0.001, 0.08) mm 报 `TINY_SEG`。核对 `via_contacts`、仅焊盘场景的 `unrouted_pad_findings`、死端孔总数 `dead_end_via_count` 和重复中心线的超计总长 `duplicate_overlap_mm`。不改动原始铜。
+- `fab-check --min-trace-width 0.127 --min-via-drill 0.15 --min-annular-ring 0.075` 按 5 mil 线宽、最小贯通过孔钻径及单边孔环 `(dia - drill) / 2` 独立验收，复核 `min_trace_width_measured_mm`、`sub_5mil_count`、`min_via_drill_measured_mm`、`min_annular_ring_measured_mm` 与 `MIN_VIA_DRILL`/`MIN_ANNULAR_RING`（含 `2 oz` 内层时另按 `≥0.15 mm` 单独复核该层最小线宽，`RT-30`）。核对板框、真实挖槽和原生禁布区，检查 `COPPER_IN_KEEPOUT`、`VIA_IN_KEEPOUT`。缺失禁区数据时另查原始定义。
+- `audit` 先按默认值运行，再显式传 `--include-gnd`（或空 `--skip-nets ""`）包含地网，并核对输出中的 `gnd_included: true` 与 `skip_nets: []`；手画板追求严格正交 `45°` 几何风格时可叠加 `--strict-45` 一并拦截非 `0°/45°/90°` 歪斜直段（`NON_45_SEGMENT`）与矩形贴片盘斜向出线（`OBLIQUE_PAD_EXIT`）；物料对账时 `bom-audit` 同步拦截纯数字或未编号 `?` 异常位号（`INVALID_DESIGNATOR_FORMAT`）。对比分组和展开结果。长度 ≤ 0.001 mm 报 `DEGENERATE_SEG`，外露短段在 (0.001, 0.08) mm 报 `TINY_SEG`。核对 `via_contacts`、仅焊盘场景的 `unrouted_pad_findings`、死端孔总数 `dead_end_via_count` 和重复中心线的超计总长 `duplicate_overlap_mm`。不改动原始铜。
 - `padfix` 固定原孔中心，并校验全部改写候选不得在任意同网同层焊盘（含对端与中间经过焊盘）引入新的 `< 85°` 凹角酸阱（`PAD_ACUTE_NOTCH`）。用 `arcify --lock-diff-pairs` 保护差分对，另有需保留的网络可显式传 `--skip-nets`。随后重跑 `diff-check`、`detour-audit` 与三档 `clearance-check`，按 [验收记录](verification.md) 逐项复查。考场禁止使用任何寻路或自动接地功能。

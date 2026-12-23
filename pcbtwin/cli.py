@@ -336,6 +336,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         short_seg_mm=args.short_seg,
         allow_pofv=bool(args.allow_pofv),
         pofv_pads=set(args.pofv_pads) if args.pofv_pads else None,
+        strict_45=bool(args.strict_45),
     )
     if args.montage_dir:
         pages = render_net_montage(
@@ -1473,6 +1474,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--short-seg", type=float, default=0.25)
     p_aud.add_argument("--allow-pofv", action="store_true", help="Allow via-in-pad (VIPPO/POFV) on non-EP SMD pads")
     p_aud.add_argument("--pofv-pads", nargs="*", default=[], help="Explicit pad/ref exemptions for POFV (e.g. U3.12 C1.*)")
+    p_aud.add_argument(
+        "--strict-45",
+        action="store_true",
+        help="Opt-in strict geometric style check for non-0/45/90-deg oblique segments and oblique rectangular SMD pad exits",
+    )
     p_aud.add_argument("--cols", type=int, default=4)
     p_aud.add_argument("--rows", type=int, default=3)
     p_aud.add_argument("--tile-px", type=int, default=360)

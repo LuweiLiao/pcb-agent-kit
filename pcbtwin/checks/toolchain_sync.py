@@ -492,6 +492,67 @@ def _patch_cc_switch_db(
     return findings
 
 
+def _sweep_deferred_venv_exes(pkg_specs: list[dict[str, Any]], *, apply: bool = False) -> list[dict[str, Any]]:
+    """Clean up or report previously parked ``*.old_*`` Windows MCP executables in canonical venvs."""
+    deferred: list[dict[str, Any]] = []
+    for spec in pkg_specs:
+        venv_py = Path(str(spec["venv_python"]))
+        scripts_dir = venv_py.parent
+        if not scripts_dir.is_dir():
+            continue
+        for old_exe in sorted(scripts_dir.glob("*.exe.old_*")):
+            item: dict[str, Any] = {
+                "kind": "DEFERRED_LOCKED_EXE",
+                "package": str(spec.get("name", "")),
+                "path": str(old_exe),
+                "action": "remove" if apply else "report",
+            }
+            if apply:
+                try:
+                    os.chmod(old_exe, stat.S_IWRITE)
+                    old_exe.unlink()
+                    continue  # successfully purged unlocked leftover
+                except OSError as exc:
+                    item["result"] = f"deferred_locked:{exc}"
+                    deferred.append(item)
+            else:
+                deferred.append(item)
+    return deferred
+
+
+_LOCKED_ERR_TOKENS = (
+    "os error 32",
+    "winerror 32",
+    "winerror 5",
+    "used by another process",
+    "另一个程序正在使用此文件",
+    "拒绝访问",
+    "access is denied",
+)
+
+
+def _extract_locked_exe_paths(err_text: str, scripts_dir: Path, pkg_name: str) -> list[Path]:
+    """Identify locked ``Scripts/*.exe`` launchers blocking an in-place Windows upgrade."""
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"[`'\"]?([A-Za-z]:[\\/][^`'\"\r\n]*?\.exe)[`'\"]?", err_text, re.IGNORECASE):
+        raw_p = Path(os.path.normpath(m.group(1)))
+        if raw_p.is_file():
+            key = _norm_path(raw_p)
+            if key not in seen:
+                seen.add(key)
+                candidates.append(raw_p)
+    if not candidates and scripts_dir.is_dir():
+        stem_variants = {pkg_name.lower(), pkg_name.lower().replace("_", "-"), pkg_name.lower().replace("-", "_")}
+        for exe in sorted(scripts_dir.glob("*.exe")):
+            if exe.stem.lower() in stem_variants:
+                key = _norm_path(exe)
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(exe)
+    return candidates
+
+
 def check_and_upgrade_pypi(pkg_specs: list[dict[str, Any]], *, apply: bool = False) -> list[dict[str, Any]]:
     """Compare installed package versions in canonical venvs against PyPI latest and upgrade if requested."""
     results: list[dict[str, Any]] = []
@@ -530,9 +591,48 @@ def check_and_upgrade_pypi(pkg_specs: list[dict[str, Any]], *, apply: bool = Fal
                     else [str(venv_py), "-m", "pip", "install", "--upgrade", f"{name}=={latest}"]
                 )
                 up = subprocess.run(cmd, capture_output=True, text=True)
+                err_out = (up.stderr or "") + "\n" + (up.stdout or "")
+                is_lock_err = any(tok in err_out.lower() for tok in _LOCKED_ERR_TOKENS)
+
+                # On Windows, NTFS permits renaming a running .exe in place even when unlink() fails with WinError 32.
+                if up.returncode != 0 and os.name == "nt" and is_lock_err:
+                    parked_pairs: list[tuple[Path, Path]] = []
+                    ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+                    for exe_p in _extract_locked_exe_paths(err_out, venv_py.parent, name):
+                        parked = exe_p.with_name(f"{exe_p.name}.old_{ts}")
+                        try:
+                            os.replace(exe_p, parked)
+                            parked_pairs.append((exe_p, parked))
+                        except OSError:
+                            pass
+                    if parked_pairs:
+                        up2 = subprocess.run(cmd, capture_output=True, text=True)
+                        if up2.returncode == 0:
+                            up = up2
+                            still_locked: list[str] = []
+                            for _orig, parked in parked_pairs:
+                                try:
+                                    os.chmod(parked, stat.S_IWRITE)
+                                    parked.unlink()
+                                except OSError:
+                                    still_locked.append(str(parked))
+                            if still_locked:
+                                entry["deferred_locked_files"] = still_locked
+                        else:
+                            err_out = (up2.stderr or "") + "\n" + (up2.stdout or "")
+                            is_lock_err = any(tok in err_out.lower() for tok in _LOCKED_ERR_TOKENS)
+                            for orig, parked in parked_pairs:
+                                if not orig.exists() and parked.exists():
+                                    try:
+                                        os.replace(parked, orig)
+                                    except OSError:
+                                        pass
+
                 entry["upgraded"] = up.returncode == 0
                 if up.returncode != 0:
-                    entry["upgrade_error"] = (up.stderr or up.stdout)[-300:]
+                    entry["upgrade_error"] = err_out.strip()[-300:]
+                    if is_lock_err:
+                        entry["deferred_locked"] = True
         else:
             entry["outdated"] = False
         results.append(entry)
@@ -683,10 +783,33 @@ def audit_toolchain(
             )
         )
 
-    # 5. Optional PyPI package upgrade check
+    # 5. Optional PyPI package upgrade check + parked locked-exe cleanup
     pypi_results: list[dict[str, Any]] = []
-    if upgrade_pypi and manifest.get("pypi_packages"):
-        pypi_results = check_and_upgrade_pypi(manifest["pypi_packages"], apply=apply)
+    if manifest.get("pypi_packages"):
+        if apply:
+            deferred_locked.extend(_sweep_deferred_venv_exes(manifest["pypi_packages"], apply=True))
+        if upgrade_pypi:
+            pypi_results = check_and_upgrade_pypi(manifest["pypi_packages"], apply=apply)
+            for pr in pypi_results:
+                for lp in pr.get("deferred_locked_files") or []:
+                    deferred_locked.append(
+                        {
+                            "kind": "DEFERRED_LOCKED_EXE",
+                            "package": pr["package"],
+                            "path": lp,
+                            "result": "deferred_locked:in_use_by_active_session",
+                        }
+                    )
+                if pr.get("deferred_locked") and not pr.get("upgraded"):
+                    deferred_locked.append(
+                        {
+                            "kind": "DEFERRED_LOCKED_PYPI_UPGRADE",
+                            "package": pr["package"],
+                            "installed": pr.get("installed"),
+                            "latest": pr.get("latest"),
+                            "result": f"deferred_locked:{pr.get('upgrade_error', '')[:160]}",
+                        }
+                    )
 
     # 6. Obsolete version directories/files purge
     for obs in manifest.get("obsolete_paths") or []:
@@ -732,7 +855,11 @@ def audit_toolchain(
                     deferred_locked.append(entry)
             obsolete_findings.append(entry)
 
-    pypi_outdated = sum(1 for r in pypi_results if r.get("outdated") and not r.get("upgraded"))
+    pypi_outdated = sum(
+        1
+        for r in pypi_results
+        if r.get("outdated") and not r.get("upgraded") and not (apply and r.get("deferred_locked"))
+    )
     total_drift = len(skill_findings) + len(mcp_findings) + len(obsolete_findings) + pypi_outdated
     return {
         "ok": (total_drift == 0 and not errors) if not apply else (not errors and pypi_outdated == 0),

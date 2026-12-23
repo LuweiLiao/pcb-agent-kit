@@ -303,6 +303,8 @@ def scan_craft_defects(
     short_seg_mm: float = 0.25,
     allow_pofv: bool = False,
     pofv_pads: set[str] | None = None,
+    strict_45: bool = False,
+    angle_tol_deg: float = 1.0,
 ) -> dict[str, Any]:
     """Scan all routed nets for geometric craftsmanship defects.
 
@@ -460,6 +462,45 @@ def scan_craft_defects(
                     add_finding(net, layer, "TINY_SEG", "MED",
                                 ((a[0]+b[0])/2, (a[1]+b[1])/2), [tid],
                                 f"micro segment {length:.6f}mm")
+                elif strict_45 and length >= 0.08 - 1e-10 and not _inside_smd_pad(net, layer, edge["ls"]):
+                    in_same_reg = any(
+                        rg["g"].buffer(1e-3).contains(edge["ls"]) for rg in reg_by_layer[layer]
+                    )
+                    if not in_same_reg:
+                        ang180 = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])) % 180.0
+                        rem45 = ang180 % 45.0
+                        dev45 = min(rem45, 45.0 - rem45)
+                        if dev45 > angle_tol_deg:
+                            add_finding(
+                                net,
+                                layer,
+                                "NON_45_SEGMENT",
+                                "MED",
+                                ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0),
+                                [tid],
+                                f"non-0/45/90-deg straight segment ({ang180:.1f} deg, off by {dev45:.1f} deg)",
+                            )
+                        for pt_in, pt_out in ((a, b), (b, a)):
+                            for p in net_pads[net]:
+                                if p["th"] or layer not in p["layers"]:
+                                    continue
+                                pshape = str(p.get("shape") or "").lower()
+                                if pshape in {"circle", "polygon"} or min(p["w"], p["h"]) >= 1.3:
+                                    continue
+                                if p["g"].buffer(1e-3).contains(Point(pt_in)) and not p["g"].buffer(0.02).contains(Point(pt_out)):
+                                    rel90 = (ang180 - float(p.get("arot", 0.0))) % 90.0
+                                    dev90 = min(rel90, 90.0 - rel90)
+                                    if dev90 > max(5.0, angle_tol_deg):
+                                        add_finding(
+                                            net,
+                                            layer,
+                                            "OBLIQUE_PAD_EXIT",
+                                            "MED",
+                                            pt_in,
+                                            [tid, p["id"]],
+                                            f"oblique exit from rectangular pad {p['id']} ({dev90:.1f} deg off pad axis)",
+                                        )
+                                    break
 
         if net_vias[net] and net.strip().upper() != "GND":
             for via, contacts, exempt in _via_contacts(
