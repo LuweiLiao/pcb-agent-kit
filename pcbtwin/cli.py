@@ -1069,6 +1069,40 @@ def _cmd_stackup_audit(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 2
 
 
+def _cmd_silk_audit(args: argparse.Namespace) -> int:
+    from pcbtwin.checks.silk_audit import audit_silkscreen
+
+    report = audit_silkscreen(
+        args.source,
+        pcb_index=args.pcb_index,
+        max_owner_dist_mm=args.max_owner_dist,
+        min_pad_clearance_mm=args.min_pad_clearance,
+        min_text_clearance_mm=args.min_text_clearance,
+        ambiguity_tol_mm=args.ambiguity_tol,
+        skip_dnp=not args.include_dnp,
+    )
+    if args.output:
+        _save_json(args.output, report)
+    print(
+        json.dumps(
+            {
+                "ok": report["ok"],
+                "error_count": report["error_count"],
+                "warning_count": report["warning_count"],
+                "finding_count": report["finding_count"],
+                "designators_total": report["designators_total"],
+                "designators_visible": report["designators_visible"],
+                "designators_hidden": report["designators_hidden"],
+                "free_strings_visible": report["free_strings_visible"],
+                "by_rule": report["by_rule"],
+                "findings": report["findings"][:20],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if report["ok"] else 2
+
+
 def _cmd_mech_fit(args: argparse.Namespace) -> int:
     from pcbtwin.checks import (
         audit_drawing_pdf_dangling,
@@ -1603,6 +1637,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_fab.add_argument("--json", action="store_true", help="Emit JSON to stdout (default; accepted for CLI compatibility)")
     p_fab.add_argument("-o", "--output", default="")
     p_fab.set_defaults(func=_cmd_fab_check)
+
+    # silk-audit
+    p_slk = sub.add_parser(
+        "silk-audit",
+        help="Offline audit PCB silkscreen designator ownership (<=1.0 mm & nearest==self), bottom double-mirror, and pad/text overlaps",
+    )
+    p_slk.add_argument("source", help="EasyEDA .epro2/.epcb2/.eprj3 or pcbtwin board.json path")
+    p_slk.add_argument("--pcb-index", type=int, default=0, help="PCB document index inside .epro2 (default: 0)")
+    p_slk.add_argument("--max-owner-dist", type=float, default=1.0, help="Maximum allowed visible designator distance to own component in mm (default: 1.0)")
+    p_slk.add_argument("--min-pad-clearance", type=float, default=0.10, help="Minimum silkscreen clearance to same-side exposed pads in mm (default: 0.10)")
+    p_slk.add_argument("--min-text-clearance", type=float, default=0.05, help="Minimum silkscreen text-to-text clearance in mm (default: 0.05)")
+    p_slk.add_argument("--ambiguity-tol", type=float, default=0.05, help="Tolerance margin before flagging closer neighbor ownership in mm (default: 0.05)")
+    p_slk.add_argument("--include-dnp", action="store_true", help="Also audit DNP component designators")
+    p_slk.add_argument("--json", action="store_true", help="Emit JSON to stdout (default; accepted for CLI compatibility)")
+    p_slk.add_argument("-o", "--output", default="")
+    p_slk.set_defaults(func=_cmd_silk_audit)
 
     # hv-check
     p_hv = sub.add_parser("hv-check", help="Check IEC 60664-1 high-voltage creepage (around milled slots) and clearance")

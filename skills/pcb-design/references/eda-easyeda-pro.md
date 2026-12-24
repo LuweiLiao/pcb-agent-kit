@@ -137,7 +137,8 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
 - **其他 API 细节避坑**：
   1. `otherProperty` 键名用英文（如 `"Supplier Part"`、`"Manufacturer"`），中文键可能触发异常；
   2. `sch_PrimitiveComponent.getAll()` 会返回图框（`componentType === 'sheet'`）与网络标志（`'netflag'`），统计真实器件须过滤 `componentType !== 'sheet'` 且 `designator != null`；
-  3. 文本对齐枚举若上下文未注入，按 `doc api` 查实对应数值后再传（常见 `1=top-left`、`3=bottom-left`）。
+  3. `文本对齐枚举`：文本对齐枚举若上下文未注入，按 `doc api` 查实对应数值后再传（常见 `1=top-left`、`3=bottom-left`）；
+  4. **全隐藏网名冷重载自动复活与符号 `Name = ={Manufacturer Part}` 防 BOM 拆行**：多页原理图整理版面时，若把某个具名网络的**全部**网名标签都设为隐藏（`valueVisible: false`），嘉立创编辑器在**独立冷重载打开时会静默自动恢复显示**导致意外压线重字——每个具名网络必须显式指定并保留至少一处净空可见网名，且 `pcbtwin sch-audit` 必须在独立冷重载之后执行才算数；多源或后补符号统一将显示 `Name` 设为 `={Manufacturer Part}`（并将文字移回规范位），可根除同料号器件在导出 BOM 中被拆成多行。
 
 ### 2.3 PCB 布局、铺铜与 `pcbtwin` 多层数字孪生闭环
 - **复杂多层板（6~8 层 BGA / 高压板）直接接入 `pcbtwin`**：`pcbtwin` 已原生支持嘉立创 `.eprj3` 文件夹、`.epro2` 工程包、`.epcb2`/`.epcb` 与 `lceda-pro invoke` 实时快照——可先用 `pcbtwin parse-easyeda` 建同构 `board.json`（含经实板验证的 `TOP` 与 `BOT` 镜像焊盘变换、真实叠层与板内铣槽），在离线孪生里跑完逐束手画、`padfix → arcify → finalize` 同心原生圆弧、实心 `Region`/`C1` 渐变、逐网高亮审计与绕槽高压检查，再用 `pcbtwin sync-easyeda patch-epcb --validate`（经官方 `lceda-pro format validate` 校验 0 错后触发 `.eprj3` 双向热重载）或 `sync-easyeda plan --js-out`（云端工程批写入 `PCB_PrimitiveLine/Arc/Via/Fill`）写回并做 `diff = (0, 0)` 回读核验（兼容嘉立创原生交点自动拆线）。
@@ -168,6 +169,9 @@ lceda-pro doc format --class-name TMSchComponent       # 查具体结构字段�
      - **窗口最小化或被完全遮挡会触发后台渲染节流**：桌面会话若处于最小化或完全被其他窗口盖住状态，`openDocument`、`getRatlines` 与重铺铜可能卡慢 `1–3 min` 甚至触发 CLI `invoke` 超时——**超时后脚本往往仍在后台执行，严禁盲目重发写操作**（必先只读回读现场状态，耗时写操作改用“异步启动 + 轮询 `globalThis` 状态变量”，并保持窗口后台最大化不抢焦点）。
      - **刚打开 PCB 立即导 STEP 易漏异步加载模型**：`openDocument` 后若立即调用 STEP 导出，尚未异步加载完的连接器等 3D 子模型会被静默漏掉（文件体积偏小且缺实体）；导出 STEP 后必须核对三维实体总数与板上实装有模型器件数一致。
      - **`open --path <本地工程> --headless` 触发后台 `HALF_OFFLINE` 半离线与 `.epru` 图页名持久化**：无头打开过本地工程包后，CLI `mode query` 及后续新建后台无头会话会变成 `HALF_OFFLINE`、调用 `openProject(<云端UUID>)` 恒返 `false`，而此时用户前台窗口内 `isOnlineMode()` 仍为 `true`（切勿误判为用户未切在线！命令行无法直接切回 `ONLINE`）——应先跑完全部本地流程，再请用户完全退出并重开客户端（不打开该工程）后执行云端更新脚本，且云端导入后须新开会话才能读出完整网表；若重打包后原理图页名因改名 API 无效而退回 `P1_2` 类自动编号，可在 `.epro2` 内直接同步更新 `.epru` 对应 `SCH_PAGE` 的 `META.title` 与 `@Page Name` 属性并通过 `zipfile.testzip()` 校验（`AP-58`）。
+  7. **“网络-网络”间距规则矩阵、位号丝印唯一最近归属与个人工程零长度空记录（V4.1.140 实测）**：
+     - **单网设更小间距无效，必须写“网络-网络（Net-by-Net）”规则**：在嘉立创 DRC 中仅给 `GND` 单网指定比全局默认（如 `0.152 mm` / 铺铜 `0.254 mm`）更小的间距（如 `0.127 mm` 走线/过孔或 `0.150 mm` 铺铜）**完全不生效**（DRC 取两对象各自规则的较大值）；必须通过**设计规则 → 安全间距 → 网络-网络**（`getNetByNetRules` / 对应写入接口）将 `GND` 与其余目标网络类及未分类单网逐对挂接，**对内层既有电源铺铜所在网络类刻意保持原 `0.254 mm` 铺铜间距**以防重铺时内层电源铜块向外膨胀变形（后续每新增一个网络都须在网络-网络表补一行，无网络的 `NC` 焊盘仍按全局默认间距计算）；同时在 `V4.1.140` 客户端上复核 `overwriteCurrentPhysicalStackingConfiguration` 仍为空实现返回 `false`（冷读 `1.787 mm`），6 层 `1.60 mm` 等目标叠层仍须在界面手工设定并随下单锁定板厂叠层编号。
+     - **高密双面板位号丝印“唯一最近归属”离线审计（`pcbtwin silk-audit`）**：除射频屏蔽密区阻容统一隐藏位号并另出带全位号装配图 PDF 外，全板所有可见位号（顶/底分算）必须同时满足**距自身器件包络 `≤ 1.0 mm` 且自身器件为同面严格最近器件（`nearest == self`）**、零压焊盘且底层 `mirror=false`，可直接对 `.epro2` 或 `board.json` 运行 `pcbtwin silk-audit` 一次性核验；个人空间历史工程源文件偶留画布读不到的零长度空线段记录（不进 Gerber，导入全新团队空间工程后自动清零，`AP-59`）。
 
 ### 2.4 ODB++ 导出与工业级 EM / PDN / 热仿真对接避坑
 - 调用 `eda.pcb_ManufactureData.getOpenDatabaseDoublePlusFile()` 可直接导出标准 `.tgz` 格式 **ODB++** 制造数据库，对接 MATLAB RF PCB Toolbox、ANSYS SIwave / EDB 与 Icepak 等工业多物理场求解器。

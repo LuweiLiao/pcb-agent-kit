@@ -69,6 +69,11 @@ from pcbtwin.checks.sch_contract import (
     parse_ohms,
     verify_contract,
 )
+from pcbtwin.checks.silk_audit import (
+    audit_silkscreen,
+    load_board_for_silk_audit,
+    silk_text_polygon,
+)
 from pcbtwin.checks.stackup import (
     audit_stackup,
     calc_diff_microstrip_zdiff,
@@ -130,6 +135,9 @@ __all__ = [
     "parse_altium_schdoc",
     "extract_board_contract",
     "verify_contract",
+    "audit_silkscreen",
+    "load_board_for_silk_audit",
+    "silk_text_polygon",
     "audit_toolchain",
     "audit_portfolio",
 ]

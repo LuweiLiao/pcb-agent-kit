@@ -889,8 +889,10 @@ def build_from_records(
         if ftitle and ftitle not in fps_by_title:
             fps_by_title[ftitle] = fp_val
 
-    # Index ATTR & PAD_NET & COMPONENT & POUR & POURED
+    # Index ATTR & PAD_NET & COMPONENT & POUR & POURED & silkscreen STRING
     attrs_by_comp: dict[str, dict[str, str]] = {}
+    des_attr_by_comp: dict[str, dict[str, Any]] = {}
+    raw_silk_strings: list[tuple[str, dict[str, Any]]] = []
     pad_nets: dict[tuple[str, str], str] = {}
     raw_comps: list[tuple[str, dict]] = []
     pours_by_id: dict[str, dict] = {}
@@ -900,7 +902,15 @@ def build_from_records(
         if t == "ATTR":
             pid = b.get("parentId")
             if pid:
-                attrs_by_comp.setdefault(str(pid), {})[str(b.get("key", ""))] = str(b.get("value", ""))
+                spid = str(pid)
+                skey = str(b.get("key", ""))
+                attrs_by_comp.setdefault(spid, {})[skey] = str(b.get("value", ""))
+                if skey == "Designator":
+                    des_attr_by_comp[spid] = b
+        elif t in ("STRING", "TEXT"):
+            slid = int(b.get("layerId", 0) or 0)
+            if slid in (LAYER_TOP_SILK, LAYER_BOT_SILK):
+                raw_silk_strings.append((str(h.get("id", "")), b))
         elif t == "PAD_NET":
             try:
                 parts = json.loads(str(h.get("id", "[]")))
@@ -1032,6 +1042,22 @@ def build_from_records(
             "outline": [],
             "aoutline": [],
         }
+        if cid in des_attr_by_comp:
+            ab = des_attr_by_comp[cid]
+            dlid = int(ab.get("layerId", LAYER_BOT_SILK if mir else LAYER_TOP_SILK) or (LAYER_BOT_SILK if mir else LAYER_TOP_SILK))
+            comp_entry["designator_label"] = {
+                "text": str(ab.get("value") or ref),
+                "visible": bool(ab.get("valueVisible", True)),
+                "side": "BOT" if dlid == LAYER_BOT_SILK else "TOP",
+                "layer_id": dlid,
+                "x": _r4(float(ab.get("x", 0.0) or 0.0) * MIL - ox),
+                "y": _r4(float(ab.get("y", 0.0) or 0.0) * MIL - oy),
+                "rot": _r4(float(ab.get("angle", 0.0) or 0.0) % 360.0),
+                "font_size_mm": _r4(float(ab.get("fontSize", 32.0) or 32.0) * MIL),
+                "stroke_width_mm": _r4(float(ab.get("strokeWidth", 6.0) or 6.0) * MIL),
+                "origin": str(ab.get("origin") or "CENTER_MIDDLE"),
+                "mirror": bool(ab.get("mirror", False)),
+            }
 
         if fp_doc is None:
             if fpu or dev_id:
@@ -1477,6 +1503,28 @@ def build_from_records(
         board_out["keepouts"] = keepouts
     if npth_holes:
         board_out["npth_holes"] = npth_holes
+    if raw_silk_strings:
+        silk_texts_out: list[dict[str, Any]] = []
+        for sid, sb in raw_silk_strings:
+            slid = int(sb.get("layerId", LAYER_TOP_SILK) or LAYER_TOP_SILK)
+            stxt = str(sb.get("text") if sb.get("text") is not None else (sb.get("value") or ""))
+            silk_texts_out.append(
+                {
+                    "id": sid,
+                    "text": stxt,
+                    "visible": bool(sb.get("visible", True)),
+                    "side": "BOT" if slid == LAYER_BOT_SILK else "TOP",
+                    "layer_id": slid,
+                    "x": _r4(float(sb.get("x", 0.0) or 0.0) * MIL - ox),
+                    "y": _r4(float(sb.get("y", 0.0) or 0.0) * MIL - oy),
+                    "rot": _r4(float(sb.get("angle", 0.0) or 0.0) % 360.0),
+                    "font_size_mm": _r4(float(sb.get("fontSize", 40.0) or 40.0) * MIL),
+                    "stroke_width_mm": _r4(float(sb.get("strokeWidth", 6.0) or 6.0) * MIL),
+                    "origin": str(sb.get("origin") or "CENTER_MIDDLE"),
+                    "mirror": bool(sb.get("mirror", False)),
+                }
+            )
+        board_out["silk_texts"] = silk_texts_out
     parsed_stackup = parse_easyeda_pcb_records_stackup(pcb_records, source=board_out["source"])
     if parsed_stackup is not None:
         board_out["stackup"] = parsed_stackup
