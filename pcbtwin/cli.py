@@ -1508,7 +1508,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dif.add_argument("board", help="board.json path")
     p_dif.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
-    p_dif.add_argument("--pair", nargs="*", default=[], help="Manual differential pair specs NET_P:NET_N")
+    p_dif.add_argument(
+        "--pair",
+        nargs="+",
+        action="extend",
+        default=[],
+        help="Manual differential pair specs NET_P:NET_N (repeatable or space-separated)",
+    )
     p_dif.add_argument("--auto", action="store_true", help="Also auto-detect differential pairs alongside --pair")
     p_dif.add_argument("--skew-med", type=float, default=0.15, help="MEDIUM skew threshold in mm (default: 0.15)")
     p_dif.add_argument("--skew-high", type=float, default=0.50, help="HIGH skew threshold in mm (default: 0.50)")

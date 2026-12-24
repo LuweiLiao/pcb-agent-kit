@@ -406,7 +406,11 @@ def scan_craft_defects(
             _active_board_nets.add(_v["net"])
     diff_pair_nets: set[str] = {
         n
-        for pair in auto_detect_diff_pairs(_all_board_nets, active_nets=_active_board_nets)
+        for pair in auto_detect_diff_pairs(
+            _all_board_nets,
+            active_nets=_active_board_nets,
+            comps=board.get("comps"),
+        )
         for n in pair
     }
 
@@ -554,6 +558,7 @@ def scan_craft_defects(
                                     rel90 = (ang180 - float(p.get("arot", 0.0))) % 90.0
                                     dev90 = min(rel90, 90.0 - rel90)
                                     if dev90 > max(5.0, angle_tol_deg):
+                                        pad_label = f"{pshape} pad" if pshape else "pad"
                                         add_finding(
                                             net,
                                             layer,
@@ -561,7 +566,7 @@ def scan_craft_defects(
                                             "MED",
                                             pt_in,
                                             [tid, p["id"]],
-                                            f"oblique exit from rectangular pad {p['id']} ({dev90:.1f} deg off pad axis)",
+                                            f"oblique exit from {pad_label} {p['id']} ({dev90:.1f} deg off pad axis)",
                                         )
                                     break
 
@@ -1383,6 +1388,97 @@ def scan_craft_defects(
                                         f"(center dists {d0:.3f}mm, {d1:.3f}mm)",
                                     )
                                     break
+
+        # ---- 5. DEAD_COPPER_ISLAND & inner POWER_PLANE_FRAGMENTED ----
+        inner_layers = set(layers_all[1:-1]) if len(layers_all) > 2 else set()
+        is_gnd_net = bool(_GND_PLANE_NET_RE.match(net.strip()))
+        is_pwr_non_gnd = is_power_or_gnd_net(net) and not is_gnd_net
+        reg_contact_tol = 0.015
+        for lay in sorted(reg_by_layer):
+            lay_regs = reg_by_layer[lay]
+            if not lay_regs:
+                continue
+            valid_regs = [rg for rg in lay_regs if not rg["g"].is_empty and float(rg["g"].area) > 1e-4]
+            if not valid_regs:
+                continue
+            u_lay = unary_union([rg["g"] for rg in valid_regs])
+            raw_parts = list(u_lay.geoms) if hasattr(u_lay, "geoms") else [u_lay]
+            parts = [pt for pt in raw_parts if pt.geom_type in ("Polygon",) and float(pt.area) > 1e-3]
+            if not parts:
+                continue
+
+            # Prebuild copper contact geometries for this (net, layer)
+            c_geoms: list[Any] = []
+            for p in net_pads[net]:
+                if lay in p["layers"]:
+                    c_geoms.append(p["g"])
+            for v in net_vias[net]:
+                if lay in via_span(v, layers_all):
+                    c_geoms.append(Point(v["x"], v["y"]).buffer(max(float(v.get("d", 0.30)) * 0.5, 0.05), quad_segs=8))
+            for s in by_layer.get(lay, []):
+                c_geoms.append(s["ls"].buffer(max(float(s.get("w", 0.0)) * 0.5, 0.005), quad_segs=4))
+            for arc in net_arcs[net]:
+                if arc.get("layer") == lay and "cx" in arc:
+                    apts = arc_polyline(arc["cx"], arc["cy"], arc["r"], arc["sa"], arc["ea"])
+                    if len(apts) >= 2:
+                        c_geoms.append(LineString(apts).buffer(max(float(arc.get("w", 0.0)) * 0.5, 0.005), quad_segs=4))
+            c_tree = STRtree(c_geoms) if c_geoms else None
+
+            for part in parts:
+                pb = part.buffer(reg_contact_tol)
+                contacted = False
+                if c_tree is not None:
+                    for ci in c_tree.query(pb):
+                        if pb.intersects(c_geoms[int(ci)]):
+                            contacted = True
+                            break
+                if not contacted:
+                    island_rids = sorted(
+                        rg["id"] for rg in valid_regs if pb.intersects(rg["g"])
+                    )
+                    rp = part.representative_point()
+                    sev = "MED" if is_gnd_net else "HIGH"
+                    add_finding(
+                        net,
+                        lay,
+                        "DEAD_COPPER_ISLAND",
+                        sev,
+                        (rp.x, rp.y),
+                        island_rids,
+                        f"floating copper island ({float(part.area):.2f} mm2) with zero pad/via/track contact on {lay}",
+                    )
+                    findings[-1]["area_mm2"] = round(float(part.area), 4)
+
+            if is_pwr_non_gnd and lay in inner_layers and len(parts) >= 2:
+                parts_sorted = sorted(parts, key=lambda g: float(g.area), reverse=True)
+                min_gap = math.inf
+                for pi in range(len(parts_sorted)):
+                    for pj in range(pi + 1, len(parts_sorted)):
+                        gd = float(parts_sorted[pi].distance(parts_sorted[pj]))
+                        if gd < min_gap:
+                            min_gap = gd
+                areas = [round(float(g.area), 2) for g in parts_sorted]
+                areas_s = ",".join(f"{a:.2f}" for a in areas[:6])
+                if len(areas) > 6:
+                    areas_s += ",..."
+                rp0 = parts_sorted[0].representative_point()
+                add_finding(
+                    net,
+                    lay,
+                    "POWER_PLANE_FRAGMENTED",
+                    "INFO",
+                    (rp0.x, rp0.y),
+                    sorted(rg["id"] for rg in valid_regs),
+                    (
+                        f"inner power plane {net} on {lay} split into {len(parts_sorted)} "
+                        f"disconnected islands (areas=[{areas_s}] mm2, min_gap={min_gap:.3f}mm)"
+                    ),
+                )
+                findings[-1].update(
+                    island_count=len(parts_sorted),
+                    areas_mm2=areas,
+                    min_gap_mm=round(min_gap, 4) if math.isfinite(min_gap) else None,
+                )
 
     summary = dict(sorted(collections.Counter(f["kind"] for f in findings).items()))
     defect_findings = [f for f in findings if f.get("severity") != "INFO"]

@@ -185,7 +185,15 @@ function draw(P) {
     if (!p.th) return;
     g.save(); g.translate(X, Y); g.rotate(ang); padPath(g, p, p.w * view.s, p.h * view.s);
     g.globalAlpha = dimA(p.net); g.fillStyle = MULTI; g.fill();
-    if (p.hole) { g.beginPath(); g.arc(0, 0, Math.max(1, p.hole / 2 * view.s), 0, 7); g.fillStyle = HOLE; g.fill(); }
+    if (p.hole_shape === 'slot' && p.slot_length && p.slot_width && p.slot_length > p.slot_width) {
+      const srot = ((p.slot_rot || 0) * Math.PI) / 180 * (view.side === 'bot' ? 1 : -1);
+      const half = (p.slot_length - p.slot_width) / 2 * view.s;
+      g.rotate(srot - ang);
+      g.strokeStyle = HOLE; g.lineWidth = Math.max(1, p.slot_width * view.s); g.lineCap = 'round';
+      g.beginPath(); g.moveTo(-half, 0); g.lineTo(half, 0); g.stroke();
+    } else if (p.hole) {
+      g.beginPath(); g.arc(0, 0, Math.max(1, p.hole / 2 * view.s), 0, 7); g.fillStyle = HOLE; g.fill();
+    }
     g.restore();
   });
   if (desOn) for (const v of d.vias) {

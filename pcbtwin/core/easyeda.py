@@ -332,6 +332,31 @@ def _extract_pad_dims(fb: dict) -> tuple[str, float, float, float, bool]:
     return shp, w_mm, h_mm, hole_mm, is_th
 
 
+def _extract_slot_meta(fb: dict, arot_deg: float, mir: bool) -> dict[str, Any] | None:
+    """Return exact slot capsule metadata ``{hole_shape, slot_length, slot_width, slot_rot}`` if slotted."""
+    hole = fb.get("hole") or {}
+    if not isinstance(hole, dict):
+        return None
+    hole_type = str(hole.get("holeType") or "").upper()
+    hw_mm = float(hole.get("width", 0.0) or 0.0) * MIL
+    hh_mm = float(hole.get("height", 0.0) or 0.0) * MIL
+    if hw_mm <= 1e-6 or hh_mm <= 1e-6:
+        return None
+    slot_len = max(hw_mm, hh_mm)
+    slot_wid = min(hw_mm, hh_mm)
+    if (hole_type != "SLOT" and abs(hw_mm - hh_mm) <= 1e-3) or (slot_len - slot_wid) <= 1e-3:
+        return None
+    rel_ang = float(fb.get("relativeAngle", 0.0) or 0.0)
+    local_hole_ang = rel_ang + (0.0 if hw_mm >= hh_mm else 90.0)
+    slot_rot = ((arot_deg - local_hole_ang) if mir else (arot_deg + local_hole_ang)) % 180.0
+    return {
+        "hole_shape": "slot",
+        "slot_length": _r4(slot_len),
+        "slot_width": _r4(slot_wid),
+        "slot_rot": _r4(slot_rot),
+    }
+
+
 def _layer_stack_from_records(records: list[tuple[dict, dict]]) -> list[tuple[int, str, str]]:
     """Return `[(easyeda_layer_id, easyeda_layer_name, twin_layer_name)]` in top-to-bottom order."""
     used_layers: dict[int, str] = {}
@@ -911,6 +936,7 @@ def build_from_records(
     # Build components and expand footprint pads using empirically verified TOP/BOT transforms
     comps: dict[str, dict] = {}
     npth_holes: list[dict[str, Any]] = []
+    seen_npth: list[tuple[float, float, float]] = []
     used_refs: set[str] = set()
     missing_fps = 0
     for idx, (cid, cb) in enumerate(raw_comps):
@@ -1035,7 +1061,6 @@ def build_from_records(
 
         silk_abs: list[tuple[float, float]] = []
         pad_corners_abs: list[tuple[float, float]] = []
-        seen_fp_npth: list[tuple[float, float, float]] = []
 
         for fh, fb in fp_doc["records"]:
             ft = fh.get("type")
@@ -1099,6 +1124,10 @@ def build_from_records(
                     "ly": _r4(ly0),
                     "lrot": _r4(lrot),
                 }
+                if is_th:
+                    slot_meta = _extract_slot_meta(fb, arot, mir)
+                    if slot_meta is not None:
+                        pad_rec.update(slot_meta)
                 if pad_poly_ring is not None:
                     pad_rec["poly"] = pad_poly_ring
                     pad_corners_abs.extend((pt[0], pt[1]) for pt in pad_poly_ring)
@@ -1143,10 +1172,10 @@ def build_from_records(
                         r_mm = hr_mil * MIL
                         if any(
                             math.hypot(hx_mm - ex, hy_mm - ey) <= 1e-3 and abs(r_mm - er) <= 1e-3
-                            for ex, ey, er in seen_fp_npth
+                            for ex, ey, er in seen_npth
                         ):
                             continue
-                        seen_fp_npth.append((hx_mm, hy_mm, r_mm))
+                        seen_npth.append((hx_mm, hy_mm, r_mm))
                         npth_holes.append(
                             {
                                 "ref": ref,
@@ -1210,6 +1239,10 @@ def build_from_records(
                 "ly": 0.0,
                 "lrot": 0.0,
             }
+            if is_th:
+                slot_meta = _extract_slot_meta(b, float(b.get("padAngle", 0.0)) % 360.0, False)
+                if slot_meta is not None:
+                    free_rec.update(slot_meta)
             if free_poly_ring is not None:
                 free_rec["poly"] = free_poly_ring
             free_pads.append(free_rec)
@@ -1289,11 +1322,48 @@ def build_from_records(
             )
         elif t == "FILL":
             lid = int(b.get("layerId", 0) or 0)
-            if lid not in cu_map:
-                continue
             if str(b.get("fillStyle", "SOLID")).upper() != "SOLID":
                 continue
-            net = str(b.get("netName") or "")
+            net = str(b.get("netName") or "").strip()
+            if lid == LAYER_MULTI and not net:
+                # Board-level net-less SOLID FILL circles on LAYER_MULTI (12) encode
+                # standalone NPTH mounting/locating holes (center and radius in mil).
+                rec_id = str(h.get("id") or "")
+                for sub in _extract_subpaths(b.get("path")):
+                    if (
+                        isinstance(sub, list)
+                        and len(sub) >= 4
+                        and str(sub[0]).upper() == "CIRCLE"
+                    ):
+                        try:
+                            hx_mil, hy_mil, hr_mil = float(sub[1]), float(sub[2]), float(sub[3])
+                        except (TypeError, ValueError):
+                            continue
+                        if hr_mil <= 1e-6:
+                            continue
+                        hx_mm = hx_mil * MIL - ox
+                        hy_mm = hy_mil * MIL - oy
+                        r_mm = hr_mil * MIL
+                        if any(
+                            math.hypot(hx_mm - ex, hy_mm - ey) <= 1e-3 and abs(r_mm - er) <= 1e-3
+                            for ex, ey, er in seen_npth
+                        ):
+                            continue
+                        seen_npth.append((hx_mm, hy_mm, r_mm))
+                        npth_holes.append(
+                            {
+                                "ref": rec_id,
+                                "x": _r4(hx_mm),
+                                "y": _r4(hy_mm),
+                                "r": _r4(r_mm),
+                                "dia": _r4(2.0 * r_mm),
+                                "kind": "npth_hole",
+                                "source": "board_fill_multi",
+                            }
+                        )
+                continue
+            if lid not in cu_map:
+                continue
             for sub in b.get("path") or []:
                 pts_mil = decode_single_polygon(sub)
                 if len(pts_mil) >= 3:

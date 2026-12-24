@@ -306,6 +306,23 @@ def effective_pad_geoms(
                 "hole": hole,
                 "side": side,
             }
+            if th and str(pad.get("hole_shape") or "").lower() == "slot":
+                sl = float(pad.get("slot_length", 0.0) or 0.0)
+                sw = float(pad.get("slot_width", 0.0) or 0.0)
+                if sl > sw > 1e-6:
+                    srot = float(pad.get("slot_rot", arot) or 0.0)
+                    if ov is not None:
+                        base_rot = float(comp.get("rot", 0.0))
+                        base_mir = bool(comp.get("mirror", False))
+                        if mir == base_mir:
+                            srot = (srot + (rot - base_rot)) % 180.0
+                        else:
+                            rel_s = srot - float(pad.get("arot", 0.0))
+                            srot = (arot - rel_s) % 180.0
+                    rec["hole_shape"] = "slot"
+                    rec["slot_length"] = sl
+                    rec["slot_width"] = sw
+                    rec["slot_rot"] = srot % 180.0
             if eff_poly is not None:
                 rec["poly"] = eff_poly
             out.append(rec)

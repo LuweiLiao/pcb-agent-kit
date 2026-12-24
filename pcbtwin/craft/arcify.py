@@ -171,7 +171,11 @@ def arcify_route(
                 all_net_names.add(bn)
                 if bn not in replace_set:
                     active_nets.add(bn)
-        locked_pairs = auto_detect_diff_pairs(all_net_names, active_nets=active_nets)
+        locked_pairs = auto_detect_diff_pairs(
+            all_net_names,
+            active_nets=active_nets,
+            comps=board.get("comps"),
+        )
         for np_name, nn_name in locked_pairs:
             frozen_nets.add(np_name)
             frozen_nets.add(nn_name)
@@ -787,6 +791,10 @@ def arcify_route(
 
     def setup(t: dict[str, Any]) -> None:
         tid = t["id"]
+        for k in [key for key in init_sharp_reason if key[0] == tid]:
+            init_sharp_reason.pop(k, None)
+        for k in [key for key in post_relax_sharp_reason if key[0] == tid]:
+            post_relax_sharp_reason.pop(k, None)
         if tid in frozen_track_ids:
             P_raw = [(float(p[0]), float(p[1])) for p in t.get("pts", [])]
             pp[tid] = P_raw
@@ -1016,6 +1024,39 @@ def arcify_route(
             if not changed:
                 break
 
+    def _unmerge_zero_radius_chamfers(track_list: list[dict[str, Any]]) -> bool:
+        """Restore original chamfer vertices whenever a merged corner ends up at r_use == 0."""
+        any_changed = False
+        for t_item in track_list:
+            tid_item = t_item["id"]
+            if tid_item in frozen_track_ids:
+                continue
+            while True:
+                to_unmerge = []
+                for i_c in range(1, len(pp[tid_item]) - 1):
+                    kind_c, si_c = srci[tid_item][i_c - 1]
+                    if (
+                        kind_c == "M"
+                        and r_rad[tid_item][i_c - 1][1] < min_radius_mm - 1e-9
+                        and si_c not in unmerge[tid_item]
+                    ):
+                        to_unmerge.append(si_c)
+                if not to_unmerge:
+                    break
+                any_changed = True
+                for si_c in to_unmerge:
+                    unmerge[tid_item].add(si_c)
+                for gk in {group_of[k] for k in list(group_of) if k[0] == tid_item}:
+                    dissolve(gk)
+                setup(t_item)
+                relax_tangents([t_item])
+                for i_c in range(1, len(pp[tid_item]) - 1):
+                    th_c, r_c = r_rad[tid_item][i_c - 1]
+                    if th_c >= 1e-3 and r_c < min_radius_mm - 1e-9:
+                        if (tid_item, i_c) not in init_sharp_reason:
+                            post_relax_sharp_reason[(tid_item, i_c)] = "tangent_relaxed"
+        return any_changed
+
     # Relax adjacent corner tangent budgets so consecutive arcs never overlap on a leg.
     relax_tangents()
     for t in tracks:
@@ -1027,6 +1068,7 @@ def arcify_route(
             if th_i >= 1e-3 and r_i < min_radius_mm - 1e-9:
                 if (tid, i) not in init_sharp_reason:
                     post_relax_sharp_reason[(tid, i)] = "tangent_relaxed"
+    _unmerge_zero_radius_chamfers(tracks)
 
     for t in tracks:
         tid = t["id"]
@@ -1192,6 +1234,7 @@ def arcify_route(
             if it >= 35 and tid not in done:
                 for k in range(1, len(pp[tid]) - 1):
                     r_rad[tid][k - 1] = (r_rad[tid][k - 1][0], 0.0)
+                _unmerge_zero_radius_chamfers([t])
                 geo[tid] = build_geom(t, pp[tid], r_rad[tid], srci[tid])
                 done.add(tid)
 

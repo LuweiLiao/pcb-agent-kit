@@ -435,7 +435,53 @@ def check_fab_dfm(
 
     violations: list[dict[str, Any]] = []
 
-    # 1. DRILL_TO_DRILL check across vias, TH pads, and optional board["holes"]
+    # 1. DRILL_TO_DRILL check across vias, TH pads (capsule for slotted), and optional board["holes"]
+    def _build_drill_entry(
+        *,
+        did: str,
+        kind: str,
+        net: str,
+        x: float,
+        y: float,
+        hole_mm: float,
+        ref: str = "",
+        hole_shape: str = "",
+        slot_length: float = 0.0,
+        slot_width: float = 0.0,
+        slot_rot: float = 0.0,
+    ) -> dict[str, Any]:
+        is_slot = hole_shape == "slot" and slot_length > slot_width > 1e-6 and (slot_length - slot_width) > 1e-3
+        if is_slot:
+            half_seg = (slot_length - slot_width) * 0.5
+            rad = math.radians(slot_rot)
+            dx, dy = half_seg * math.cos(rad), half_seg * math.sin(rad)
+            geom = LineString([(x - dx, y - dy), (x + dx, y + dy)]).buffer(
+                slot_width * 0.5, quad_segs=16
+            )
+            eff_r = slot_length * 0.5
+        else:
+            eff_r = hole_mm * 0.5
+            geom = Point(x, y).buffer(eff_r, quad_segs=16)
+        entry: dict[str, Any] = {
+            "id": did,
+            "kind": kind,
+            "net": net,
+            "x": x,
+            "y": y,
+            "r": eff_r,
+            "hole_mm": hole_mm,
+            "is_slot": is_slot,
+            "geom": geom,
+        }
+        if ref:
+            entry["ref"] = ref
+        if is_slot:
+            entry["hole_shape"] = "slot"
+            entry["slot_length"] = slot_length
+            entry["slot_width"] = slot_width
+            entry["slot_rot"] = slot_rot
+        return entry
+
     drills: list[dict[str, Any]] = []
     for v in vias:
         net = str(v.get("net") or "")
@@ -444,15 +490,14 @@ def check_fab_dfm(
         hole_d = float(v.get("h", 0.0))
         if hole_d > 1e-6:
             drills.append(
-                {
-                    "id": f"via:{v['id']}",
-                    "kind": "via",
-                    "net": net,
-                    "x": float(v["x"]),
-                    "y": float(v["y"]),
-                    "r": hole_d * 0.5,
-                    "hole_mm": hole_d,
-                }
+                _build_drill_entry(
+                    did=f"via:{v['id']}",
+                    kind="via",
+                    net=net,
+                    x=float(v["x"]),
+                    y=float(v["y"]),
+                    hole_mm=hole_d,
+                )
             )
     for p in pads:
         if p["net"] in skip:
@@ -460,36 +505,42 @@ def check_fab_dfm(
         if p["th"] and float(p["hole"]) > 1e-6:
             hole_d = float(p["hole"])
             drills.append(
-                {
-                    "id": f"pad:{p['id']}",
-                    "kind": "th_pad",
-                    "ref": p["ref"],
-                    "net": p["net"],
-                    "x": float(p["c"][0]),
-                    "y": float(p["c"][1]),
-                    "r": hole_d * 0.5,
-                    "hole_mm": hole_d,
-                }
+                _build_drill_entry(
+                    did=f"pad:{p['id']}",
+                    kind="th_pad",
+                    ref=p["ref"],
+                    net=p["net"],
+                    x=float(p["c"][0]),
+                    y=float(p["c"][1]),
+                    hole_mm=hole_d,
+                    hole_shape=str(p.get("hole_shape") or ""),
+                    slot_length=float(p.get("slot_length", 0.0) or 0.0),
+                    slot_width=float(p.get("slot_width", 0.0) or 0.0),
+                    slot_rot=float(p.get("slot_rot", p.get("arot", 0.0)) or 0.0),
+                )
             )
     for idx, mh in enumerate(board_eff.get("holes", [])):
         if isinstance(mh, dict):
             hd = float(mh.get("h", mh.get("hole", mh.get("d", 0.0))))
             if hd > 1e-6:
                 drills.append(
-                    {
-                        "id": str(mh.get("id", f"hole:{idx}")),
-                        "kind": "mech_hole",
-                        "net": str(mh.get("net") or ""),
-                        "x": float(mh["x"]),
-                        "y": float(mh["y"]),
-                        "r": hd * 0.5,
-                        "hole_mm": hd,
-                    }
+                    _build_drill_entry(
+                        did=str(mh.get("id", f"hole:{idx}")),
+                        kind="mech_hole",
+                        net=str(mh.get("net") or ""),
+                        x=float(mh["x"]),
+                        y=float(mh["y"]),
+                        hole_mm=hd,
+                        hole_shape=str(mh.get("hole_shape") or ""),
+                        slot_length=float(mh.get("slot_length", 0.0) or 0.0),
+                        slot_width=float(mh.get("slot_width", 0.0) or 0.0),
+                        slot_rot=float(mh.get("slot_rot", 0.0) or 0.0),
+                    )
                 )
 
     if len(drills) >= 2 and min_hole_gap_mm > 0.0:
         query_geoms = [
-            Point(d["x"], d["y"]).buffer(d["r"] + min_hole_gap_mm * 0.5 + 0.01, quad_segs=8)
+            d["geom"].buffer(min_hole_gap_mm * 0.5 + 0.01, quad_segs=8)
             for d in drills
         ]
         dtree = STRtree(query_geoms)
@@ -499,7 +550,10 @@ def check_fab_dfm(
                     continue
                 db = drills[j]
                 cdist = math.hypot(da["x"] - db["x"], da["y"] - db["y"])
-                edge_gap = cdist - da["r"] - db["r"]
+                if da["is_slot"] or db["is_slot"]:
+                    edge_gap = float(da["geom"].distance(db["geom"]))
+                else:
+                    edge_gap = cdist - da["r"] - db["r"]
                 if edge_gap < min_hole_gap_mm - 1e-6:
                     same_comp = (
                         da["kind"] == "th_pad"
@@ -520,6 +574,10 @@ def check_fab_dfm(
                         "x": round((da["x"] + db["x"]) * 0.5, 4),
                         "y": round((da["y"] + db["y"]) * 0.5, 4),
                     }
+                    if da["is_slot"]:
+                        item["hole_shape_a"] = "slot"
+                    if db["is_slot"]:
+                        item["hole_shape_b"] = "slot"
                     if same_comp:
                         item["same_component"] = True
                     violations.append(item)

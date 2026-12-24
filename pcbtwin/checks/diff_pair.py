@@ -48,7 +48,7 @@ _DQS_P_RE = re.compile(r"^(.*DQS\d*)P(\d*)$", re.IGNORECASE)
 _FPGA_L_P_RE = re.compile(r"^((?:[A-Z0-9]+[_-])+L\d+)P(\d*)$", re.IGNORECASE)
 _IO_L_P_RE = re.compile(r"^(IO_L\d+)P(_[A-Z0-9_]+)?$", re.IGNORECASE)
 _SERDES_ROLE_P_RE = re.compile(r"^(.*(?:^|[_-])(?:TX|RX)\d*)P(\d*)$", re.IGNORECASE)
-_ROLE_P_RE = re.compile(r"^(.*(?:RX|TX|CK|CLK|IN|OUT|LANE|SDAT|DATA|DAT|D|CH)\d*)P(\d*)$", re.IGNORECASE)
+_ROLE_P_RE = re.compile(r"^(.*(?:RX|TX|CK|CLK|IN|OUT|AUX|LANE|SDAT|DATA|DAT|D|CH)\d*)P(\d*)$", re.IGNORECASE)
 _TR_P_RE = re.compile(r"^(.*[_-])([TR])P(\d*)$", re.IGNORECASE)
 _NET_ROLE_P_RE = re.compile(
     r"^(.*(?:MDI|ETH|LAN|PHY|SGMII|RGMII|RMII|MII)\d*[_-]?[TR]?)P(\d*)$",
@@ -132,15 +132,208 @@ def _pair_candidates(net_name: str) -> list[str]:
 
 
 _XTAL_EXCLUDE_RE = re.compile(r"(?:^|_)(?:XTAL|XOSC|OSC\d*)(?:_|$)", re.IGNORECASE)
+_PASSIVE_REF_RE = re.compile(r"^([CR])\d+[A-Z]?$", re.IGNORECASE)
+_NON_SIGNAL_NET_RE = re.compile(
+    r"^(?:A|D|P|S)?GND\d*$|^CHASSIS$|^EARTH$|^NC$|^DNP$|^OPEN$|"
+    r"^(?:[A-Z]*V(?:DD|CC|SS|BUS|BAT|IN|OUT|SYS|REF|CORE|CAP)[A-Z0-9_]*)$|"
+    r"^\+?\d+(?:[._V]\d+)?V?\d*$|^PWR(?:_|$)|"
+    r"(?:^|_)(?:GND|AGND|DGND|PGND|VSS|VDD|VCC|AVDD|DVDD|PVDD|VBUS|VBAT|VREF|NC|3V3|5V|1V8|1V2|1V0|0V9|12V|24V)(?:_|$)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_passive_value(cls: str, comp: dict[str, Any]) -> str:
+    """Normalize a 2-pin capacitor/resistor value for cross-notation matching."""
+    params = comp.get("params") if isinstance(comp.get("params"), dict) else {}
+    raw = str(
+        comp.get("comment")
+        or comp.get("value")
+        or comp.get("val")
+        or params.get("Value")
+        or ""
+    ).strip()
+    if not raw:
+        return ""
+    s = (
+        raw.lower()
+        .replace(" ", "")
+        .replace("µ", "u")
+        .replace("μ", "u")
+        .replace("ω", "ohm")
+        .replace("Ω", "ohm")
+    )
+    if cls == "C":
+        m = re.match(r"^(\d+(?:\.\d+)?)(p|n|u|m)f?$", s)
+        if m:
+            mult = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3}[m.group(2)]
+            return f"C:{float(m.group(1)) * mult:.6g}"
+        m_f = re.match(r"^(\d+(?:\.\d+)?)f$", s)
+        if m_f:
+            return f"C:{float(m_f.group(1)):.6g}"
+        m_eu = re.match(r"^(\d+)(p|n|u|m)(\d+)$", s)
+        if m_eu:
+            mult = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3}[m_eu.group(2)]
+            return f"C:{float(m_eu.group(1) + '.' + m_eu.group(3)) * mult:.6g}"
+    elif cls == "R":
+        m = re.match(r"^(\d+(?:\.\d+)?)(m|k|r|ohm)?(?:ohm)?$", s)
+        if m:
+            mult = {"m": 1e-3, "k": 1e3, "r": 1.0, "ohm": 1.0, None: 1.0}[m.group(2)]
+            return f"R:{float(m.group(1)) * mult:.6g}"
+        m_eu = re.match(r"^(\d+)(r|k|m)(\d+)$", s)
+        if m_eu:
+            mult = {"r": 1.0, "k": 1e3, "m": 1e-3}[m_eu.group(2)]
+            return f"R:{float(m_eu.group(1) + '.' + m_eu.group(3)) * mult:.6g}"
+    return f"{cls}:{s}"
+
+
+def _extract_board_nets(board: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Extract (all_nets, routed_nets) from a board dict."""
+    all_nets: set[str] = {str(n) for n in (board.get("nets") or {}) if n}
+    routed_nets: set[str] = set()
+    for c in (board.get("comps") or {}).values():
+        if not isinstance(c, dict):
+            continue
+        for pd in c.get("pads") or []:
+            n = str(pd.get("net") or "")
+            if n:
+                all_nets.add(n)
+    for t in board.get("tracks") or []:
+        n = str(t.get("net") or "") if isinstance(t, dict) else (str(t[1] or "") if len(t) > 1 else "")
+        if n:
+            all_nets.add(n)
+            routed_nets.add(n)
+    for a in board.get("arcs") or []:
+        n = str(a.get("net") or "") if isinstance(a, dict) else (str(a[1] or "") if len(a) > 1 else "")
+        if n:
+            all_nets.add(n)
+            routed_nets.add(n)
+    for v in board.get("vias") or []:
+        n = str(v.get("net") or "") if isinstance(v, dict) else (str(v[4] or "") if len(v) > 4 else "")
+        if n:
+            all_nets.add(n)
+            routed_nets.add(n)
+    for reg in board.get("regions") or []:
+        n = str(reg.get("net") or "") if isinstance(reg, dict) else (str(reg[1] or "") if len(reg) > 1 else "")
+        if n:
+            all_nets.add(n)
+    return all_nets, routed_nets
+
+
+def _extend_via_series_passives(
+    pairs: list[tuple[str, str]],
+    used: set[str],
+    comps: dict[str, Any],
+    *,
+    active_nets: set[str] | None = None,
+    max_comp_fanout: int = 4,
+) -> None:
+    """Extend detected differential pairs across matched 2-pin series C/R passives."""
+    if not pairs or not comps:
+        return
+
+    net_refs: dict[str, set[str]] = collections.defaultdict(set)
+    # net -> [(ref, cls, norm_val, norm_pkg, dnp_flag, opposite_net)]
+    passives_by_net: dict[str, list[tuple[str, str, str, str, bool, str]]] = collections.defaultdict(list)
+    for ref in sorted(comps):
+        comp = comps[ref]
+        if not isinstance(comp, dict):
+            continue
+        for pd in comp.get("pads") or []:
+            n = str(pd.get("net") or "")
+            if n:
+                net_refs[n].add(str(ref))
+        rm = _PASSIVE_REF_RE.match(str(ref))
+        if not rm:
+            continue
+        cls = rm.group(1).upper()
+        pin_nets: dict[str, set[str]] = collections.defaultdict(set)
+        for pd in comp.get("pads") or []:
+            pin = str(pd.get("pin") or "")
+            net = str(pd.get("net") or "")
+            pin_nets[pin].add(net)
+        if len(pin_nets) != 2:
+            continue
+        resolved = [next(iter(s)) for s in pin_nets.values() if len(s) == 1]
+        if len(resolved) != 2:
+            continue
+        n0, n1 = resolved
+        if not n0 or not n1 or n0 == n1:
+            continue
+        if _NON_SIGNAL_NET_RE.search(n0) or _NON_SIGNAL_NET_RE.search(n1):
+            continue
+        norm_val = _normalize_passive_value(cls, comp)
+        norm_pkg = str(comp.get("pkg") or comp.get("footprint") or "").strip().lower()
+        if not norm_val and not norm_pkg:
+            continue
+        dnp_flag = bool(comp.get("dnp"))
+        passives_by_net[n0].append((str(ref), cls, norm_val, norm_pkg, dnp_flag, n1))
+        passives_by_net[n1].append((str(ref), cls, norm_val, norm_pkg, dnp_flag, n0))
+
+    if not passives_by_net:
+        return
+
+    queue_idx = 0
+    while queue_idx < len(pairs):
+        net_p, net_n = pairs[queue_idx]
+        queue_idx += 1
+        if _NON_SIGNAL_NET_RE.search(net_p) or _NON_SIGNAL_NET_RE.search(net_n):
+            continue
+        cp_list = passives_by_net.get(net_p)
+        cn_list = passives_by_net.get(net_n)
+        if not cp_list or not cn_list:
+            continue
+        by_sig_p: dict[tuple[str, str, str, bool], list[tuple[str, str]]] = collections.defaultdict(list)
+        by_sig_n: dict[tuple[str, str, str, bool], list[tuple[str, str]]] = collections.defaultdict(list)
+        for ref, cls, norm_val, norm_pkg, dnp_flag, out_net in cp_list:
+            if out_net in used or len(net_refs.get(out_net, ())) > max_comp_fanout:
+                continue
+            if active_nets is not None and out_net not in active_nets:
+                continue
+            by_sig_p[(cls, norm_val, norm_pkg, dnp_flag)].append((ref, out_net))
+        for ref, cls, norm_val, norm_pkg, dnp_flag, out_net in cn_list:
+            if out_net in used or len(net_refs.get(out_net, ())) > max_comp_fanout:
+                continue
+            if active_nets is not None and out_net not in active_nets:
+                continue
+            by_sig_n[(cls, norm_val, norm_pkg, dnp_flag)].append((ref, out_net))
+        for sig in sorted(set(by_sig_p) & set(by_sig_n)):
+            p_matches = by_sig_p[sig]
+            n_matches = by_sig_n[sig]
+            # Only follow unambiguous matched pairs (skips parallel/multi-branch parts).
+            if len(p_matches) != 1 or len(n_matches) != 1:
+                continue
+            ref_p, out_p = p_matches[0]
+            ref_n, out_n = n_matches[0]
+            if ref_p == ref_n or out_p == out_n or out_p in used or out_n in used:
+                continue
+            pairs.append((out_p, out_n))
+            used.add(out_p)
+            used.add(out_n)
 
 
 def auto_detect_diff_pairs(
-    net_names: set[str] | list[str],
+    net_names: set[str] | list[str] | dict[str, Any],
     *,
     active_nets: set[str] | None = None,
+    comps: dict[str, Any] | None = None,
 ) -> list[tuple[str, str]]:
-    """Auto-detect ``(net_p, net_n)`` differential pairs from net names."""
-    all_nets = sorted({str(n) for n in net_names if n})
+    """Auto-detect ``(net_p, net_n)`` differential pairs from net names and optional 2-pin series passives.
+
+    Accepts either a collection of net names (legacy signature) or a full ``board`` dict.
+    When component metadata is provided (via ``board`` or ``comps=...``), detected pairs are
+    also extended across unambiguous matched 2-pin series capacitors/resistors (e.g. AC-coupling
+    caps or series damping resistors), rejecting power/GND/NC and high-fanout nets.
+    """
+    if isinstance(net_names, dict):
+        board_all, board_routed = _extract_board_nets(net_names)
+        if comps is None:
+            raw_comps = net_names.get("comps")
+            comps = raw_comps if isinstance(raw_comps, dict) else None
+        if active_nets is None and board_routed:
+            active_nets = board_routed
+        all_nets = sorted(board_all)
+    else:
+        all_nets = sorted({str(n) for n in net_names if n})
     by_lower: dict[str, str] = {}
     for n in all_nets:
         by_lower.setdefault(n.lower(), n)
@@ -163,6 +356,8 @@ def auto_detect_diff_pairs(
             used.add(n)
             used.add(match)
             break
+    if comps:
+        _extend_via_series_passives(pairs, used, comps, active_nets=active_nets)
     return pairs
 
 
@@ -729,6 +924,184 @@ def _sample_coupling_gaps(
     }
 
 
+def _detect_split_layer_runs(
+    segs_p: dict[str, list[dict[str, Any]]],
+    segs_n: dict[str, list[dict[str, Any]]],
+    net_p: str,
+    net_n: str,
+    *,
+    split_layer_min_mm: float = 0.50,
+    coupling_window_mm: float = 1.50,
+    max_swap_crossover_mm: float = 2.0,
+    sample_step_mm: float = 0.10,
+    min_parallel_cos: float = 0.50,
+) -> list[dict[str, Any]]:
+    """Detect decoupled single-layer runs where one leg travels on a layer lacking its partner.
+
+    A same-layer companion match requires both proximity (``<= coupling_window_mm``) and
+    roughly co-directional local tangents (``|cos(theta)| >= min_parallel_cos``) so that a
+    perpendicular terminated trunk on the same layer cannot mask an uncoupled split bridge.
+    Short symmetric transverse X-swap bridges (``<= max_swap_crossover_mm`` intersecting the
+    companion leg on another layer in XY with point-like crossing ``length <= 0.30 mm``) are
+    exempted only when no nearby non-crossing split-layer run exists on the partner leg.
+    """
+    from shapely.ops import unary_union
+
+    def _tangent_at_dist(ls: LineString, dist: float) -> tuple[float, float]:
+        ln = float(ls.length)
+        if ln <= 1e-9:
+            return (0.0, 0.0)
+        delta = min(0.05, ln * 0.25)
+        p0 = ls.interpolate(max(0.0, dist - delta))
+        p1 = ls.interpolate(min(ln, dist + delta))
+        dx, dy = float(p1.x - p0.x), float(p1.y - p0.y)
+        mag = math.hypot(dx, dy)
+        return (dx / mag, dy / mag) if mag > 1e-9 else (0.0, 0.0)
+
+    out: list[dict[str, Any]] = []
+    raw_candidates: list[dict[str, Any]] = []
+    for src_segs, dst_segs, src_net, dst_net in (
+        (segs_p, segs_n, net_p, net_n),
+        (segs_n, segs_p, net_n, net_p),
+    ):
+        dst_trees = {
+            lay: (rs, STRtree([r["ls"] for r in rs]))
+            for lay, rs in dst_segs.items()
+            if rs
+        }
+        dst_unions = {
+            lay: unary_union([r["ls"] for r in rs])
+            for lay, rs in dst_segs.items()
+            if rs
+        }
+        for lay, src_list in sorted(src_segs.items()):
+            if not src_list:
+                continue
+            # Group connected segments of src_net on this layer (<= 0.05 mm touch tolerance)
+            n_src = len(src_list)
+            seen = [False] * n_src
+            s_tree = STRtree([r["ls"] for r in src_list])
+            same_pair = dst_trees.get(lay)
+            other_lays = [ol for ol in sorted(dst_trees) if ol != lay]
+            layer_absent = lay not in dst_trees
+
+            for i in range(n_src):
+                if seen[i]:
+                    continue
+                comp_idx = [i]
+                seen[i] = True
+                stack = [i]
+                while stack:
+                    cur = stack.pop()
+                    cg = src_list[cur]["ls"]
+                    for nb_i in s_tree.query(cg.buffer(0.05)):
+                        ni = int(nb_i)
+                        if not seen[ni] and cg.distance(src_list[ni]["ls"]) <= 0.05:
+                            seen[ni] = True
+                            comp_idx.append(ni)
+                            stack.append(ni)
+                comp_recs = [src_list[k] for k in comp_idx]
+                comp_len = sum(r["len"] for r in comp_recs)
+                if comp_len < split_layer_min_mm:
+                    continue
+
+                split_len = 0.0
+                split_pts: list[tuple[float, float]] = []
+                min_other_dist = math.inf
+                matched_other_layers: set[str] = set()
+                for rec in comp_recs:
+                    ls = rec["ls"]
+                    ls_len = float(ls.length)
+                    n_steps = max(2, int(math.ceil(rec["len"] / max(sample_step_mm, 0.05))) + 1)
+                    split_hits = 0
+                    for k in range(n_steps):
+                        frac = k / (n_steps - 1)
+                        pt = ls.interpolate(frac, normalized=True)
+                        ut = _tangent_at_dist(ls, frac * ls_len)
+                        same_ok = False
+                        if same_pair is not None:
+                            d_list, d_tree = same_pair
+                            for di in d_tree.query(pt.buffer(coupling_window_mm)):
+                                dls = d_list[int(di)]["ls"]
+                                if pt.distance(dls) <= coupling_window_mm:
+                                    if min_parallel_cos > 0.0 and ut != (0.0, 0.0):
+                                        dt = _tangent_at_dist(dls, float(dls.project(pt)))
+                                        if dt != (0.0, 0.0) and abs(ut[0] * dt[0] + ut[1] * dt[1]) < min_parallel_cos:
+                                            continue
+                                    same_ok = True
+                                    break
+                        if same_ok:
+                            continue
+                        near_other = False
+                        for ol in other_lays:
+                            d_list, d_tree = dst_trees[ol]
+                            for di in d_tree.query(pt.buffer(coupling_window_mm)):
+                                od = float(pt.distance(d_list[int(di)]["ls"]))
+                                if od < min_other_dist:
+                                    min_other_dist = od
+                                if od <= coupling_window_mm:
+                                    near_other = True
+                                    matched_other_layers.add(ol)
+                        if layer_absent or near_other:
+                            split_hits += 1
+                            split_pts.append((float(pt.x), float(pt.y)))
+                    split_len += rec["len"] * (split_hits / n_steps)
+
+                if split_len < split_layer_min_mm:
+                    continue
+
+                u_comp = unary_union([r["ls"] for r in comp_recs])
+                u_split = unary_union([Point(p) for p in split_pts]) if split_pts else u_comp
+                crosses_other = False
+                if comp_len <= max_swap_crossover_mm:
+                    for ol in other_lays:
+                        inter = u_comp.intersection(dst_unions[ol])
+                        if not inter.is_empty and float(inter.length) <= 0.30:
+                            crosses_other = True
+                            break
+
+                rep = u_comp.representative_point()
+                px, py = split_pts[0] if split_pts else (float(rep.x), float(rep.y))
+                if not math.isfinite(min_other_dist):
+                    for ol in other_lays:
+                        od = float(u_comp.distance(dst_unions[ol]))
+                        if od < min_other_dist:
+                            min_other_dist = od
+                raw_candidates.append(
+                    {
+                        "net": src_net,
+                        "partner_net": dst_net,
+                        "layer": lay,
+                        "other_layers": sorted(matched_other_layers) or other_lays,
+                        "split_len_mm": round(split_len, 4),
+                        "comp_len_mm": round(comp_len, 4),
+                        "min_other_dist_mm": round(min_other_dist, 4) if math.isfinite(min_other_dist) else None,
+                        "layer_absent": layer_absent,
+                        "x": round(px, 4),
+                        "y": round(py, 4),
+                        "_u_comp": u_comp,
+                        "_u_split": u_split,
+                        "_crosses_other": crosses_other,
+                    }
+                )
+
+    # Exempt compact transverse X-swap crossover bridges ONLY when the companion leg
+    # does not simultaneously carry a nearby decoupled non-crossing split-layer run.
+    for cand in raw_candidates:
+        if cand["_crosses_other"]:
+            has_partner_split = any(
+                other["net"] == cand["partner_net"]
+                and other["layer"] != cand["layer"]
+                and not other["_crosses_other"]
+                and cand["_u_split"].distance(other["_u_split"]) <= coupling_window_mm
+                for other in raw_candidates
+            )
+            if not has_partner_split:
+                continue
+        out.append({k: v for k, v in cand.items() if not k.startswith("_")})
+    return out
+
+
 def _find_typec_ab_connector(
     pads_p: list[dict[str, Any]],
     pads_n: list[dict[str, Any]],
@@ -969,7 +1342,11 @@ def check_diff_pairs(
             seen_pairs.add(key)
     use_auto = (not pairs) if auto is None else bool(auto)
     if use_auto:
-        for p_net, n_net in auto_detect_diff_pairs(all_net_names, active_nets=active_nets):
+        for p_net, n_net in auto_detect_diff_pairs(
+            all_net_names,
+            active_nets=active_nets,
+            comps=board.get("comps"),
+        ):
             key = frozenset((p_net, n_net))
             if key not in seen_pairs:
                 selected_pairs.append((p_net, n_net))
@@ -1330,6 +1707,41 @@ def check_diff_pairs(
                 f"asymmetric layer-transition via count: {net_p}={len(vp)} vs {net_n}={len(vn)}",
                 metrics={"via_count_p": len(vp), "via_count_n": len(vn)},
             )
+
+        # Split-layer decoupled routing check (tighter coupled-pair window than outlier sampling)
+        split_runs = _detect_split_layer_runs(
+            segs_p,
+            segs_n,
+            net_p,
+            net_n,
+            split_layer_min_mm=0.50,
+            coupling_window_mm=min(float(coupling_window_mm), 1.50),
+        )
+        if split_runs:
+            report["split_layer_runs"] = split_runs
+            for sr in split_runs:
+                ol_s = ",".join(sr["other_layers"]) or "none"
+                d_txt = (
+                    f", lateral={sr['min_other_dist_mm']:.3f}mm"
+                    if sr.get("min_other_dist_mm") is not None
+                    else ""
+                )
+                _add_finding(
+                    pair_label,
+                    net_p,
+                    net_n,
+                    "DIFF_SPLIT_LAYER",
+                    "HIGH",
+                    (
+                        f"split-layer differential routing: {sr['net']} runs "
+                        f"{sr['split_len_mm']:.3f}mm on {sr['layer']} without matched "
+                        f"{sr['partner_net']} companion (partner on {ol_s}{d_txt})"
+                    ),
+                    layer=str(sr["layer"]),
+                    x=sr["x"],
+                    y=sr["y"],
+                    metrics=sr,
+                )
 
         pair_reports.append(report)
 

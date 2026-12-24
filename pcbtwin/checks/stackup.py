@@ -641,6 +641,26 @@ def audit_stackup(
                 }
             )
 
+    # 1c. Missing/zero dielectric permittivity guard (avoid silent Dk=4.2 fallback)
+    missing_dk_layers = [
+        str(r.get("name") or f"layer_{i}")
+        for i, r in enumerate(diel_rows)
+        if r.get("dk") is None or float(r.get("dk") or 0.0) <= 0.0
+    ]
+    if missing_dk_layers:
+        findings.append(
+            {
+                "code": "MISSING_DK",
+                "severity": "warning",
+                "layers": missing_dk_layers,
+                "fallback_dk": 4.2,
+                "message": (
+                    f"Dielectric layer(s) {', '.join(missing_dk_layers)} have missing/zero Dk; "
+                    "impedance calculations fall back to default Dk=4.2 until explicit laminate Dk is set."
+                ),
+            }
+        )
+
     # 2. Dielectric & copper mirror symmetry (excluding soldermask)
 
     for i in range(len(diel_rows) // 2):
