@@ -135,8 +135,31 @@ def decode_single_polygon(poly: list) -> list[tuple[float, float]]:
         # ["R", x, y, width, height, rot?, cornerRadius?] (x, y is top-left in EasyEDA)
         x, y, w, h = float(poly[1]), float(poly[2]), float(poly[3]), float(poly[4])
         rot = float(poly[5]) if len(poly) >= 6 and poly[5] is not None else 0.0
+        cr_raw = float(poly[6]) if len(poly) >= 7 and poly[6] is not None else 0.0
         # Local corners relative to top-left (y goes downward by h in EasyEDA R spec)
-        raw = [(0.0, 0.0), (w, 0.0), (w, -h), (0.0, -h)]
+        if cr_raw > 1e-6 and abs(w) > 1e-9 and abs(h) > 1e-9:
+            sx = 1.0 if w >= 0.0 else -1.0
+            sy = -1.0 if h >= 0.0 else 1.0
+            aw, ah = abs(w), abs(h)
+            rr = min(cr_raw, aw / 2.0, ah / 2.0)
+            segs_per_corner = 8
+            corners = (
+                (aw - rr, rr, -math.pi / 2.0, 0.0),
+                (aw - rr, ah - rr, 0.0, math.pi / 2.0),
+                (rr, ah - rr, math.pi / 2.0, math.pi),
+                (rr, rr, math.pi, 1.5 * math.pi),
+            )
+            raw = []
+            for ccx, ccy, a_start, a_end in corners:
+                for k in range(segs_per_corner + 1):
+                    ang = a_start + (a_end - a_start) * k / segs_per_corner
+                    pt = (sx * (ccx + rr * math.cos(ang)), sy * (ccy + rr * math.sin(ang)))
+                    if not raw or math.hypot(pt[0] - raw[-1][0], pt[1] - raw[-1][1]) > 1e-9:
+                        raw.append(pt)
+            if len(raw) >= 2 and math.hypot(raw[0][0] - raw[-1][0], raw[0][1] - raw[-1][1]) <= 1e-9:
+                raw.pop()
+        else:
+            raw = [(0.0, 0.0), (w, 0.0), (w, -h), (0.0, -h)]
         if abs(rot) < 1e-6:
             return [(x + px, y + py) for px, py in raw]
         rad = math.radians(rot)
@@ -887,6 +910,7 @@ def build_from_records(
 
     # Build components and expand footprint pads using empirically verified TOP/BOT transforms
     comps: dict[str, dict] = {}
+    npth_holes: list[dict[str, Any]] = []
     used_refs: set[str] = set()
     missing_fps = 0
     for idx, (cid, cb) in enumerate(raw_comps):
@@ -1011,6 +1035,7 @@ def build_from_records(
 
         silk_abs: list[tuple[float, float]] = []
         pad_corners_abs: list[tuple[float, float]] = []
+        seen_fp_npth: list[tuple[float, float, float]] = []
 
         for fh, fb in fp_doc["records"]:
             ft = fh.get("type")
@@ -1091,6 +1116,48 @@ def build_from_records(
                     silk_abs.append(
                         (cx_mm + lx_mm * ce - (sy * ly_mm) * se, cy_mm + lx_mm * se + (sy * ly_mm) * ce)
                     )
+            elif (
+                ft == "FILL"
+                and int(fb.get("layerId", 0) or 0) == LAYER_MULTI
+                and str(fb.get("fillStyle", "SOLID")).upper() == "SOLID"
+                and not str(fb.get("netName") or "").strip()
+            ):
+                # EasyEDA Pro footprints encode circular NPTH locating/mounting peg holes
+                # as net-less SOLID FILL circles on LAYER_MULTI (12), radius in mil.
+                for sub in _extract_subpaths(fb.get("path")):
+                    if (
+                        isinstance(sub, list)
+                        and len(sub) >= 4
+                        and str(sub[0]).upper() == "CIRCLE"
+                    ):
+                        try:
+                            hx_mil, hy_mil, hr_mil = float(sub[1]), float(sub[2]), float(sub[3])
+                        except (TypeError, ValueError):
+                            continue
+                        if hr_mil <= 1e-6:
+                            continue
+                        lx_mm = (hx_mil - fp_ox_mil) * MIL
+                        ly_mm = (hy_mil - fp_oy_mil) * MIL
+                        hx_mm = cx_mm + lx_mm * ce - (sy * ly_mm) * se
+                        hy_mm = cy_mm + lx_mm * se + (sy * ly_mm) * ce
+                        r_mm = hr_mil * MIL
+                        if any(
+                            math.hypot(hx_mm - ex, hy_mm - ey) <= 1e-3 and abs(r_mm - er) <= 1e-3
+                            for ex, ey, er in seen_fp_npth
+                        ):
+                            continue
+                        seen_fp_npth.append((hx_mm, hy_mm, r_mm))
+                        npth_holes.append(
+                            {
+                                "ref": ref,
+                                "x": _r4(hx_mm),
+                                "y": _r4(hy_mm),
+                                "r": _r4(r_mm),
+                                "dia": _r4(2.0 * r_mm),
+                                "kind": "npth_hole",
+                                "source": "footprint_fill_multi",
+                            }
+                        )
 
         allp = silk_abs + pad_corners_abs
         if len(allp) >= 3:
@@ -1306,6 +1373,7 @@ def build_from_records(
         "pours_decoded": pours_decoded,
         "thermal_spokes_decoded": thermal_spokes_decoded,
         "cutouts": len(cutouts_abs),
+        "npth_holes": len(npth_holes),
         "keepouts": len(keepouts),
         "stray_pads": stray_pads,
         "missing_footprints": missing_fps,
@@ -1337,6 +1405,8 @@ def build_from_records(
     }
     if keepouts:
         board_out["keepouts"] = keepouts
+    if npth_holes:
+        board_out["npth_holes"] = npth_holes
     parsed_stackup = parse_easyeda_pcb_records_stackup(pcb_records, source=board_out["source"])
     if parsed_stackup is not None:
         board_out["stackup"] = parsed_stackup

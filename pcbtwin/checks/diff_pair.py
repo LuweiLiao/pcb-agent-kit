@@ -44,7 +44,11 @@ _DP_RE = re.compile(r"^((?:.*_)?)DP(\d*)$", re.IGNORECASE)
 _SHORT_DP_RE = re.compile(r"^([A-Z])DP(\d*)$", re.IGNORECASE)
 _D_P_RE = re.compile(r"^(.*_)D_P(\d*)$", re.IGNORECASE)
 _D_P_BARE_RE = re.compile(r"^D_P(\d*)$", re.IGNORECASE)
-_ROLE_P_RE = re.compile(r"^(.*(?:RX|TX|CK|CLK|IN|OUT|LANE|D|CH)\d*)P(\d*)$", re.IGNORECASE)
+_DQS_P_RE = re.compile(r"^(.*DQS\d*)P(\d*)$", re.IGNORECASE)
+_FPGA_L_P_RE = re.compile(r"^((?:[A-Z0-9]+[_-])+L\d+)P(\d*)$", re.IGNORECASE)
+_IO_L_P_RE = re.compile(r"^(IO_L\d+)P(_[A-Z0-9_]+)?$", re.IGNORECASE)
+_SERDES_ROLE_P_RE = re.compile(r"^(.*(?:^|[_-])(?:TX|RX)\d*)P(\d*)$", re.IGNORECASE)
+_ROLE_P_RE = re.compile(r"^(.*(?:RX|TX|CK|CLK|IN|OUT|LANE|SDAT|DATA|DAT|D|CH)\d*)P(\d*)$", re.IGNORECASE)
 _TR_P_RE = re.compile(r"^(.*[_-])([TR])P(\d*)$", re.IGNORECASE)
 _NET_ROLE_P_RE = re.compile(
     r"^(.*(?:MDI|ETH|LAN|PHY|SGMII|RGMII|RMII|MII)\d*[_-]?[TR]?)P(\d*)$",
@@ -59,51 +63,71 @@ _TYPEC_PKG_RE = re.compile(r"TYPE.?C|USB.?C", re.IGNORECASE)
 def _pair_candidates(net_name: str) -> list[str]:
     """Return ordered negative-partner candidate names for a positive-leg net."""
     cands: list[str] = []
+
+    def _add(cand: str) -> None:
+        if cand and cand not in cands:
+            cands.append(cand)
+
     m = _PLUS_MINUS_RE.match(net_name) or _GEN_PLUS_RE.match(net_name)
     if m:
-        cands.append(m.group(1) + "-")
+        _add(m.group(1) + "-")
     m = _D_P_BARE_RE.match(net_name)
     if m:
         sfx = m.group(1)
-        cands.extend([f"D_N{sfx}", f"D_M{sfx}"])
+        _add(f"D_N{sfx}")
+        _add(f"D_M{sfx}")
     m = _D_P_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
-        cands.extend([f"{pre}D_N{sfx}", f"{pre}D_M{sfx}"])
+        _add(f"{pre}D_N{sfx}")
+        _add(f"{pre}D_M{sfx}")
     m = _DP_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
-        cands.extend([f"{pre}DM{sfx}", f"{pre}DN{sfx}"])
+        _add(f"{pre}DM{sfx}")
+        _add(f"{pre}DN{sfx}")
     m = _SHORT_DP_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
-        cands.extend([f"{pre}DM{sfx}", f"{pre}DN{sfx}"])
+        _add(f"{pre}DM{sfx}")
+        _add(f"{pre}DN{sfx}")
+    m = _DQS_P_RE.match(net_name)
+    if m:
+        _add(f"{m.group(1)}N{m.group(2)}")
+    m = _FPGA_L_P_RE.match(net_name)
+    if m:
+        _add(f"{m.group(1)}N{m.group(2)}")
+    m = _IO_L_P_RE.match(net_name)
+    if m:
+        sfx = m.group(2) or ""
+        _add(f"{m.group(1)}N{sfx}")
+    m = _SERDES_ROLE_P_RE.match(net_name)
+    if m:
+        _add(f"{m.group(1)}N{m.group(2)}")
     m = _ROLE_P_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
-        cands.append(f"{pre}N{sfx}")
+        _add(f"{pre}N{sfx}")
     m = _TR_P_RE.match(net_name)
     if m:
         pre, role, sfx = m.group(1), m.group(2), m.group(3)
-        cands.append(f"{pre}{role}N{sfx}")
+        _add(f"{pre}{role}N{sfx}")
     m = _NET_ROLE_P_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
-        cand = f"{pre}N{sfx}"
-        if cand not in cands:
-            cands.append(cand)
+        _add(f"{pre}N{sfx}")
     m = _UNDERSCORE_P_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
-        cands.append(f"{pre}_N{sfx}")
+        _add(f"{pre}_N{sfx}")
     m = _UNDERSCORE_POS_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
-        cands.append(f"{pre}_NEG{sfx}")
+        _add(f"{pre}_NEG{sfx}")
     m = _CAN_H_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
-        cands.append(f"{pre}L{sfx}")
+        _add(f"{pre}L{sfx}")
     return cands
 
 
@@ -893,7 +917,7 @@ def check_diff_pairs(
     route: dict[str, Any] | None = None,
     *,
     pairs: list[tuple[str, str]] | None = None,
-    auto: bool = True,
+    auto: bool | None = None,
     placements: dict[str, Any] | None = None,
     skew_med_mm: float = 0.15,
     skew_high_mm: float = 0.50,
@@ -943,7 +967,8 @@ def check_diff_pairs(
         if key not in seen_pairs:
             selected_pairs.append((p_net, n_net))
             seen_pairs.add(key)
-    if auto or not pairs:
+    use_auto = (not pairs) if auto is None else bool(auto)
+    if use_auto:
         for p_net, n_net in auto_detect_diff_pairs(all_net_names, active_nets=active_nets):
             key = frozenset((p_net, n_net))
             if key not in seen_pairs:

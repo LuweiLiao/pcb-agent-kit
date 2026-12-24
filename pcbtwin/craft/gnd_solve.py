@@ -386,7 +386,7 @@ def solve_gnd_islands(
         if not (v[4] and v[4] in skip_nets):
             existing_vias.append((float(v[0]), float(v[1]), float(v[3])))
     for v in new_route.get("vias", []) or []:
-        existing_vias.append((float(v["x"]), float(v["y"]), float(v.get("h", via_h))))
+        existing_vias.append((float(v["x"]), float(v["y"]), float(v.get("h", v.get("hole", v.get("drill", via_h))))))
 
     gnd_copper: list[tuple[set[str], Any, str, str]] = [
         (o[0], o[2], o[3], o[4])

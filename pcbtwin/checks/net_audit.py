@@ -13,7 +13,8 @@ Detects autorouter and hand-routing craftsmanship defects across all nets in a
 - ``NON_ORTHO_TEE``: 3-way open-copper signal fork without a collinear straight trunk
 - ``PAD_ACUTE_NOTCH``: oblique track entering a rectangular SMD pad edge forming an exposed <75 deg concave copper acid-trap wedge
 - ``DUPLICATE_SEGMENT``: excess centerline overlap per net and layer.
-- ``DEAD_END_VIA``: non-ground annulus connected on fewer than two layers.
+- ``DEAD_END_VIA``: annulus connected on fewer than two layers (checked on GND when GND is not skipped;
+  overrides thermal-pad exemption when blocked by a ``PROHIBIT COPPER`` keepout).
 - Plus secondary checks: ``BAD_CORNER`` (non-diagonal >50 deg bend, intra-polyline or cross-track), ``TINY_SEG``, ``END_HOOK``
 """
 from __future__ import annotations
@@ -161,8 +162,8 @@ def _is_pofv_exempt_pad(
     - Explicit ``allow_pofv=True`` or pad/ref listed in ``pofv_pads``
     - Large exposed/thermal/power pads (``area >= 4.0 mm^2`` or ``min(w, h) >= 2.0 mm``)
     - BGA / FBGA / TFBGA / WLCSP / CSP ball pads
-    - Compact IC exposed thermal pads (e.g. ``QFN``/``HVSON``/``WSON`` ``EP`` / pin ``0`` with
-      ``min(w, h) >= 1.2 mm`` and ``area >= 2.0 mm^2``)
+    - Compact IC exposed thermal pads (e.g. ``QFN``/``DFN``/``SON``/``LGA``/``QFP`` ``EP`` / pin ``0`` /
+      ``pin > perimeter_pin_count`` with ``min(w, h) >= 1.2 mm``, aligned with ``DEAD_END_VIA``)
     - Connector mechanical shield/mounting anchor tabs (``pin`` in ``0/SH/SHIELD/MP/MT/MH``)
     - Bare circular ``_FREE_PADS`` testpoints (no soldered component -> no wicking/tombstoning)
     """
@@ -186,10 +187,10 @@ def _is_pofv_exempt_pad(
         return True
 
     pin_up = pin.upper()
-    if pmin >= 1.2 and parea >= 2.0 and pkg_s:
-        if pin_up in _EP_PIN_NAMES and (_THERMAL_IC_RE.search(pkg_s) or _EP_PKG_RE.search(pkg_s)):
+    if pmin >= 1.2 and pkg_s and (_THERMAL_IC_RE.search(pkg_s) or _EP_PKG_RE.search(pkg_s)):
+        if pin_up in _EP_PIN_NAMES:
             return True
-        if _EP_PKG_RE.search(pkg_s) and pin.isdigit():
+        if pin.isdigit():
             m_cnt = _IC_PIN_COUNT_RE.search(pkg_s)
             if m_cnt and int(pin) > int(m_cnt.group(1)):
                 return True
@@ -209,11 +210,21 @@ _BGA_PKG_RE = re.compile(
 )
 _EP_PKG_RE = re.compile(r"(?:^|[^A-Z0-9])EP(?:[0-9._-]|$)", re.IGNORECASE)
 _THERMAL_IC_RE = re.compile(
-    r"(?:QFN|DFN|SON|WSON|HVSON|PDFN|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)",
+    r"(?:QFN|DFN|SON|WSON|HVSON|PDFN|LGA|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)",
     re.IGNORECASE,
 )
 _IC_PIN_COUNT_RE = re.compile(
-    r"(?:QFN|DFN|SON|WSON|HVSON|PDFN|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)[-_]?(\d+)",
+    r"(?:QFN|DFN|SON|WSON|HVSON|PDFN|LGA|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)[-_]?(\d+)",
+    re.IGNORECASE,
+)
+_GND_PLANE_NET_RE = re.compile(
+    r"^(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
+    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
+    r"(?:[A-Z0-9]+[_-])*(?:GND|PGND|AGND|DGND|HGND|SGND|CGND|EARTH|CHASSIS)(?:[_-][A-Z0-9]+|\d+)*$",
+    re.IGNORECASE,
+)
+_CONNECTOR_PKG_RE = re.compile(
+    r"(?:TYPE[-_]?C|USB[-_]?C|USB|CONN|RECEPT|HEADER|JACK|FPC|FFC|B2B|BOARD[-_]?TO[-_]?BOARD|RJ45|HDMI|SD[-_]?CARD|TF[-_]?CARD)",
     re.IGNORECASE,
 )
 _SHIELD_CONN_RE = re.compile(r"(?:USB|TYPE[-_]?C|CONN|SHIELD|JACK|SD[-_]?CARD|TF[-_]?CARD)", re.IGNORECASE)
@@ -221,7 +232,7 @@ _EP_PIN_NAMES = {"0", "EP", "PAD", "TAB", "THERMAL", "GND_EP", "SLUG", "SHIELD"}
 _SHIELD_PIN_NAMES = {"0", "SH", "SHIELD", "MP", "MT", "MH"}
 
 
-def _overlapping_lines(edges):
+def _overlapping_lines(edges, min_overlap_mm: float = 1e-3):
     """Return each excess length once per copy, including partial retraces."""
     lines = [e["ls"] for e in edges]
     tree = STRtree(lines)
@@ -232,13 +243,13 @@ def _overlapping_lines(edges):
             if j >= i:
                 continue
             shared = line.intersection(lines[j])
-            if shared.length > 1e-9:
+            if shared.length > min_overlap_mm:
                 ids.add(edges[j]["tid"])
                 overlaps.append(shared)
         if overlaps:
             merged = unary_union(overlaps)
             for piece in getattr(merged, "geoms", [merged]):
-                if piece.length > 1e-9:
+                if piece.length > min_overlap_mm:
                     yield sorted(ids), piece
 
 
@@ -372,6 +383,58 @@ def scan_craft_defects(
         set(net_tracks.keys()) | set(net_vias.keys()) | set(net_regions.keys())
     )
 
+    # Identify differential-pair member nets once so symmetric 45-deg tuning trapezoids
+    # with clean >= 0.80 mm flat bridges are not misflagged as short Z_KINK zigzags.
+    from pcbtwin.checks.diff_pair import auto_detect_diff_pairs
+
+    _all_board_nets: set[str] = {str(n) for n in (board.get("nets") or {}) if n}
+    _active_board_nets: set[str] = set(all_nets)
+    for _p in pads:
+        if _p["net"]:
+            _all_board_nets.add(_p["net"])
+    for _t in tracks:
+        if _t["net"]:
+            _all_board_nets.add(_t["net"])
+            _active_board_nets.add(_t["net"])
+    for _a in _arcs:
+        if _a["net"]:
+            _all_board_nets.add(_a["net"])
+            _active_board_nets.add(_a["net"])
+    for _v in vias:
+        if _v["net"]:
+            _all_board_nets.add(_v["net"])
+            _active_board_nets.add(_v["net"])
+    diff_pair_nets: set[str] = {
+        n
+        for pair in auto_detect_diff_pairs(_all_board_nets, active_nets=_active_board_nets)
+        for n in pair
+    }
+
+    # Index copper-pour keepouts (PROHIBIT with empty types or FILL/COPPER/PLANE)
+    # so stranded thermal/stitching vias trapped inside a keepout slit are caught
+    # even when carrying a thermal-pad exemption or residing on GND (when included).
+    pour_keepouts: list[tuple[str, set[str], Any]] = []
+    for ko_idx, ko in enumerate(board.get("keepouts") or []):
+        if not isinstance(ko, dict):
+            continue
+        pts_raw = ko.get("poly") or ko.get("pts") or []
+        if not isinstance(pts_raw, (list, tuple)) or len(pts_raw) < 3:
+            continue
+        try:
+            ko_poly = Polygon([(float(pt[0]), float(pt[1])) for pt in pts_raw])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not ko_poly.is_valid:
+            ko_poly = ko_poly.buffer(0)
+        if ko_poly.is_empty or ko_poly.area <= 1e-6:
+            continue
+        p_types = {str(x).upper() for x in (ko.get("prohibit_types") or []) if str(x).strip()}
+        if p_types and not (p_types & {"FILL", "COPPER", "PLANE"}):
+            continue
+        ko_layer = str(ko.get("layer") or "MULTI").upper()
+        k_layers = set(layers_all) if ko_layer in ("MULTI", "ALL", "*") else {ko_layer}
+        pour_keepouts.append((str(ko.get("id") or f"ko_{ko_idx}"), k_layers, ko_poly))
+
     findings: list[dict[str, Any]] = []
 
     via_contacts = []
@@ -502,18 +565,44 @@ def scan_craft_defects(
                                         )
                                     break
 
-        if net_vias[net] and net.strip().upper() != "GND":
+        if net_vias[net]:
             for via, contacts, exempt in _via_contacts(
                 net_vias[net], net_pads[net], by_layer, net_arcs[net],
                 net_regions[net], layers_all, comps_meta
             ):
+                ko_blocked: list[str] = []
+                effective_exempt = exempt
+                if len(contacts) < 2 and pour_keepouts:
+                    missing_layers = set(via_span(via, layers_all)) - set(contacts)
+                    if missing_layers:
+                        vdisk = Point(via["x"], via["y"]).buffer(
+                            max(float(via.get("d", 0.30)), 0.0) * 0.5, quad_segs=16
+                        )
+                        ko_blocked = sorted(
+                            {
+                                kid
+                                for kid, k_layers, k_poly in pour_keepouts
+                                if (k_layers & missing_layers) and k_poly.intersects(vdisk)
+                            }
+                        )
+                        if ko_blocked and exempt in ("thermal pad", "declared thermal via"):
+                            effective_exempt = None
                 row = dict(net=net, id=via["id"], x=via["x"], y=via["y"],
-                           connected_layers=contacts, layer_count=len(contacts), exemption=exempt)
+                           connected_layers=contacts, layer_count=len(contacts),
+                           exemption=effective_exempt)
+                if ko_blocked:
+                    row["keepout_blocked"] = True
+                    row["keepout_ids"] = ko_blocked
+                    if exempt and effective_exempt is None:
+                        row["raw_exemption"] = exempt
                 via_contacts.append(row)
-                if len(contacts) < 2 and not exempt:
+                if len(contacts) < 2 and not effective_exempt:
+                    detail = f"connected layers: {', '.join(contacts) or 'none'}"
+                    if ko_blocked:
+                        detail += f"; blocked by keepout: {', '.join(ko_blocked)}"
                     add_finding(net, contacts[0] if contacts else "NONE", "DEAD_END_VIA",
                                 "MEDIUM" if contacts else "HIGH", (via["x"], via["y"]), [via["id"]],
-                                f"connected layers: {', '.join(contacts) or 'none'}")
+                                detail)
                     findings[-1].update(row)
                     # On a pad-only placement there are no routed paths yet. Report
                     # single-pad contacts separately from the historic VIP count.
@@ -604,6 +693,45 @@ def scan_craft_defects(
                                 f"bend {td:.1f}deg > 50deg",
                             )
 
+                # Identify clean symmetric 45-deg diff-pair phase-tuning trapezoids
+                # (two opposing 45-deg risers flanking a clean >=0.80 mm flat bridge).
+                exempt_trapezoid_kinks: set[int] = set()
+                if net in diff_pair_nets and len(turns) >= 4:
+                    for k0 in range(len(turns) - 3):
+                        i0, a0 = turns[k0]
+                        i1_, a1_ = turns[k0 + 1]
+                        i2_, a2_ = turns[k0 + 2]
+                        i3_, a3_ = turns[k0 + 3]
+                        if not (i1_ == i0 + 1 and i2_ == i1_ + 1 and i3_ == i2_ + 1):
+                            continue
+                        if run[i1_][3] or run[i2_][3] or run[i3_][3]:
+                            continue
+                        if not all(40.0 <= abs(ang) <= 50.0 for ang in (a0, a1_, a2_, a3_)):
+                            continue
+                        if not (a0 * a1_ < 0 and a1_ * a2_ > 0 and a2_ * a3_ < 0):
+                            continue
+                        u_lead = segs[i0][0]
+                        u_flat = segs[i2_][0]
+                        u_trail = segs[i3_ + 1][0]
+                        if (u_lead[0] * u_trail[0] + u_lead[1] * u_trail[1]) < 0.995:
+                            continue
+                        if (u_lead[0] * u_flat[0] + u_lead[1] * u_flat[1]) < 0.995:
+                            continue
+                        l_rise = segs[i1_][1]
+                        l_flat = segs[i2_][1]
+                        l_fall = segs[i3_][1]
+                        if l_flat < 0.80 - 1e-6:
+                            continue
+                        if not (l_rise < kink_lim and l_fall < kink_lim):
+                            continue
+                        if abs(l_rise - l_fall) > max(0.03, 0.10 * max(l_rise, l_fall)):
+                            continue
+                        bump_h = l_rise * math.sin(math.radians(abs(a0)))
+                        if bump_h > 0.40:
+                            continue
+                        exempt_trapezoid_kinks.add(k0)
+                        exempt_trapezoid_kinks.add(k0 + 2)
+
                 for k in range(len(turns) - 1):
                     i1, a1 = turns[k]
                     i2, a2 = turns[k + 1]
@@ -634,7 +762,13 @@ def scan_craft_defects(
                                     source_ids(i1, 3),
                                     f"false 90-deg cap bridge={bl:.3f}mm < {short_seg_mm:.3f}mm",
                                 )
-                        elif a1 * a2 < 0 and abs(a1) > 20.0 and abs(a2) > 20.0 and bl < kink_lim:
+                        elif (
+                            a1 * a2 < 0
+                            and abs(a1) > 20.0
+                            and abs(a2) > 20.0
+                            and bl < kink_lim
+                            and k not in exempt_trapezoid_kinks
+                        ):
                             add_finding(
                                 net,
                                 layer,
@@ -1092,7 +1226,9 @@ def scan_craft_defects(
                                 vlist[u_idx]["x"] - vlist[j]["x"],
                                 vlist[u_idx]["y"] - vlist[j]["y"],
                             )
-                            if dist_v < 0.85:
+                            # Keep co-located dual/multi-via clusters (<0.75 mm) separate
+                            # from independent >=0.80 mm-pitch BGA dog-bone fanout vias.
+                            if dist_v < 0.75:
                                 used_v.add(j)
                                 cl.append(j)
                                 queue.append(j)
@@ -1107,15 +1243,23 @@ def scan_craft_defects(
                     sum(p[1] for p in v_pts) / len(v_pts),
                 )
 
-                # Count layers where ALL cluster vias share a solid copper region (power array stitching)
-                shared_region_layers = 0
+                # Count layers where ALL cluster vias share the SAME solid copper region
+                # (parallel power/ground plane or single-layer power-island stitching).
+                shared_same_region_layers = 0
+                max_shared_region_area = 0.0
                 for lay in layers_all:
                     lay_regs = reg_by_layer.get(lay, [])
-                    if lay_regs and all(
-                        any(rg["g"].buffer(0.01).contains(Point(vlist[vi]["x"], vlist[vi]["y"])) for rg in lay_regs)
-                        for vi in cl
-                    ):
-                        shared_region_layers += 1
+                    shared_areas = [
+                        rg["g"].area
+                        for rg in lay_regs
+                        if all(
+                            rg["g"].buffer(0.01).contains(Point(vlist[vi]["x"], vlist[vi]["y"]))
+                            for vi in cl
+                        )
+                    ]
+                    if shared_areas:
+                        shared_same_region_layers += 1
+                        max_shared_region_area = max(max_shared_region_area, max(shared_areas))
 
                 # 4a. Partial layer connectivity across cluster vias
                 partial_flagged = False
@@ -1138,12 +1282,17 @@ def scan_craft_defects(
                     if hits:
                         active_layers.append(lay)
                         if len(hits) < len(cl):
-                            # Ignore single-via branch taps on parallel power-plane stitching arrays
+                            # Ignore single-via branch taps on parallel plane stitching arrays
+                            # or valid single-layer power/ground islands tying all cluster vias.
                             any_in_reg_on_lay = any(
                                 any(rg["g"].buffer(0.01).contains(Point(vlist[vi]["x"], vlist[vi]["y"])) for rg in lay_regs)
                                 for vi in hits
                             )
-                            if shared_region_layers >= 2 and not any_in_reg_on_lay:
+                            is_shared_island_tap = (
+                                shared_same_region_layers >= 2
+                                or (shared_same_region_layers >= 1 and is_power_or_gnd_net(net))
+                            )
+                            if is_shared_island_tap and not any_in_reg_on_lay:
                                 power_array_tap = True
                                 continue
                             partial_flagged = True
@@ -1157,8 +1306,17 @@ def scan_craft_defects(
                                 f"dual/multi-via cluster only {len(hits)}/{len(cl)} vias connected on {lay}",
                             )
 
-                # 4b. Geometric one-sided hang-off relative to incoming trunk or pad
-                if not partial_flagged and not power_array_tap and len(cl) == 2:
+                # 4b. Geometric one-sided hang-off relative to incoming trunk or pad.
+                # Skip independent GND/plane stitching, thermal, and decoupling vias
+                # sitting inside a shared continuous board-wide plane (area >= 10 mm^2
+                # on GND nets, or shared across >= 2 layers on GND/power plane nets),
+                # while keeping Section 4a and single-layer non-GND power/signal checks active.
+                is_gnd_plane_net = bool(_GND_PLANE_NET_RE.match(net.strip()))
+                in_shared_continuous_plane = (
+                    (is_gnd_plane_net and (shared_same_region_layers >= 2 or max_shared_region_area >= 10.0))
+                    or (is_power_or_gnd_net(net) and shared_same_region_layers >= 2)
+                )
+                if not partial_flagged and not power_array_tap and not in_shared_continuous_plane and len(cl) == 2:
                     p0, p1 = v_pts[0], v_pts[1]
                     reported_asym = False
                     for lay in active_layers:
@@ -2131,6 +2289,76 @@ def _classify_typec_ab_bridge(
     }
 
 
+def _is_connector_pin_bridge(
+    p_start: tuple[float, float],
+    p_end: tuple[float, float],
+    layer: str,
+    length_mm: float,
+    pad_recs: list[dict[str, Any]],
+    comp_pkgs: dict[str, str],
+    *,
+    depth_mm: float | None = None,
+    leg_lengths: tuple[float, float] | None = None,
+) -> bool:
+    """Return True for a compact symmetric dual-row connector pin-pair bridge on one component."""
+    chord_mm = math.hypot(p_end[0] - p_start[0], p_end[1] - p_start[1])
+    if chord_mm <= 1e-3 or chord_mm > 6.0 or length_mm > 12.0:
+        return False
+    if depth_mm is not None and depth_mm > 5.0:
+        return False
+    if leg_lengths is not None:
+        l0, l1 = leg_lengths
+        if max(l0, l1) > 1e-6 and abs(l0 - l1) > max(0.50, 0.25 * max(l0, l1)):
+            return False
+
+    pt0, pt1 = Point(p_start), Point(p_end)
+    hits0 = [
+        p for p in pad_recs
+        if layer in p["layers"] and p["g"].buffer(0.06).contains(pt0)
+    ]
+    hits1 = [
+        p for p in pad_recs
+        if layer in p["layers"] and p["g"].buffer(0.06).contains(pt1)
+    ]
+    for p0 in hits0:
+        ref = str(p0.get("ref") or "")
+        if not ref or not _CONNECTOR_PKG_RE.search(str(comp_pkgs.get(ref) or "")):
+            continue
+        for p1 in hits1:
+            if str(p1.get("ref") or "") == ref and str(p1.get("pin") or "") != str(p0.get("pin") or ""):
+                return True
+    return False
+
+
+def _is_local_rc_divider_hop(
+    net: str,
+    ratio: float | None,
+    actual_mm: float,
+    extra_mm: float,
+    pad_recs: list[dict[str, Any]],
+    comps_meta: dict[str, Any],
+    u_turns: list[dict[str, Any]],
+    pretzels: list[dict[str, Any]],
+) -> bool:
+    """Return True for a compact low-ratio (<=1.20) local passive RC/divider hop."""
+    if is_power_or_gnd_net(net) or u_turns or not pretzels:
+        return False
+    if ratio is None or ratio > 1.20 or actual_mm > 12.0 or extra_mm > 2.5:
+        return False
+    if any(int(p.get("reversals", 0)) > 1 or float(p.get("length_mm", 0.0)) > 12.0 for p in pretzels):
+        return False
+    refs = sorted({str(p.get("ref") or "") for p in pad_recs if p.get("ref")})
+    if not refs:
+        return False
+    non_passive_refs = [
+        r for r in refs
+        if len((comps_meta.get(r) or {}).get("pads") or []) > 2
+    ]
+    if len(non_passive_refs) > 1:
+        return False
+    return len(refs) - len(non_passive_refs) >= 1
+
+
 def scan_detour_audit(
     board: dict[str, Any],
     route: dict[str, Any] | None,
@@ -2156,9 +2384,10 @@ def scan_detour_audit(
         else {str(s).strip() for s in skip_nets if str(s).strip()}
     )
     ordered_layers = board_layers(board)
+    comps_meta = board.get("comps") or {}
     comp_pkgs = {
         str(ref): str(comp.get("pkg") or "")
-        for ref, comp in board.get("comps", {}).items()
+        for ref, comp in comps_meta.items()
     }
     pads = effective_pad_geoms(board, placements)
     tracks, vias, arcs, regions = iter_merged_primitives(board, route)
@@ -2206,16 +2435,76 @@ def scan_detour_audit(
         extra = max(0.0, actual - mst) if mst > 1e-6 else 0.0
         ratio = (actual / mst) if mst > 1e-6 else None
         vcnt = len(net_vias[net])
-        u_turns: list[dict[str, Any]] = []
+        u_turns_raw: list[dict[str, Any]] = []
+        exempted_u_turns: list[dict[str, Any]] = []
         for t in net_tracks[net]:
-            u_turns.extend(_detect_track_u_turns(t, min_u_turn_mm=min_u_turn_mm))
-        pretzels = _detect_pretzel_branches(
+            found_ut = _detect_track_u_turns(t, min_u_turn_mm=min_u_turn_mm)
+            if not found_ut:
+                continue
+            pts_t = t.get("pts") or []
+            if len(pts_t) >= 2:
+                t_start = (float(pts_t[0][0]), float(pts_t[0][1]))
+                t_end = (float(pts_t[-1][0]), float(pts_t[-1][1]))
+                t_len = _track_length_mm(t)
+                max_depth = max(float(u.get("depth_mm", 0.0)) for u in found_ut)
+                # Compare total side reach from the U-turn arch apex to each endpoint
+                # (handles chamfered corners at one endpoint cleanly).
+                u0 = found_ut[0]
+                apex = (float(u0.get("x", 0.0)), float(u0.get("y", 0.0)))
+                leg_pair = (math.dist(t_start, apex), math.dist(t_end, apex))
+                if _is_connector_pin_bridge(
+                    t_start,
+                    t_end,
+                    str(t.get("layer", "")),
+                    t_len,
+                    net_pad_recs[net],
+                    comp_pkgs,
+                    depth_mm=max_depth,
+                    leg_lengths=leg_pair,
+                ):
+                    exempted_u_turns.extend(found_ut)
+                    continue
+            u_turns_raw.extend(found_ut)
+        u_turns = u_turns_raw
+
+        pretzels_all = _detect_pretzel_branches(
             net_tracks[net],
             regions=net_regions[net],
             max_branch_turn_deg=max_branch_turn_deg,
             min_reversals=min_reversals,
             max_branch_segs=max_branch_segs,
         )
+        pretzels: list[dict[str, Any]] = []
+        exempted_pretzels: list[dict[str, Any]] = []
+        conn_bridge_exempt = bool(exempted_u_turns)
+        for pz in pretzels_all:
+            if _is_connector_pin_bridge(
+                (float(pz["start"][0]), float(pz["start"][1])),
+                (float(pz["end"][0]), float(pz["end"][1])),
+                str(pz["layer"]),
+                float(pz["length_mm"]),
+                net_pad_recs[net],
+                comp_pkgs,
+            ):
+                exempted_pretzels.append(pz)
+                conn_bridge_exempt = True
+            else:
+                pretzels.append(pz)
+
+        local_rc_hop_exempt = False
+        if pretzels and _is_local_rc_divider_hop(
+            net,
+            ratio,
+            actual,
+            extra,
+            net_pad_recs[net],
+            comps_meta,
+            u_turns,
+            pretzels,
+        ):
+            exempted_pretzels.extend(pretzels)
+            pretzels = []
+            local_rc_hop_exempt = True
 
         reasons: list[str] = []
         pbus_info: dict[str, Any] | None = None
@@ -2279,6 +2568,14 @@ def scan_detour_audit(
             row["typec_ab_bridge_exempt"] = bool(typec_info["exempt"])
             row["effective_detour_ratio"] = typec_info["effective_detour_ratio"]
             row["ab_stub_mm"] = typec_info["ab_stub_mm"]
+        if conn_bridge_exempt:
+            row["connector_pin_bridge_exempt"] = True
+        if local_rc_hop_exempt:
+            row["local_rc_hop_exempt"] = True
+        if exempted_u_turns:
+            row["exempted_u_turns"] = exempted_u_turns
+        if exempted_pretzels:
+            row["exempted_pretzels"] = exempted_pretzels
         net_rows.append(row)
         total_length += actual
         total_mst += mst
@@ -2306,6 +2603,8 @@ def scan_detour_audit(
         "total_length_mm": round(total_length, 3),
         "total_mst_mm": round(total_mst, 3),
         "total_vias": total_vias,
+        "gnd_vias_excluded": any(s.upper() == "GND" for s in skip),
+        "skip_nets": sorted(skip),
         "thresholds": {
             "min_ratio": float(min_ratio),
             "min_extra_mm": float(min_extra_mm),

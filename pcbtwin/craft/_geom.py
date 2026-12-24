@@ -262,11 +262,10 @@ def via_geom(via: dict[str, Any], quad_segs: int = 16) -> BaseGeometry:
 
 
 def region_geom(region: dict[str, Any]) -> BaseGeometry:
-    """Build Shapely polygon geometry for a route region dict."""
-    pts = region.get("pts", [])
-    if len(pts) < 3:
-        return Polygon()
-    return Polygon([(float(p[0]), float(p[1])) for p in pts]).buffer(0)
+    """Build Shapely polygon geometry for a route region dict, preserving holes."""
+    from pcbtwin.checks._geom import region_polygon
+
+    return region_polygon(region)
 
 
 def board_outline(
@@ -299,6 +298,194 @@ def board_outline(
             if not cpoly.is_empty:
                 poly = poly.difference(cpoly).buffer(0)
     return poly
+
+
+def _normalize_route_holes(raw_holes: Any) -> list[list[list[float]]]:
+    """Normalize polygon hole rings to lists of ``[x, y]`` float pairs."""
+    if not raw_holes or not isinstance(raw_holes, (list, tuple)):
+        return []
+    out: list[list[list[float]]] = []
+    for raw_ring in raw_holes:
+        if not isinstance(raw_ring, (list, tuple)) or len(raw_ring) < 3:
+            continue
+        ring: list[list[float]] = []
+        valid = True
+        for p in raw_ring:
+            if not isinstance(p, (list, tuple)) or len(p) < 2:
+                valid = False
+                break
+            ring.append([float(p[0]), float(p[1])])
+        if valid and len(ring) >= 3:
+            out.append(ring)
+    return out
+
+
+def normalize_via_drill(via: dict[str, Any], default: float = 0.15) -> float:
+    """Resolve via finished drill diameter across ``h`` / ``hole`` / ``drill`` aliases."""
+    return float(via.get("h", via.get("hole", via.get("drill", default))))
+
+
+def _norm_track_item(item: Any, idx: int) -> dict[str, Any] | None:
+    if isinstance(item, dict):
+        out = dict(item)
+        out.setdefault("id", f"t_{idx}")
+        out["layer"] = str(out["layer"])
+        out["net"] = str(out.get("net") or "")
+        out["w"] = float(out.get("w", 0.10))
+        if "pts" in out and out["pts"] is not None:
+            out["pts"] = [[float(p[0]), float(p[1])] for p in out["pts"]]
+        return out
+    if isinstance(item, (list, tuple)) and len(item) >= 7:
+        return {
+            "id": f"t_{idx}",
+            "layer": str(item[0]),
+            "net": str(item[1] or ""),
+            "pts": [[float(item[2]), float(item[3])], [float(item[4]), float(item[5])]],
+            "w": float(item[6]),
+        }
+    return None
+
+
+def _norm_arc_item(item: Any, idx: int) -> dict[str, Any] | None:
+    if isinstance(item, dict):
+        out = dict(item)
+        out.setdefault("id", f"a_{idx}")
+        out["layer"] = str(out["layer"])
+        out["net"] = str(out.get("net") or "")
+        out["cx"] = float(out["cx"])
+        out["cy"] = float(out["cy"])
+        out["r"] = float(out["r"])
+        out["sa"] = float(out["sa"])
+        out["ea"] = float(out["ea"])
+        out["w"] = float(out.get("w", 0.10))
+        return out
+    if isinstance(item, (list, tuple)) and len(item) >= 8:
+        return {
+            "id": f"a_{idx}",
+            "layer": str(item[0]),
+            "net": str(item[1] or ""),
+            "cx": float(item[2]),
+            "cy": float(item[3]),
+            "r": float(item[4]),
+            "sa": float(item[5]),
+            "ea": float(item[6]),
+            "w": float(item[7]),
+        }
+    return None
+
+
+def _norm_via_item(item: Any, idx: int) -> dict[str, Any] | None:
+    if isinstance(item, dict):
+        out = dict(item)
+        out.setdefault("id", f"v_{idx}")
+        out["net"] = str(out.get("net") or "")
+        out["x"] = float(out["x"])
+        out["y"] = float(out["y"])
+        if "d" not in out:
+            out["d"] = float(out.get("dia", out.get("size", 0.30)))
+        else:
+            out["d"] = float(out["d"])
+        out["h"] = normalize_via_drill(out, 0.15)
+        return out
+    if isinstance(item, (list, tuple)) and len(item) >= 5:
+        out = {
+            "id": f"v_{idx}",
+            "x": float(item[0]),
+            "y": float(item[1]),
+            "d": float(item[2]),
+            "h": float(item[3]),
+            "net": str(item[4] or ""),
+        }
+        if len(item) > 5 and item[5]:
+            out["l1"] = str(item[5])
+        if len(item) > 6 and item[6]:
+            out["l2"] = str(item[6])
+        return out
+    return None
+
+
+def _norm_region_item(item: Any, idx: int) -> dict[str, Any] | None:
+    if isinstance(item, dict):
+        out = dict(item)
+        out.setdefault("id", f"r_{idx}")
+        out["layer"] = str(out["layer"])
+        out["net"] = str(out.get("net") or "")
+        out["pts"] = [[float(p[0]), float(p[1])] for p in (out.get("pts") or [])]
+        if out.get("holes"):
+            out["holes"] = _normalize_route_holes(out.get("holes"))
+        else:
+            out.setdefault("holes", [])
+        return out
+    if isinstance(item, (list, tuple)) and len(item) >= 3:
+        raw_holes = item[3] if len(item) > 3 else []
+        return {
+            "id": f"r_{idx}",
+            "layer": str(item[0]),
+            "net": str(item[1] or ""),
+            "pts": [[float(p[0]), float(p[1])] for p in (item[2] or [])],
+            "holes": _normalize_route_holes(raw_holes),
+        }
+    return None
+
+
+def normalize_route_primitives(route: dict[str, Any] | None) -> dict[str, Any]:
+    """Deep-copy ``route`` and normalize canonical list- or dict-schema primitives.
+
+    Ensures ``tracks``, ``arcs``, ``vias``, and ``regions`` are lists of dicts with
+    deterministic string ``id`` values and normalized via drill diameter ``h``
+    (honoring ``h`` / ``hole`` / ``drill`` aliases). Existing dict IDs are preserved
+    and never collide with synthesized IDs.
+    """
+    import copy
+
+    out: dict[str, Any] = copy.deepcopy(route) if isinstance(route, dict) else {}
+    used_ids: set[str] = set()
+    for key in ("tracks", "arcs", "vias", "regions"):
+        for item in out.get(key, []) or []:
+            if isinstance(item, dict) and item.get("id") is not None:
+                used_ids.add(str(item["id"]))
+
+    def _dedup_id(rec: dict[str, Any], prefix: str, idx: int) -> None:
+        ident = str(rec.get("id") or "")
+        if not ident:
+            cand = f"{prefix}_{idx}"
+            while cand in used_ids:
+                idx += 1
+                cand = f"{prefix}_{idx}"
+            rec["id"] = cand
+            used_ids.add(cand)
+        else:
+            used_ids.add(ident)
+
+    norm_specs = (
+        ("tracks", _norm_track_item, "t"),
+        ("arcs", _norm_arc_item, "a"),
+        ("vias", _norm_via_item, "v"),
+        ("regions", _norm_region_item, "r"),
+    )
+    for key, fn, prefix in norm_specs:
+        if key not in out or out[key] is None:
+            continue
+        raw_items = out.get(key, []) or []
+        norm_list: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_items):
+            was_missing_id = not (isinstance(item, dict) and item.get("id"))
+            rec = fn(item, idx)
+            if rec is None:
+                continue
+            if was_missing_id:
+                cand = f"{prefix}_{idx}"
+                n = idx
+                while cand in used_ids:
+                    n += 1
+                    cand = f"{prefix}_{n}"
+                rec["id"] = cand
+                used_ids.add(cand)
+            else:
+                _dedup_id(rec, prefix, idx)
+            norm_list.append(rec)
+        out[key] = norm_list
+    return out
 
 
 def extract_copper_objects(
@@ -366,45 +553,86 @@ def extract_copper_objects(
         if net and net in skip_nets:
             continue
         if len(pts) >= 3:
-            g = Polygon(
-                [(float(x), float(y)) for x, y in pts],
-                [[(float(x), float(y)) for x, y in h] for h in holes if len(h) >= 3],
-            ).buffer(0)
+            g = region_geom({"pts": pts, "holes": holes})
             if not g.is_empty:
                 objs.append(({lay}, net, g, "poly", f"board_region_{idx}", 0.0))
 
     for idx, tr in enumerate(board.get("tracks", []) or []):
-        lay, net, x1, y1, x2, y2, w = tr[:7]
-        net = str(net or "")
-        if net and net in skip_nets:
-            continue
-        g = LineString([(float(x1), float(y1)), (float(x2), float(y2))]).buffer(
-            float(w) / 2.0, quad_segs=10
-        )
-        objs.append(({str(lay)}, net, g, "track", f"board_track_{idx}", 0.0))
+        if isinstance(tr, dict):
+            net = str(tr.get("net") or "")
+            if net and net in skip_nets:
+                continue
+            g = track_geom(tr)
+            if not g.is_empty:
+                objs.append(
+                    ({str(tr["layer"])}, net, g, "track", str(tr.get("id", f"board_track_{idx}")), 0.0)
+                )
+        else:
+            lay, net, x1, y1, x2, y2, w = tr[:7]
+            net = str(net or "")
+            if net and net in skip_nets:
+                continue
+            g = LineString([(float(x1), float(y1)), (float(x2), float(y2))]).buffer(
+                float(w) / 2.0, quad_segs=10
+            )
+            objs.append(({str(lay)}, net, g, "track", f"board_track_{idx}", 0.0))
 
     for idx, arc in enumerate(board.get("arcs", []) or []):
-        lay, net, cx, cy, r, sa, ea, w = arc[:8]
-        net = str(net or "")
-        if net and net in skip_nets:
-            continue
-        pts = arc_to_points(float(cx), float(cy), float(r), float(sa), float(ea))
-        g = LineString(pts).buffer(float(w) / 2.0, quad_segs=10)
-        objs.append(({str(lay)}, net, g, "arc", f"board_arc_{idx}", 0.0))
+        if isinstance(arc, dict):
+            net = str(arc.get("net") or "")
+            if net and net in skip_nets:
+                continue
+            g = arc_geom(arc)
+            if not g.is_empty:
+                objs.append(
+                    ({str(arc["layer"])}, net, g, "arc", str(arc.get("id", f"board_arc_{idx}")), 0.0)
+                )
+        else:
+            lay, net, cx, cy, r, sa, ea, w = arc[:8]
+            net = str(net or "")
+            if net and net in skip_nets:
+                continue
+            pts = arc_to_points(float(cx), float(cy), float(r), float(sa), float(ea))
+            g = LineString(pts).buffer(float(w) / 2.0, quad_segs=10)
+            objs.append(({str(lay)}, net, g, "arc", f"board_arc_{idx}", 0.0))
 
     for idx, v in enumerate(board.get("vias", []) or []):
-        vx, vy, vd, vh, net = float(v[0]), float(v[1]), float(v[2]), float(v[3]), str(v[4] or "")
-        if net and net in skip_nets:
-            continue
-        l1 = str(v[5]) if len(v) > 5 else None
-        l2 = str(v[6]) if len(v) > 6 else None
-        ls = via_layers_span(all_layers, l1, l2)
-        g = Point(vx, vy).buffer(vd / 2.0, quad_segs=16)
-        objs.append((ls, net, g, "via", f"board_via_{idx}", vh))
+        if isinstance(v, dict):
+            net = str(v.get("net") or "")
+            if net and net in skip_nets:
+                continue
+            raw_layers = v.get("layers")
+            if raw_layers:
+                ls = {str(layer) for layer in raw_layers}
+            else:
+                ls = via_layers_span(all_layers, v.get("l1"), v.get("l2"))
+            g = via_geom(v)
+            objs.append(
+                (
+                    ls,
+                    net,
+                    g,
+                    "via",
+                    str(v.get("id", f"board_via_{idx}")),
+                    normalize_via_drill(v, 0.15),
+                )
+            )
+        else:
+            vx, vy, vd, vh, net = float(v[0]), float(v[1]), float(v[2]), float(v[3]), str(v[4] or "")
+            if net and net in skip_nets:
+                continue
+            l1 = str(v[5]) if len(v) > 5 else None
+            l2 = str(v[6]) if len(v) > 6 else None
+            ls = via_layers_span(all_layers, l1, l2)
+            g = Point(vx, vy).buffer(vd / 2.0, quad_segs=16)
+            objs.append((ls, net, g, "via", f"board_via_{idx}", vh))
 
     if include_route_tracks:
-        for idx, t in enumerate(route.get("tracks", []) or []):
-            tid = str(t.get("id", f"t_{idx}"))
+        for idx, raw_t in enumerate(route.get("tracks", []) or []):
+            t = _norm_track_item(raw_t, idx)
+            if t is None:
+                continue
+            tid = str(t["id"])
             if tid in skip_t:
                 continue
             g = track_geom(t)
@@ -414,8 +642,11 @@ def extract_copper_objects(
                 )
 
     if include_route_arcs:
-        for idx, a in enumerate(route.get("arcs", []) or []):
-            aid = str(a.get("id", f"a_{idx}"))
+        for idx, raw_a in enumerate(route.get("arcs", []) or []):
+            a = _norm_arc_item(raw_a, idx)
+            if a is None:
+                continue
+            aid = str(a["id"])
             if aid in skip_a:
                 continue
             g = arc_geom(a)
@@ -425,8 +656,11 @@ def extract_copper_objects(
                 )
 
     if include_route_vias:
-        for idx, v in enumerate(route.get("vias", []) or []):
-            vid = str(v.get("id", f"v_{idx}"))
+        for idx, raw_v in enumerate(route.get("vias", []) or []):
+            v = _norm_via_item(raw_v, idx)
+            if v is None:
+                continue
+            vid = str(v["id"])
             raw_layers = v.get("layers")
             if raw_layers:
                 ls = {str(layer) for layer in raw_layers}
@@ -434,12 +668,22 @@ def extract_copper_objects(
                 ls = via_layers_span(all_layers, v.get("l1"), v.get("l2"))
             g = via_geom(v)
             objs.append(
-                (ls, str(v.get("net") or ""), g, "via", vid, float(v.get("h", 0.15)))
+                (
+                    ls,
+                    str(v.get("net") or ""),
+                    g,
+                    "via",
+                    vid,
+                    normalize_via_drill(v, 0.15),
+                )
             )
 
     if include_route_regions:
-        for idx, r in enumerate(route.get("regions", []) or []):
-            rid = str(r.get("id", f"r_{idx}"))
+        for idx, raw_r in enumerate(route.get("regions", []) or []):
+            r = _norm_region_item(raw_r, idx)
+            if r is None:
+                continue
+            rid = str(r["id"])
             if rid in skip_r:
                 continue
             g = region_geom(r)
@@ -458,7 +702,7 @@ def alloc_id(route: dict[str, Any], prefix: str, used_ids: set[str] | None = Non
     if used_ids is None:
         for key in ("tracks", "arcs", "vias", "regions"):
             for item in route.get(key, []) or []:
-                if "id" in item:
+                if isinstance(item, dict) and "id" in item:
                     used.add(str(item["id"]))
     while f"{prefix}{nxt}" in used:
         nxt += 1

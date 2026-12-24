@@ -180,6 +180,9 @@ def _cmd_clearance_check(args: argparse.Namespace) -> int:
     )
     if args.output:
         _save_json(args.output, report)
+    viols = report["violations"]
+    shown_viols = viols[:20]
+    omitted_viols = max(0, len(viols) - len(shown_viols))
     print(
         json.dumps(
             {
@@ -189,10 +192,12 @@ def _cmd_clearance_check(args: argparse.Namespace) -> int:
                 "short_count": report["short_count"],
                 "clearance_violation_count": report["clearance_violation_count"],
                 "violation_count": report["violation_count"],
+                "violations_total": len(viols),
+                "violations_omitted_count": omitted_viols,
                 "global_min_clearance_with_gnd_mm": report["global_min_clearance_with_gnd_mm"],
                 "global_min_clearance_no_gnd_mm": report["global_min_clearance_no_gnd_mm"],
                 "per_layer_min_clearance_mm": report["per_layer_min_clearance_mm"],
-                "violations": report["violations"][:20],
+                "violations": shown_viols,
             },
             ensure_ascii=False,
         )
@@ -442,23 +447,23 @@ def _cmd_detour_audit(args: argparse.Namespace) -> int:
     )
     if args.output:
         _save_json(args.output, report)
-    print(
-        json.dumps(
-            {
-                "ok": report["ok"],
-                "flagged_count": report["flagged_count"],
-                "parallel_power_bus_count": report.get("parallel_power_bus_count", 0),
-                "total_nets": report["total_nets"],
-                "total_length_mm": report["total_length_mm"],
-                "total_vias": report["total_vias"],
-                "flagged_nets": [r["net"] for r in report["flagged"][:20]],
-                "parallel_power_bus_nets": [
-                    r["net"] for r in report.get("parallel_power_bus_info", [])[:20]
-                ],
-            },
-            ensure_ascii=False,
-        )
-    )
+    gnd_vias_excluded = bool(report.get("gnd_vias_excluded", any(s.upper() == "GND" for s in (skip or {"GND"}))))
+    out_det: dict[str, Any] = {
+        "ok": report["ok"],
+        "flagged_count": report["flagged_count"],
+        "parallel_power_bus_count": report.get("parallel_power_bus_count", 0),
+        "total_nets": report["total_nets"],
+        "total_length_mm": report["total_length_mm"],
+        "total_vias": report["total_vias"],
+        "gnd_vias_excluded": gnd_vias_excluded,
+        "flagged_nets": [r["net"] for r in report["flagged"][:20]],
+        "parallel_power_bus_nets": [
+            r["net"] for r in report.get("parallel_power_bus_info", [])[:20]
+        ],
+    }
+    if gnd_vias_excluded:
+        out_det["non_gnd_vias"] = report["total_vias"]
+    print(json.dumps(out_det, ensure_ascii=False))
     return 0 if report["ok"] else 2
 
 
@@ -598,6 +603,7 @@ def _cmd_fab_check(args: argparse.Namespace) -> int:
         min_annular_ring=args.min_annular_ring,
         skip_castellated=args.skip_castellated,
         include_power_loops=args.include_power_loops,
+        strict_keepout=bool(args.strict_keepout),
         skip_nets=set(args.skip_nets) if args.skip_nets else None,
         power_nets=set(args.power_nets) if args.power_nets else None,
     )
@@ -609,6 +615,8 @@ def _cmd_fab_check(args: argparse.Namespace) -> int:
                 "ok": res["ok"],
                 "error_count": res["error_count"],
                 "warning_count": res["warning_count"],
+                "outline_checked": res["outline_checked"],
+                "keepout_policy": res["keepout_policy"],
                 "min_trace_width_mm": res["min_trace_width_mm"],
                 "min_trace_width_measured_mm": res["min_trace_width_measured_mm"],
                 "sub_5mil_count": res["sub_5mil_count"],
@@ -1027,7 +1035,13 @@ def _cmd_stackup_audit(args: argparse.Namespace) -> int:
     from pcbtwin.checks import audit_stackup, load_stackup
 
     st = load_stackup(args.source)
-    checks = [_parse_trace_spec(s) for s in (args.check_trace or [])]
+    raw_specs: list[str] = []
+    for entry in (args.check_trace or []):
+        if isinstance(entry, (list, tuple)):
+            raw_specs.extend(str(s) for s in entry if str(s).strip())
+        elif str(entry).strip():
+            raw_specs.append(str(entry))
+    checks = [_parse_trace_spec(s) for s in raw_specs]
     report = audit_stackup(
         st,
         nominal_thickness_mm=args.nominal_thickness,
@@ -1391,6 +1405,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_clr.add_argument("--min-clearance", type=float, default=0.10, help="Minimum foreign-net copper clearance in mm (default: 0.10)")
     p_clr.add_argument("--exclude-gnd", action="store_true", help="Exclude pairs involving GND from reported violations")
     p_clr.add_argument("--include-same-comp-pads", action="store_true", help="Also inspect fixed pad-to-pad clearance within the same component")
+    p_clr.add_argument("--json", action="store_true", help="Emit JSON to stdout (default; accepted for CLI compatibility)")
     p_clr.add_argument("-o", "--output", default="", help="Optional full JSON report output")
     p_clr.set_defaults(func=_cmd_clearance_check)
 
@@ -1482,6 +1497,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--cols", type=int, default=4)
     p_aud.add_argument("--rows", type=int, default=3)
     p_aud.add_argument("--tile-px", type=int, default=360)
+    p_aud.add_argument("--json", action="store_true", help="Emit JSON to stdout (default; accepted for CLI compatibility)")
     p_aud.add_argument("-o", "--output", default="")
     p_aud.set_defaults(func=_cmd_audit)
 
@@ -1517,6 +1533,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_det.add_argument("--max-branch-turn", type=float, default=225.0, help="Flag single-branch cumulative turn >= deg (0 to disable; default: 225.0)")
     p_det.add_argument("--min-reversals", type=int, default=2, help="Minimum axis reversals for S-curve pretzel detection (default: 2)")
     p_det.add_argument("--max-branch-segs", type=int, default=6, help="Minimum segments for multi-jog staircase pretzel detection (default: 6)")
+    p_det.add_argument("--json", action="store_true", help="Emit JSON to stdout (default; accepted for CLI compatibility)")
     p_det.add_argument("-o", "--output", default="")
     p_det.set_defaults(func=_cmd_detour_audit)
 
@@ -1574,8 +1591,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_fab.add_argument("--min-annular-ring", type=float, default=0.075, help="Minimum allowed through-via annular ring (dia - drill) / 2 in mm (default: 0.075; 0 to disable)")
     p_fab.add_argument("--skip-castellated", action="store_true", help="Skip outer-outline pad clearance check for edge-straddling castellated pads")
     p_fab.add_argument("--include-power-loops", action="store_true", help="Also report single-layer trace cycles on power/ground nets")
+    p_fab.add_argument("--strict-keepout", action="store_true", help="Check all copper primitives (tracks/arcs/vias/regions) against COPPER keepouts instead of regions-only default")
     p_fab.add_argument("--skip-nets", nargs="*", default=[])
     p_fab.add_argument("--power-nets", nargs="*", default=[])
+    p_fab.add_argument("--json", action="store_true", help="Emit JSON to stdout (default; accepted for CLI compatibility)")
     p_fab.add_argument("-o", "--output", default="")
     p_fab.set_defaults(func=_cmd_fab_check)
 
@@ -1738,7 +1757,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--nominal-thickness", type=float, default=None, help="Nominal target total board thickness in mm (e.g. 1.60)")
     p_st.add_argument("--thickness-tol", type=float, default=0.12, help="Allowed thickness tolerance in mm (default: 0.12)")
     p_st.add_argument("--max-asymmetry", type=float, default=0.03, help="Maximum allowed mirrored dielectric asymmetry in mm (default: 0.03)")
-    p_st.add_argument("--check-trace", nargs="*", default=[], help="Impedance check specs: LAYER:W_MM:TARGET_OHM or LAYER:W_MM:S_MM:TARGET_OHM")
+    p_st.add_argument("--check-trace", action="append", nargs="*", default=[], help="Impedance check specs: LAYER:W_MM:TARGET_OHM or LAYER:W_MM:S_MM:TARGET_OHM (repeatable or space-separated)")
     p_st.add_argument("-o", "--output", default="")
     p_st.set_defaults(func=_cmd_stackup_audit)
 

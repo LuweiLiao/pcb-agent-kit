@@ -20,6 +20,8 @@ import re
 from typing import Any
 
 from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import unary_union
+from shapely.prepared import prep
 from shapely.strtree import STRtree
 
 from pcbtwin.checks._geom import (
@@ -34,6 +36,7 @@ from pcbtwin.checks._geom import (
     region_polygon,
     unwrap_route,
 )
+from pcbtwin.checks.cutout import _track_copper_geom
 
 _DEFAULT_POWER_GND_RE = POWER_OR_GND_NET_RE
 
@@ -179,6 +182,15 @@ def _detect_trace_loops(
     """Detect single-layer closed signal trace cycles (including unloaded loops)."""
     layer_idx = {name: i for i, name in enumerate(all_layers)}
 
+    # Index large (>= 3.0 mm^2) power/thermal pads by net so compact multi-via
+    # thermal stitching rings seated directly inside/under a large pad footprint
+    # are not misreported as signal trace loops (explicit include_power_loops disables this).
+    large_pads_by_net: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for p in pads:
+        pnet = p["net"]
+        if pnet and p["g"].area >= 3.0:
+            large_pads_by_net[pnet].append(p)
+
     # Index pad/via anchors by (net, layer) -> list of (x, y, radius, label)
     anchors_by_nl: dict[tuple[str, str], list[tuple[float, float, float, str]]] = (
         collections.defaultdict(list)
@@ -303,6 +315,16 @@ def _detect_trace_loops(
                     attached_labels.add(lbl)
 
             anchor_count = len(attached_labels)
+            attached_vias = {lbl for lbl in attached_labels if lbl.startswith("via:")}
+            if not include_power_loops and len(attached_vias) >= 2 and net in large_pads_by_net:
+                core_geom = unary_union([LineString([nodes[u], nodes[v]]) for u, v in core_edges])
+                if any(
+                    lp["g"].buffer(0.50).covers(core_geom)
+                    and perim_mm <= 4.0 * max(float(lp["w"]), float(lp["h"])) + 2.0
+                    for lp in large_pads_by_net[net]
+                ):
+                    continue
+
             unloaded = anchor_count <= 1
             violations.append(
                 {
@@ -336,6 +358,7 @@ def check_fab_dfm(
     min_annular_ring: float = 0.075,
     skip_castellated: bool = False,
     include_power_loops: bool = False,
+    strict_keepout: bool = False,
     skip_nets: set[str] | None = None,
     power_nets: set[str] | None = None,
 ) -> dict[str, Any]:
@@ -376,6 +399,10 @@ def check_fab_dfm(
         for pads intentionally straddling or outside ``board["outline"]``.
     include_power_loops:
         When ``True``, also reports single-layer trace loops on power/ground nets.
+    strict_keepout:
+        When ``True``, ``PROHIBIT`` keepouts listing ``"COPPER"`` check all copper
+        primitives (``tracks``, ``arcs``, ``vias``, ``regions``) rather than the
+        default EasyEDA pour-only (``regions``) semantics.
     skip_nets:
         Optional set of net names to skip across net-based checks.
     power_nets:
@@ -392,12 +419,19 @@ def check_fab_dfm(
     pads = effective_pad_geoms(board_eff, placements=placements)
     tracks, vias, arcs, _regions = iter_merged_primitives(board_eff, rt_eff)
 
-    # Map raw pad metadata (e.g. mask_exp, dnp) by "REF.PIN"
-    raw_pad_meta: dict[str, dict[str, Any]] = {}
+    # Map raw pad metadata (e.g. mask_exp, dnp) by unique (ref, pad_index) so
+    # duplicate pin names in free/synthetic pad groups never collide.
+    raw_pad_meta: dict[tuple[str, int], dict[str, Any]] = {}
     for ref, comp in board_eff.get("comps", {}).items():
         for idx, rp in enumerate(comp.get("pads", [])):
-            pin = str(rp.get("pin", idx + 1))
-            raw_pad_meta[f"{ref}.{pin}"] = rp
+            raw_pad_meta[(str(ref), idx)] = rp
+    pad_meta_by_obj: dict[int, dict[str, Any]] = {}
+    ref_pad_cursor: dict[str, int] = collections.defaultdict(int)
+    for p in pads:
+        p_ref = str(p.get("ref") or "")
+        p_idx = ref_pad_cursor[p_ref]
+        ref_pad_cursor[p_ref] = p_idx + 1
+        pad_meta_by_obj[id(p)] = raw_pad_meta.get((p_ref, p_idx), {})
 
     violations: list[dict[str, Any]] = []
 
@@ -555,7 +589,7 @@ def check_fab_dfm(
             net = p["net"]
             if not net or net in skip or side_layer not in p["layers"]:
                 continue
-            rp = raw_pad_meta.get(p["id"], {})
+            rp = pad_meta_by_obj.get(id(p), {})
             exp = float(rp["mask_exp"]) if "mask_exp" in rp else float(default_mask_exp_mm)
             # Skip explicitly fully-tented pads whose mask opening collapses to zero
             if min(float(p["w"]), float(p["h"])) + 2.0 * exp <= 1e-4:
@@ -677,6 +711,77 @@ def check_fab_dfm(
                             "y": round(float(p["c"][1]), 4),
                         }
                     )
+
+    # 3a. Copper protrusion checks for tracks, arcs, and vias against non-rectangular board outline
+    outline_checked = outline_poly is not None
+    if outline_poly is not None:
+        outline_prep = prep(outline_poly)
+        ox0, oy0, ox1, oy1 = outline_poly.bounds
+
+        def _check_outline_protrusion(
+            prim_kind: str,
+            prim_id: str,
+            net: str,
+            layer_label: str,
+            geom: Any,
+        ) -> None:
+            gb = geom.bounds
+            if (
+                gb[0] >= ox0
+                and gb[1] >= oy0
+                and gb[2] <= ox1
+                and gb[3] <= oy1
+                and outline_prep.covers(geom)
+            ):
+                return
+            outside = geom.difference(outline_poly)
+            if not outside.is_empty and float(outside.area) > 1e-6:
+                oc = outside.centroid
+                violations.append(
+                    {
+                        "type": "OUTLINE_PROTRUSION",
+                        "severity": "error",
+                        "kind": prim_kind,
+                        "id": prim_id,
+                        "net": net,
+                        "layer": layer_label,
+                        "protruding_area_mm2": round(float(outside.area), 6),
+                        "x": round(float(oc.x), 4),
+                        "y": round(float(oc.y), 4),
+                    }
+                )
+
+        for tr in tracks:
+            net = str(tr.get("net") or "")
+            if net in skip:
+                continue
+            tg = _track_copper_geom(tr)
+            if tg is not None and not tg.is_empty:
+                _check_outline_protrusion(
+                    "track", str(tr.get("id") or ""), net, str(tr.get("layer") or ""), tg
+                )
+        for ar in arcs:
+            net = str(ar.get("net") or "")
+            if net in skip:
+                continue
+            apts = arc_polyline(
+                float(ar["cx"]), float(ar["cy"]), float(ar["r"]), float(ar["sa"]), float(ar["ea"])
+            )
+            if len(apts) >= 2:
+                ag = LineString(apts).buffer(max(float(ar.get("w", 0.0)), 0.0) * 0.5, quad_segs=8)
+                if not ag.is_empty:
+                    _check_outline_protrusion(
+                        "arc", str(ar.get("id") or ""), net, str(ar.get("layer") or ""), ag
+                    )
+        for v in vias:
+            net = str(v.get("net") or "")
+            if net in skip:
+                continue
+            vg = Point(float(v["x"]), float(v["y"])).buffer(
+                max(float(v.get("d", 0.30)), 1e-4) * 0.5, quad_segs=12
+            )
+            span_label = f"{v.get('l1', 'TOP')}-{v.get('l2', 'BOT')}"
+            _check_outline_protrusion("via", str(v.get("id") or ""), net, span_label, vg)
 
     # 3b. Minimum trace width check across all tracks and arcs
     min_w_measured: float | None = None
@@ -802,9 +907,14 @@ def check_fab_dfm(
             target_layers = set(layers) if ko_layer in ("MULTI", "ALL", "*") else {ko_layer}
             p_types = {str(x).upper() for x in (ko.get("prohibit_types") or []) if str(x).strip()}
             if p_types:
-                forbid_track = bool(p_types & {"TRACK", "TRACE"})
-                forbid_via = bool(p_types & {"VIA", "TRACK", "TRACE"})
-                forbid_pour = bool(p_types & {"FILL", "COPPER", "PLANE"})
+                if strict_keepout and ("COPPER" in p_types):
+                    forbid_track = True
+                    forbid_via = True
+                    forbid_pour = True
+                else:
+                    forbid_track = bool(p_types & {"TRACK", "TRACE"})
+                    forbid_via = bool(p_types & {"VIA", "TRACK", "TRACE"})
+                    forbid_pour = bool(p_types & {"FILL", "COPPER", "PLANE"})
             else:
                 forbid_track = True
                 forbid_via = True
@@ -921,10 +1031,17 @@ def check_fab_dfm(
     error_count = sum(1 for v in violations if v.get("severity") == "error")
     warning_count = sum(1 for v in violations if v.get("severity") == "warning")
 
+    keepout_policy = {
+        "strict_keepout": bool(strict_keepout),
+        "copper_prohibit_scope": "all_primitives" if strict_keepout else "regions_only",
+    }
+
     return {
         "ok": len(violations) == 0,
         "error_count": error_count,
         "warning_count": warning_count,
+        "outline_checked": outline_checked,
+        "keepout_policy": keepout_policy,
         "checked_drills": len(drills),
         "checked_through_vias": checked_through_vias,
         "checked_pads": len(pads),

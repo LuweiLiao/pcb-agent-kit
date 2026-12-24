@@ -21,6 +21,7 @@ from ._geom import (
     board_outline,
     extract_copper_objects,
     extract_pads,
+    normalize_route_primitives,
     track_geom,
 )
 
@@ -110,7 +111,7 @@ def arcify_route(
         ``(new_route, stats)`` with straight track pieces in ``new_route["tracks"]``
         and native circular arcs in ``new_route["arcs"]``.
     """
-    new_route = copy.deepcopy(route)
+    new_route = normalize_route_primitives(route)
     raw_tracks = new_route.get("tracks", []) or []
     existing_arcs = list(new_route.get("arcs", []) or [])
 
@@ -178,6 +179,24 @@ def arcify_route(
     frozen_track_ids: set[str] = {
         t["id"] for t in tracks if str(t.get("net") or "") in frozen_nets
     }
+    diff_net_set: set[str] = {n for pair in locked_pairs for n in pair}
+    locked_diff_corners = 0
+    skipped_net_corners = 0
+    for t in tracks:
+        tid = t["id"]
+        if tid not in frozen_track_ids:
+            continue
+        p_raw = [(float(p[0]), float(p[1])) for p in t.get("pts", [])]
+        n_turn = 0
+        for i in range(1, len(p_raw) - 1):
+            u, _ = _unit(p_raw[i - 1], p_raw[i])
+            w, _ = _unit(p_raw[i], p_raw[i + 1])
+            if abs(_turn(u, w)) >= 1e-3:
+                n_turn += 1
+        if str(t.get("net") or "") in diff_net_set:
+            locked_diff_corners += n_turn
+        else:
+            skipped_net_corners += n_turn
 
     pads = extract_pads(board, placements)
     pads_by_nl: dict[tuple[str, str], list[Any]] = collections.defaultdict(list)
@@ -188,16 +207,274 @@ def arcify_route(
 
     vias_by_net: dict[str, list[tuple[float, float, float]]] = collections.defaultdict(list)
     skip_nets = set(new_route.get("replace_nets", []) or [])
-    for v in board.get("vias", []) or []:
-        net = str(v[4] or "")
-        if net and net not in skip_nets:
-            vias_by_net[net].append((float(v[0]), float(v[1]), float(v[2]) / 2.0))
+    drop_vias = {int(i) for i in ((new_route.get("drop_ad") or {}).get("vias") or [])}
+    for vi, v in enumerate(board.get("vias", []) or []):
+        if vi in drop_vias:
+            continue
+        if isinstance(v, dict):
+            net = str(v.get("net") or "")
+            if net and net not in skip_nets:
+                vias_by_net[net].append(
+                    (float(v["x"]), float(v["y"]), float(v.get("d", 0.30)) / 2.0)
+                )
+        else:
+            net = str(v[4] or "") if len(v) > 4 else ""
+            if net and net not in skip_nets:
+                vias_by_net[net].append((float(v[0]), float(v[1]), float(v[2]) / 2.0))
     for v in new_route.get("vias", []) or []:
         net = str(v.get("net") or "")
         if net:
             vias_by_net[net].append(
                 (float(v["x"]), float(v["y"]), float(v.get("d", 0.30)) / 2.0)
             )
+
+    def _stitch_contiguous_two_point_tracks(
+        in_tracks: list[dict[str, Any]],
+        frozen_ids: set[str],
+        existing_arc_list: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Stitch degree-2 contiguous 2-point segments sharing (net, layer, width).
+
+        Strictly excludes vertices touching any pad, via, existing arc endpoint,
+        multi-point track endpoint, or interior T-junction so topology is unchanged.
+        """
+        stitch_eps = _MERGE_EPS
+        cell = stitch_eps
+
+        def _snap_points_by_nl() -> tuple[
+            dict[str, list[tuple[float, float]]],
+            dict[tuple[str, str], dict[tuple[int, int], list[int]]],
+            dict[tuple[str, str], list[tuple[float, float]]],
+            dict[tuple[str, str], list[list[int]]],
+        ]:
+            # Map each (net, layer) endpoint cluster to a canonical vertex index
+            v_pts: dict[tuple[str, str], list[tuple[float, float]]] = collections.defaultdict(list)
+            v_buckets: dict[tuple[str, str], dict[tuple[int, int], list[int]]] = collections.defaultdict(
+                lambda: collections.defaultdict(list)
+            )
+            return {}, v_buckets, v_pts, collections.defaultdict(list)
+
+        _, v_buckets, v_pts, v_inc = _snap_points_by_nl()
+
+        def _node_id(nl: tuple[str, str], x: float, y: float) -> int:
+            bkt = v_buckets[nl]
+            pts_list = v_pts[nl]
+            bx, by = int(math.floor(x / cell)), int(math.floor(y / cell))
+            best = -1
+            best_d = stitch_eps
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for idx in bkt.get((bx + dx, by + dy), ()):
+                        nx, ny = pts_list[idx]
+                        d = math.hypot(x - nx, y - ny)
+                        if d <= best_d:
+                            best_d = d
+                            best = idx
+            if best >= 0:
+                return best
+            idx = len(pts_list)
+            pts_list.append((x, y))
+            bkt[(bx, by)].append(idx)
+            v_inc[nl].append([])
+            return idx
+
+        blocked_verts: dict[tuple[str, str], set[int]] = collections.defaultdict(set)
+        track_ends: dict[int, tuple[tuple[str, str], int, int]] = {}
+        segs_by_nl: dict[tuple[str, str], list[tuple[tuple[float, float], tuple[float, float], int]]] = (
+            collections.defaultdict(list)
+        )
+
+        # Register all track endpoints (including frozen and multi-point tracks)
+        # so vertex degrees reflect the true board topology.
+        for ti, t in enumerate(in_tracks):
+            pts = t.get("pts") or []
+            if len(pts) < 2:
+                continue
+            nl = (str(t.get("net") or ""), str(t.get("layer") or ""))
+            p0 = (float(pts[0][0]), float(pts[0][1]))
+            p1 = (float(pts[-1][0]), float(pts[-1][1]))
+            n0 = _node_id(nl, p0[0], p0[1])
+            n1 = _node_id(nl, p1[0], p1[1])
+            v_inc[nl][n0].append(ti)
+            v_inc[nl][n1].append(ti)
+            track_ends[ti] = (nl, n0, n1)
+            is_two_pt = (
+                len(pts) == 2
+                and not t.get("segs")
+                and t["id"] not in frozen_ids
+                and math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > stitch_eps
+            )
+            if not is_two_pt:
+                blocked_verts[nl].add(n0)
+                blocked_verts[nl].add(n1)
+            for k in range(len(pts) - 1):
+                pa = (float(pts[k][0]), float(pts[k][1]))
+                pb = (float(pts[k + 1][0]), float(pts[k + 1][1]))
+                if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) > stitch_eps:
+                    segs_by_nl[nl].append((pa, pb, ti))
+
+        # Block vertices touching existing arc endpoints.
+        for a in existing_arc_list:
+            nl = (str(a.get("net") or ""), str(a.get("layer") or ""))
+            if nl not in v_pts:
+                continue
+            cx = float(a.get("cx", 0.0))
+            cy = float(a.get("cy", 0.0))
+            r = float(a.get("r", 0.0))
+            for deg in (float(a.get("sa", 0.0)), float(a.get("ea", 0.0))):
+                ax, ay = _arc_pt(cx, cy, r, deg)
+                bkt = v_buckets[nl]
+                pts_list = v_pts[nl]
+                bx, by = int(math.floor(ax / cell)), int(math.floor(ay / cell))
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for idx in bkt.get((bx + dx, by + dy), ()):
+                            nx, ny = pts_list[idx]
+                            if math.hypot(ax - nx, ay - ny) <= stitch_eps:
+                                blocked_verts[nl].add(idx)
+
+        # Block vertices touching pads, vias, or interior T-junctions.
+        for nl, pts_list in v_pts.items():
+            net_s, lay_s = nl
+            pad_geoms = pads_by_nl.get(nl, [])
+            via_list = vias_by_net.get(net_s, [])
+            nl_segs = segs_by_nl.get(nl, [])
+            seg_tree = STRtree([LineString([a, b]) for a, b, _ in nl_segs]) if nl_segs else None
+            for idx, (vx, vy) in enumerate(pts_list):
+                inc = v_inc[nl][idx]
+                if len(inc) != 2 or inc[0] == inc[1]:
+                    blocked_verts[nl].add(idx)
+                    continue
+                if idx in blocked_verts[nl]:
+                    continue
+                if any(math.hypot(x - vx, y - vy) < stitch_eps for x, y, _ in via_list):
+                    blocked_verts[nl].add(idx)
+                    continue
+                pv = Point(vx, vy)
+                if any(g.buffer(stitch_eps).contains(pv) for g in pad_geoms):
+                    blocked_verts[nl].add(idx)
+                    continue
+                if seg_tree is not None:
+                    for sj in seg_tree.query(pv.buffer(stitch_eps)):
+                        pa, pb, owner_ti = nl_segs[int(sj)]
+                        if owner_ti in inc:
+                            continue
+                        if LineString([pa, pb]).distance(pv) <= stitch_eps:
+                            blocked_verts[nl].add(idx)
+                            break
+
+        # Verify stitchable edges share matching width and do not form zero-chord retraces.
+        def _can_stitch_at(nl: tuple[str, str], vid: int) -> tuple[int, int] | None:
+            if vid in blocked_verts[nl]:
+                return None
+            inc = v_inc[nl][vid]
+            if len(inc) != 2:
+                return None
+            ti_a, ti_b = inc
+            if ti_a == ti_b:
+                return None
+            ta, tb = in_tracks[ti_a], in_tracks[ti_b]
+            if abs(float(ta.get("w", 0.0)) - float(tb.get("w", 0.0))) > 1e-4:
+                return None
+            _, a0, a1 = track_ends[ti_a]
+            _, b0, b1 = track_ends[ti_b]
+            other_a = a1 if a0 == vid else a0
+            other_b = b1 if b0 == vid else b0
+            if other_a == other_b:
+                return None
+            pa_o = v_pts[nl][other_a]
+            pb_o = v_pts[nl][other_b]
+            if math.hypot(pa_o[0] - pb_o[0], pa_o[1] - pb_o[1]) <= stitch_eps:
+                return None
+            return ti_a, ti_b
+
+        stitchable: dict[tuple[str, str], dict[int, tuple[int, int]]] = collections.defaultdict(dict)
+        adj_tracks: dict[int, list[tuple[int, int]]] = collections.defaultdict(list)
+        for nl, pts_list in v_pts.items():
+            for vid in range(len(pts_list)):
+                pair = _can_stitch_at(nl, vid)
+                if pair is not None:
+                    ti_a, ti_b = pair
+                    stitchable[nl][vid] = pair
+                    adj_tracks[ti_a].append((vid, ti_b))
+                    adj_tracks[ti_b].append((vid, ti_a))
+
+        if not adj_tracks:
+            return in_tracks, 0
+
+        visited: set[int] = set()
+        stitched_tracks: list[dict[str, Any]] = []
+        stitched_segs = 0
+
+        def _track_pts_oriented(ti: int, start_vid: int) -> tuple[list[list[float]], int]:
+            t = in_tracks[ti]
+            nl, n0, n1 = track_ends[ti]
+            p0 = [float(t["pts"][0][0]), float(t["pts"][0][1])]
+            p1 = [float(t["pts"][-1][0]), float(t["pts"][-1][1])]
+            if start_vid == n0:
+                return [p0, p1], n1
+            return [p1, p0], n0
+
+        for ti in range(len(in_tracks)):
+            if ti in visited:
+                continue
+            if ti not in adj_tracks:
+                visited.add(ti)
+                stitched_tracks.append(in_tracks[ti])
+                continue
+            # Walk back to one end of the open chain (or stop cleanly if pure cycle).
+            nl, n0, n1 = track_ends[ti]
+            cur_ti = ti
+            entry_vid = n0
+            seen_walk = {ti}
+            while entry_vid in stitchable[nl]:
+                ta, tb = stitchable[nl][entry_vid]
+                nxt = tb if ta == cur_ti else ta
+                if nxt in seen_walk or nxt in visited:
+                    break
+                seen_walk.add(nxt)
+                _, x0, x1 = track_ends[nxt]
+                entry_vid = x1 if x0 == entry_vid else x0
+                cur_ti = nxt
+
+            # Trace forward from (cur_ti, entry_vid) emitting the merged polyline.
+            chain_ids: list[int] = []
+            pts_first, cur_vid = _track_pts_oriented(cur_ti, entry_vid)
+            merged_poly: list[list[float]] = list(pts_first)
+            visited.add(cur_ti)
+            chain_ids.append(cur_ti)
+            while cur_vid in stitchable[nl]:
+                ta, tb = stitchable[nl][cur_vid]
+                nxt = tb if ta == cur_ti else ta
+                if nxt in visited:
+                    break
+                seg_pts, nxt_vid = _track_pts_oriented(nxt, cur_vid)
+                # Snap shared vertex cleanly to exact original coordinate from previous end
+                merged_poly.append(seg_pts[1])
+                visited.add(nxt)
+                chain_ids.append(nxt)
+                cur_ti = nxt
+                cur_vid = nxt_vid
+
+            if len(chain_ids) == 1:
+                stitched_tracks.append(in_tracks[chain_ids[0]])
+            else:
+                base_t = dict(in_tracks[chain_ids[0]])
+                base_t.pop("segs", None)
+                base_t["pts"] = merged_poly
+                stitched_tracks.append(base_t)
+                stitched_segs += len(chain_ids) - 1
+
+        return stitched_tracks, stitched_segs
+
+    tracks, stitched_segments_count = _stitch_contiguous_two_point_tracks(
+        tracks, frozen_track_ids, existing_arcs
+    )
+    if stitched_segments_count > 0:
+        byid = {t["id"]: t for t in tracks}
+        frozen_track_ids = {
+            t["id"] for t in tracks if str(t.get("net") or "") in frozen_nets
+        }
 
     ends: dict[tuple[str, str], list[tuple[float, float]]] = collections.defaultdict(list)
     for t in tracks:
@@ -339,6 +616,9 @@ def arcify_route(
     rmax: dict[str, list[tuple[float, float]]] = {}
     rleg: dict[str, list[float]] = {}
     r_rad: dict[str, list[tuple[float, float]]] = {}
+    init_sharp_reason: dict[tuple[str, int], str] = {}
+    post_relax_sharp_reason: dict[tuple[str, int], str] = {}
+    conflict_obstacles: collections.Counter[str] = collections.Counter()
     segi: dict[str, list[tuple[float, bool]]] = {}
     tns: dict[str, list[float]] = {}
     geo: dict[str, tuple[list[list[float]], list[list[Any]], list[Polygon]]] = {}
@@ -422,6 +702,22 @@ def arcify_route(
                 continue
             r_cand = min(ai[i] / tn[i], ao[i] / tn[i], max_radius_mm, cap[i - 1])
             r_use = r_cand if r_cand >= min_radius_mm else 0.0
+            if r_use == 0.0 and th[i] >= 1e-3:
+                # Classify why the initial corner budget could not fit min_radius_mm.
+                l_prev = math.dist(P[i - 1], P[i])
+                l_next = math.dist(P[i], P[i + 1])
+                raw_lim = min(l_prev, l_next) * _MAX_TANGENT_FRAC / tn[i]
+                if cap[i - 1] < min_radius_mm:
+                    reason = "merge_cap"
+                elif raw_lim < min_radius_mm:
+                    reason = "too_short"
+                elif any(k in (i - 1, i) for k, _ in tp):
+                    reason = "tjunc_keep"
+                else:
+                    reason = "pad_via_margin"
+                init_sharp_reason[(t["id"], i)] = reason
+            else:
+                init_sharp_reason.pop((t["id"], i), None)
             out_r.append((th[i], r_use))
             leg_r.append(min(aif[i] / tn[i], aof[i] / tn[i], max_radius_mm, cap[i - 1]))
         return out_r, leg_r
@@ -722,6 +1018,15 @@ def arcify_route(
 
     # Relax adjacent corner tangent budgets so consecutive arcs never overlap on a leg.
     relax_tangents()
+    for t in tracks:
+        tid = t["id"]
+        if tid in frozen_track_ids:
+            continue
+        for i in range(1, len(pp[tid]) - 1):
+            th_i, r_i = r_rad[tid][i - 1]
+            if th_i >= 1e-3 and r_i < min_radius_mm - 1e-9:
+                if (tid, i) not in init_sharp_reason:
+                    post_relax_sharp_reason[(tid, i)] = "tangent_relaxed"
 
     for t in tracks:
         tid = t["id"]
@@ -873,6 +1178,7 @@ def arcify_route(
                     continue
             factor = 0.5 if it >= 15 else 0.8
             for ident, og in lst:
+                conflict_obstacles[str(ident)] += 1
                 ci = nearest_corner(t, og)
                 if ci is not None:
                     shrink(t, ci, factor)
@@ -895,6 +1201,7 @@ def arcify_route(
     out_tracks: list[dict[str, Any]] = []
     new_arcs: list[dict[str, Any]] = []
     nc = na = 0
+    sharp_reasons: collections.Counter[str] = collections.Counter()
 
     for t in tracks:
         tid = t["id"]
@@ -908,6 +1215,13 @@ def arcify_route(
                 nc += 1
                 if r_i >= min_radius_mm - 1e-9:
                     na += 1
+                else:
+                    reason = (
+                        init_sharp_reason.get((tid, i))
+                        or post_relax_sharp_reason.get((tid, i))
+                        or "conflict_shrunk"
+                    )
+                    sharp_reasons[reason] += 1
 
         _, segs, _ = geo[tid]
         has_arc = any(sg[0] == "A" for sg in segs)
@@ -1007,10 +1321,21 @@ def arcify_route(
     new_route["tracks"] = out_tracks
     new_route["arcs"] = existing_arcs + new_arcs
 
+    skipped_reasons: dict[str, int] = {}
+    if locked_diff_corners:
+        skipped_reasons["locked_diff"] = locked_diff_corners
+    if skipped_net_corners:
+        skipped_reasons["skip_nets"] = skipped_net_corners
+
     stats = {
         "corners_total": nc,
         "arcs_created": len(new_arcs),
         "sharp_kept": nc - na,
+        "sharp_reasons": dict(sorted(sharp_reasons.items())),
+        "skipped_reasons": skipped_reasons,
+        "top_conflict_obstacles": [
+            {"id": oid, "hits": cnt} for oid, cnt in conflict_obstacles.most_common(5)
+        ],
         "concentric_bundles": len(groups),
         "concentric_corners": sum(len(g["members"]) for g in groups.values()),
         "unmerged_corners": sum(len(v) for v in unmerge.values()),
@@ -1018,6 +1343,9 @@ def arcify_route(
         "remaining_conflicts": sum(len(v) for v in rem_bad.values()),
         "skipped_nets": sorted(frozen_nets),
         "skipped_tracks": len(frozen_track_ids),
+        "stitched_segments": stitched_segments_count,
         "locked_diff_pairs": [f"{p}:{n}" for p, n in locked_pairs],
+        "locked_diff_corners": locked_diff_corners,
+        "skipped_net_corners": skipped_net_corners,
     }
     return new_route, stats

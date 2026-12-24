@@ -210,10 +210,9 @@ def parse_easyeda_pcb_records_stackup(
         return None
 
     phys_rows.sort(key=lambda item: (item[0], item[1]))
-    layers: list[dict[str, Any]] = []
-    tot_cu = 0.0
-    tot_diel = 0.0
-    tot_sm = 0.0
+    parsed_entries: list[dict[str, Any]] = []
+    raw_cu_vals: list[float] = []
+    raw_diel_vals: list[float] = []
     for idx, (_z, _ord, h, b) in enumerate(phys_rows):
         try:
             lid = int(b.get("layerId", b.get("id", 0)) or 0)
@@ -227,12 +226,76 @@ def parse_easyeda_pcb_records_stackup(
             except Exception:
                 lid = 0
         raw_th = b.get("thickness", 0.0)
-        try:
-            th_mm = float(raw_th or 0.0) * MIL
-        except (TypeError, ValueError):
-            th_mm = _to_mm(raw_th)
+        raw_numeric: float | None = None
+        explicit_unit_mm: float | None = None
+        if isinstance(raw_th, (int, float)):
+            raw_numeric = float(raw_th)
+        elif raw_th is None or str(raw_th).strip() == "":
+            raw_numeric = 0.0
+        else:
+            s_th = str(raw_th).strip()
+            try:
+                raw_numeric = float(s_th)
+            except ValueError:
+                explicit_unit_mm = _to_mm(s_th)
         name = str(b.get("name") or layer_names.get(lid) or f"Layer{lid or idx}")
         name_u = name.upper()
+        is_cu = lid in (LAYER_TOP, LAYER_BOT) or (LAYER_INNER_START <= lid <= LAYER_INNER_END)
+        is_sm = lid in {5, 6} or "SOLDER" in name_u
+        if raw_numeric is not None and raw_numeric > 0:
+            if is_cu:
+                raw_cu_vals.append(raw_numeric)
+            elif is_sm or lid in {3, 4, 7, 8} or "SILK" in name_u or "PASTE" in name_u:
+                pass
+            else:
+                raw_diel_vals.append(raw_numeric)
+        parsed_entries.append(
+            {
+                "idx": idx,
+                "lid": lid,
+                "name": name,
+                "name_u": name_u,
+                "body": b,
+                "is_cu": is_cu,
+                "is_sm": is_sm,
+                "raw_numeric": raw_numeric,
+                "explicit_unit_mm": explicit_unit_mm,
+            }
+        )
+
+    cu_layer_count_raw = sum(
+        1
+        for e in parsed_entries
+        if e["is_cu"] and ((e["explicit_unit_mm"] if e["explicit_unit_mm"] is not None else e["raw_numeric"] or 0.0) > 0)
+    )
+    # Do NOT switch on CANVAS.unit == "mm": most EasyEDA archives store LAYER_PHYS in mil
+    # even when the canvas unit is mm. Detect direct-mm storage only from physically
+    # unambiguous copper/dielectric thickness ranges.
+    raw_sum_cu_diel = sum(raw_cu_vals) + sum(raw_diel_vals)
+    is_mm_storage = (
+        cu_layer_count_raw >= 2
+        and bool(raw_cu_vals)
+        and all(0.005 <= v <= 0.20 for v in raw_cu_vals)
+        and all(0.03 <= v <= 3.0 for v in raw_diel_vals)
+        and (0.30 <= raw_sum_cu_diel <= 5.0)
+    )
+    thickness_unit_detected = "mm" if is_mm_storage else "mil"
+    unit_scale = 1.0 if is_mm_storage else MIL
+
+    layers: list[dict[str, Any]] = []
+    tot_cu = 0.0
+    tot_diel = 0.0
+    tot_sm = 0.0
+    for entry in parsed_entries:
+        idx = entry["idx"]
+        lid = entry["lid"]
+        b = entry["body"]
+        name = entry["name"]
+        name_u = entry["name_u"]
+        if entry["explicit_unit_mm"] is not None:
+            th_mm = entry["explicit_unit_mm"]
+        else:
+            th_mm = float(entry["raw_numeric"] or 0.0) * unit_scale
         # Skip 0-thickness silkscreen / paste mask entries
         if lid in {3, 4, 7, 8} or "SILK" in name_u or "PASTE" in name_u:
             if th_mm <= 1e-6:
@@ -248,13 +311,11 @@ def parse_easyeda_pcb_records_stackup(
             except (TypeError, ValueError):
                 dk_val = None
 
-        is_cu = lid in (LAYER_TOP, LAYER_BOT) or (LAYER_INNER_START <= lid <= LAYER_INNER_END)
-        is_sm = lid in {5, 6} or "SOLDER" in name_u
-        if is_sm:
+        if entry["is_sm"]:
             kind = "soldermask"
             tc, td = 0.0, th_mm
             tot_sm += td
-        elif is_cu:
+        elif entry["is_cu"]:
             kind = "copper"
             tc, td = th_mm, 0.0
             tot_cu += tc
@@ -280,6 +341,7 @@ def parse_easyeda_pcb_records_stackup(
     return {
         "source": source,
         "format": "easyeda-layer-phys",
+        "thickness_unit_detected": thickness_unit_detected,
         "revision_date": "",
         "is_symmetric_flag": "",
         "copper_layer_count": cu_count,
@@ -536,7 +598,31 @@ def audit_stackup(
             }
         )
 
-    # 1. Total board thickness check
+    diel_rows = [r for r in layers if r["kind"] != "soldermask" and r["dielectric_mm"] > 0]
+    cu_rows = [r for r in layers if r["copper_mm"] > 0]
+    effective_cu_count = max(cu_count, len(cu_rows))
+    min_pos_cu_mm = min((r["copper_mm"] for r in cu_rows), default=0.0)
+
+    # 1a. Unconditional physical-plausibility guard (catches mm-vs-mil 39.37x scaling errors)
+    if effective_cu_count >= 2 and total_mm > 0.0 and (
+        total_mm < 0.20 or (0.0 < min_pos_cu_mm < 0.005)
+    ):
+        findings.append(
+            {
+                "code": "IMPLAUSIBLE_THICKNESS",
+                "severity": "error",
+                "copper_layer_count": effective_cu_count,
+                "total_thickness_mm": round(total_mm, 6),
+                "min_copper_mm": round(min_pos_cu_mm, 6),
+                "message": (
+                    f"Implausible physical stackup for {effective_cu_count}-layer board: "
+                    f"total={total_mm:.6f} mm, min_copper={min_pos_cu_mm:.6f} mm "
+                    "(likely mm-vs-mil 39.37x unit scaling error in source stackup metadata)."
+                ),
+            }
+        )
+
+    # 1b. Total board thickness check
     if nominal_thickness_mm is not None:
         delta = total_mm - nominal_thickness_mm
         if abs(delta) > thickness_tol_mm:
@@ -556,8 +642,6 @@ def audit_stackup(
             )
 
     # 2. Dielectric & copper mirror symmetry (excluding soldermask)
-    diel_rows = [r for r in layers if r["kind"] != "soldermask" and r["dielectric_mm"] > 0]
-    cu_rows = [r for r in layers if r["copper_mm"] > 0]
 
     for i in range(len(diel_rows) // 2):
         top_r = diel_rows[i]

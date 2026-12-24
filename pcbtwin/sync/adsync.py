@@ -302,7 +302,7 @@ def _extract_primitives(
                 continue
             x, y = float(v["x"]), float(v["y"])
             d = float(v.get("d", v.get("dia", 0.30)))
-            h = float(v.get("h", v.get("hole", 0.15)))
+            h = float(v.get("h", v.get("hole", v.get("drill", 0.15))))
             l1 = str(v.get("l1", "TOP"))
             l2 = str(v.get("l2", "BOT"))
         elif len(v) >= 5:

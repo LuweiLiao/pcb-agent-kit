@@ -17,6 +17,7 @@ from pcbtwin.checks._geom import (
     apply_drop_ad,
     arc_polyline,
     iter_merged_primitives,
+    region_polygon,
     unwrap_route,
 )
 
@@ -91,6 +92,7 @@ def check_cutouts(
     route: dict[str, Any] | None = None,
     *,
     min_cutout_clearance_mm: float = 0.50,
+    min_npth_clearance_mm: float = 0.20,
     min_outline_clearance_mm: float = 0.50,
     check_outline: bool = True,
     only_new: bool = False,
@@ -130,6 +132,19 @@ def check_cutouts(
         poly = _poly_from_spec(raw_cut)
         if poly is not None:
             cutout_polys.append((idx, poly))
+
+    npth_polys: list[tuple[int, str, Polygon]] = []
+    for idx, raw_h in enumerate(board.get("npth_holes") or []):
+        if not isinstance(raw_h, dict):
+            continue
+        try:
+            hx = float(raw_h["x"])
+            hy = float(raw_h["y"])
+            hr = float(raw_h["r"]) if raw_h.get("r") is not None else float(raw_h["dia"]) / 2.0
+        except (KeyError, TypeError, ValueError):
+            continue
+        if hr > 1e-6:
+            npth_polys.append((idx, str(raw_h.get("ref") or ""), Point(hx, hy).buffer(hr, quad_segs=16)))
 
     outline_poly = _poly_from_spec(board.get("outline", [])) if check_outline else None
 
@@ -171,14 +186,16 @@ def check_cutouts(
         net = str(reg.get("net") or "")
         if net in skip:
             continue
-        g = _poly_from_spec(reg.get("pts", []))
-        if g is not None:
+        g = region_polygon(reg)
+        if not g.is_empty and g.area > 1e-6:
             prims.append({"id": reg["id"], "prim_kind": "region", "net": net, "layer": reg["layer"], "geom": g})
 
     findings: list[dict[str, Any]] = []
     severed_count = 0
     protrusion_count = 0
     clearance_count = 0
+    npth_severed_count = 0
+    npth_clearance_count = 0
 
     for pr in prims:
         g = pr["geom"]
@@ -227,6 +244,50 @@ def check_cutouts(
                         }
                     )
 
+        for ni, nref, npoly in npth_polys:
+            if g.intersects(npoly):
+                inter = g.intersection(npoly)
+                area = float(inter.area)
+                if area > 1e-6:
+                    rem = g.difference(npoly)
+                    ic = inter.centroid
+                    npth_severed_count += 1
+                    findings.append(
+                        {
+                            "kind": "NPTH_SEVERED",
+                            "severity": "error",
+                            "npth_index": ni,
+                            "ref": nref,
+                            "id": pr["id"],
+                            "prim_kind": pr["prim_kind"],
+                            "net": pr["net"],
+                            "layer": pr["layer"],
+                            "severed_area_mm2": round(area, 6),
+                            "fully_severed": _is_split_or_destroyed(g, rem),
+                            "pos": [round(float(ic.x), 4), round(float(ic.y), 4)],
+                        }
+                    )
+                    continue
+            if min_npth_clearance_mm > 0:
+                dist = float(g.distance(npoly))
+                if dist < min_npth_clearance_mm - 1e-6:
+                    npth_clearance_count += 1
+                    findings.append(
+                        {
+                            "kind": "NPTH_CLEARANCE",
+                            "severity": "warning",
+                            "npth_index": ni,
+                            "ref": nref,
+                            "id": pr["id"],
+                            "prim_kind": pr["prim_kind"],
+                            "net": pr["net"],
+                            "layer": pr["layer"],
+                            "clearance_mm": round(dist, 4),
+                            "min_required_mm": round(float(min_npth_clearance_mm), 4),
+                            "pos": pos,
+                        }
+                    )
+
         if outline_poly is not None:
             outside = g.difference(outline_poly)
             if not outside.is_empty and float(outside.area) > 1e-6:
@@ -266,11 +327,14 @@ def check_cutouts(
     return {
         "ok": total == 0,
         "cutouts_checked": len(cutout_polys),
+        "npth_holes_checked": len(npth_polys),
         "outline_checked": outline_poly is not None,
         "primitives_checked": len(prims),
         "severed_count": severed_count,
         "protrusion_count": protrusion_count,
         "clearance_count": clearance_count,
+        "npth_severed_count": npth_severed_count,
+        "npth_clearance_count": npth_clearance_count,
         "violation_count": total,
         "findings": findings,
     }

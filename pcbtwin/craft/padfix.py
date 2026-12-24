@@ -22,8 +22,22 @@ from ._geom import (
     board_outline,
     extract_copper_objects,
     extract_pads,
+    normalize_route_primitives,
     track_geom,
     via_layers_span,
+)
+from ..checks._geom import apply_drop_ad, iter_merged_primitives
+
+_GUARDED_CRAFT_KINDS: frozenset[str] = frozenset(
+    {
+        "BAD_CORNER",
+        "END_HOOK",
+        "FALSE_90_CAP",
+        "Z_KINK",
+        "V_SPIKE",
+        "ACUTE_JUNCTION",
+        "PAD_ACUTE_NOTCH",
+    }
 )
 
 
@@ -128,7 +142,7 @@ def _pad_acute_notches(
     if pad.get("th"):
         return []
     pshape = str(pad.get("shape") or "").lower()
-    if pshape in {"circle", "round"} or _roundish(pad["g"]):
+    if pshape in {"circle", "round", "oval", "ellipse"} or _roundish(pad["g"]):
         return []
     pad_g = pad["g"]
     pad_rot = float(pad.get("arot", 0.0))
@@ -242,7 +256,7 @@ def padfix_route(
         ``(new_route, stats)`` where ``new_route`` is a deep copy with verified
         pad-exit fixes applied.
     """
-    new_route = copy.deepcopy(route)
+    new_route = normalize_route_primitives(route)
     tracks = new_route.setdefault("tracks", [])
     pads = extract_pads(board, placements)
 
@@ -309,6 +323,117 @@ def padfix_route(
             via_anchors.setdefault((vnet, lay), []).append((vx, vy))
 
     via_anchor_tol = 0.02
+
+    # Pre-index per-net static primitives & pads for incremental craft-defect guards.
+    board_eff, rt_eff = apply_drop_ad(board, new_route)
+    replace_nets_eff = set((rt_eff or {}).get("replace_nets", []) or [])
+    static_tr_all, merged_vias_all, merged_arcs_all, merged_regs_all = iter_merged_primitives(
+        board_eff,
+        {
+            "arcs": (rt_eff or {}).get("arcs", []),
+            "vias": (rt_eff or {}).get("vias", []),
+            "regions": (rt_eff or {}).get("regions", []),
+            "replace_nets": list(replace_nets_eff),
+        },
+    )
+    static_net_tracks: dict[str, list[dict[str, Any]]] = {}
+    for st in static_tr_all:
+        sn = str(st.get("net") or "")
+        if sn:
+            static_net_tracks.setdefault(sn, []).append(st)
+    net_vias_map: dict[str, list[dict[str, Any]]] = {}
+    for mv in merged_vias_all:
+        mn = str(mv.get("net") or "")
+        if mn:
+            net_vias_map.setdefault(mn, []).append(mv)
+    net_arcs_map: dict[str, list[dict[str, Any]]] = {}
+    for ma in merged_arcs_all:
+        mn = str(ma.get("net") or "")
+        if mn:
+            net_arcs_map.setdefault(mn, []).append(ma)
+    net_regs_map: dict[str, list[dict[str, Any]]] = {}
+    for mr in merged_regs_all:
+        mn = str(mr.get("net") or "")
+        if mn:
+            net_regs_map.setdefault(mn, []).append(mr)
+    net_comps_map: dict[str, dict[str, Any]] = {}
+    for ref, comp in (board_eff.get("comps") or {}).items():
+        pads_by_n: dict[str, list[dict[str, Any]]] = {}
+        for rp in comp.get("pads") or []:
+            pn = str(rp.get("net") or "")
+            if pn:
+                pads_by_n.setdefault(pn, []).append(rp)
+        for pn, plist in pads_by_n.items():
+            comp_copy = dict(comp)
+            comp_copy["pads"] = plist
+            net_comps_map.setdefault(pn, {})[ref] = comp_copy
+    net_state_ver: dict[str, int] = {}
+    net_craft_cache: dict[tuple[str, int], tuple[Counter[str], list[dict[str, Any]]]] = {}
+
+    def _net_craft_audit(
+        t_net: str,
+        target_track: dict[str, Any] | None,
+        cand_pts: list[list[float]] | None,
+    ) -> tuple[Counter[str], list[dict[str, Any]]]:
+        from ..checks.net_audit import scan_craft_defects
+
+        cur_tracks_net: list[dict[str, Any]] = []
+        for tr in tracks:
+            if str(tr.get("net") or "") != t_net:
+                continue
+            if target_track is not None and tr is target_track and cand_pts is not None:
+                tr_cand = {k: v for k, v in tr.items() if k != "segs"}
+                tr_cand["pts"] = cand_pts
+                cur_tracks_net.append(tr_cand)
+            else:
+                cur_tracks_net.append(tr)
+        mini_board = {
+            "layers": all_layers,
+            "outline": board_eff.get("outline", []),
+            "comps": net_comps_map.get(t_net, {}),
+            "tracks": static_net_tracks.get(t_net, []),
+            "arcs": net_arcs_map.get(t_net, []),
+            "vias": net_vias_map.get(t_net, []),
+            "regions": net_regs_map.get(t_net, []),
+        }
+        mini_route = {"tracks": cur_tracks_net}
+        audit_res = scan_craft_defects(
+            mini_board,
+            mini_route,
+            placements=placements,
+            skip_nets=set(),
+        )
+        guarded = [f for f in audit_res["findings"] if f["kind"] in _GUARDED_CRAFT_KINDS]
+        return Counter(f["kind"] for f in guarded), guarded
+
+    def _check_craft_regression(
+        t_net: str,
+        track: dict[str, Any],
+        cand_pts: list[list[float]],
+    ) -> tuple[bool, str]:
+        if not t_net:
+            return True, "ok"
+        ver = net_state_ver.get(t_net, 0)
+        ck = (t_net, ver)
+        if ck not in net_craft_cache:
+            net_craft_cache[ck] = _net_craft_audit(t_net, None, None)
+        orig_counts, orig_guarded = net_craft_cache[ck]
+        cand_counts, cand_guarded = _net_craft_audit(t_net, track, cand_pts)
+        for kind in sorted(_GUARDED_CRAFT_KINDS):
+            if cand_counts[kind] > orig_counts[kind]:
+                return False, f"new_{kind.lower()}"
+        # Also block introducing a brand-new defect at a different location while
+        # merely eliminating an unrelated pre-existing defect of the same kind.
+        for cf in cand_guarded:
+            cx, cy = float(cf.get("x", 0.0)), float(cf.get("y", 0.0))
+            if not any(
+                of["kind"] == cf["kind"]
+                and of["layer"] == cf["layer"]
+                and math.hypot(cx - float(of.get("x", 0.0)), cy - float(of.get("y", 0.0))) <= 0.25
+                for of in orig_guarded
+            ):
+                return False, f"new_{cf['kind'].lower()}"
+        return True, "ok"
 
     def _preserves_vias(
         cand_clean: list[list[float]],
@@ -399,6 +524,10 @@ def padfix_route(
             og = track_geoms[oid]
             if cand_g.distance(og) < min_clearance_mm - 1e-4:
                 return False, f"clearance:track:{oid}"
+
+        ok_craft, why_craft = _check_craft_regression(t_net, track, cand_pts)
+        if not ok_craft:
+            return False, why_craft
 
         return True, "ok"
 
@@ -616,6 +745,7 @@ def padfix_route(
                 t.pop("segs", None)
                 track_geoms[tid] = track_geom(t)
                 ends = _rebuild_ends()
+                net_state_ver[t_net] = net_state_ver.get(t_net, 0) + 1
                 fixed.append(
                     {
                         "track_id": tid,
