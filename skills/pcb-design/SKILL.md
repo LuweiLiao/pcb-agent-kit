@@ -65,7 +65,7 @@ PCB 在布局、布线过程中不断变化。每一步都从**当前板上的�
 | **任何布局布线工作开始前；进入每一步之前** | [经验手册：流程 S0–S12](playbook/00-流程.md)（必读，每步开头列出该读的卡片和模式表） |
 | 认出板上有哪些电路、总线、关键网 | [经验手册：识别](playbook/10-识别.md) → 对应的 `playbook/circuits/` 卡片 |
 | 某种情形该怎么摆、怎么走、哪些线并排、何时换层 | [布局模式](playbook/patterns/布局模式.md)、[走线模式](playbook/patterns/走线模式.md)、[并排线](playbook/patterns/并排线.md)、[层与过孔](playbook/patterns/层与过孔.md) |
-| 每个模块、每个网、整板自检 | [反例清单](playbook/anti-patterns.md)（AP-01 ~ AP-59） |
+| 每个模块、每个网、整板自检 | [反例清单](playbook/anti-patterns.md)（AP-01 ~ AP-60） |
 | 局部改线后检查漏铜、并联过孔、半孔例外和采样路径 | [改线后分项复查](references/verification.md#改线后分项复查) · [走线模式](playbook/patterns/走线模式.md) · [层与过孔](playbook/patterns/层与过孔.md) |
 | 读一块参考板、把经验补进手册 | [读板流程](playbook/learn/README.md) |
 

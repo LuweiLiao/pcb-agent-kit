@@ -6,8 +6,9 @@ positives from unmerged ``FILL`` / ``POURED`` polygons and catching defects hidd
 1. ``COPPER_MICRO_SLIT``: narrow etched copper air gaps below ``min_copper_gap_mm``
    (e.g. ``0.20 mm`` for 2 oz outer/inner copper, ``0.127 mm`` for 1 oz) via true dark/clear
    polarity merge followed by morphological closing.
-2. ``COPPER_NARROW_NECK``: thin copper slivers/necks below ``min_copper_neck_mm`` via
-   morphological opening on the merged copper geometry.
+2. ``COPPER_NARROW_NECK``: thin copper slivers/necks below ``min_copper_neck_mm`` via both
+   same-polygon boundary-ring pairwise distance (catching short anti-pad-pinched bridges on
+   ground and split power planes) and morphological opening on merged copper geometry.
 3. ``DRILL_TO_DRILL_SPACING``: edge-to-edge wall thickness between any two finished drills
    below ``min_drill_gap_mm`` (default ``0.20 mm``).
 4. ``ANNULAR_RING_VIOLATION`` / ``CASTELLATED_RING_VIOLATION``: copper annular ring around
@@ -19,7 +20,9 @@ positives from unmerged ``FILL`` / ``POURED`` polygons and catching defects hidd
    pads (e.g. spring-pin debug/SWD probe pads or DNP pads).
 7. ``SILK_ON_PLUGGED_VIA_HOLE``: silkscreen ink overlapping or grazing within
    ``min_plugged_via_silk_gap_mm`` of a tented/plugged via drill hole (dimple broken-stroke risk).
-8. ``strip_gerber_paste``: post-Gerber RS-274X GTP/GBP aperture-flash & G36..G37 region stripper
+8. ``VIA_IN_PASTE_VIPPO_NOTICE``: plated via drills (``<= max_vippo_via_dia_mm``) overlapping
+   GTP/GBP solder-paste openings, flagging mandatory VIPPO / resin-plug + copper-cap fab confirmation.
+9. ``strip_gerber_paste``: post-Gerber RS-274X GTP/GBP aperture-flash & G36..G37 region stripper
    for DNP and bare testpoint pads, verified via polarity-merged symmetric-difference checks.
 """
 from __future__ import annotations
@@ -35,7 +38,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from shapely.geometry import LineString, Point, Polygon
-from shapely.ops import unary_union
+from shapely.ops import nearest_points, unary_union
+from shapely.strtree import STRtree
 
 
 def _arcpoly_to_polygon(ap: Any, max_error_mm: float = 0.01) -> Polygon | None:
@@ -220,6 +224,7 @@ def audit_gerber_geometry(
     min_castellated_ring_mm: float = 0.18,
     min_mask_bridge_mm: float = 0.08,
     min_plugged_via_silk_gap_mm: float = 0.05,
+    max_vippo_via_dia_mm: float = 0.50,
     paste_free_points: list[dict[str, Any]] | None = None,
     min_feature_area_mm2: float = 0.002,
     max_findings_per_kind: int = 50,
@@ -230,6 +235,21 @@ def audit_gerber_geometry(
     mask_layers = mask_layers or {}
     paste_layers = paste_layers or {}
     silk_layers = silk_layers or {}
+
+    plated_bores = [
+        (float(d["x"]), float(d["y"]), float(d["dia"]) * 0.5)
+        for d in drills
+        if d.get("plated", True) and not d.get("slot") and float(d.get("dia", 0.0)) > 0
+    ]
+
+    def _is_drill_bore(ring_poly: Polygon) -> bool:
+        if not plated_bores:
+            return False
+        area = ring_poly.area
+        for dx, dy, dr in plated_bores:
+            if area <= math.pi * (dr + 0.03) ** 2 and ring_poly.contains(Point(dx, dy)):
+                return True
+        return False
 
     # 1. Copper micro-slits & narrow necks per copper layer
     for lname, geom in sorted(copper_layers.items()):
@@ -271,39 +291,104 @@ def audit_gerber_geometry(
                 if cnt >= max_findings_per_kind:
                     break
 
-        # Narrow copper necks / slivers
+        # Narrow copper necks / slivers:
+        # (a) Same-polygon boundary-ring pairwise STRtree check catches short anti-pad-pinched
+        #     hairline bridges on ground & split power planes whose opening cusp area is tiny;
+        # (b) Morphological opening catches single-ring self-pinched slivers and sub-width stubs.
         if min_copper_neck_mm > 0:
-            r_neck = min_copper_neck_mm * 0.5
-            opened = geom.buffer(-r_neck, quad_segs=8).buffer(r_neck, quad_segs=8)
-            necks = geom.difference(opened)
             cnt = 0
-            for poly in _iter_polygons(necks):
-                if poly.area < min_feature_area_mm2 * 2.0:
+            recorded_neck_pts: list[tuple[float, float]] = []
+            dedup_r = max(min_copper_neck_mm, 0.20)
+            clean_g = geom.buffer(0.005, quad_segs=4).buffer(-0.005, quad_segs=4)
+            work_g = clean_g if (clean_g is not None and not clean_g.is_empty) else geom
+            ring_hits: list[tuple[float, float, float]] = []
+            for g in _iter_polygons(work_g):
+                if g.area < 0.05 or not g.interiors:
                     continue
-                minx, miny, maxx, maxy = poly.bounds
-                span = max(maxx - minx, maxy - miny)
-                if span < min_copper_neck_mm * 1.2:
+                rings: list[LineString] = [LineString(g.exterior.coords)]
+                for ir in g.interiors:
+                    ip = Polygon(ir)
+                    if ip.area >= 0.008 and not _is_drill_bore(ip):
+                        rings.append(LineString(ir.coords))
+                if len(rings) < 2:
                     continue
-                c = poly.centroid
+                g_buf = g.buffer(1.5e-3)
+                rtree = STRtree(rings)
+                for idx_i, ri in enumerate(rings):
+                    for idx_j in rtree.query(ri, predicate="dwithin", distance=min_copper_neck_mm):
+                        j_int = int(idx_j)
+                        if j_int <= idx_i:
+                            continue
+                        pa, pb = nearest_points(ri, rings[j_int])
+                        dist = float(pa.distance(pb))
+                        if dist <= 1e-4 or dist >= min_copper_neck_mm - 1e-4:
+                            continue
+                        chord = LineString([pa, pb])
+                        if float(chord.difference(g_buf).length) > 1.5e-3:
+                            continue
+                        ring_hits.append((dist, 0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y)))
+
+            ring_hits.sort(key=lambda item: item[0])
+            for dist, mx, my in ring_hits:
+                if any(math.hypot(mx - rx, my - ry) <= dedup_r for rx, ry in recorded_neck_pts):
+                    continue
+                recorded_neck_pts.append((mx, my))
                 findings.append(
                     {
                         "code": "COPPER_NARROW_NECK",
                         "severity": "warning",
                         "layer": lname,
-                        "x": round(c.x, 4),
-                        "y": round(c.y, 4),
-                        "area_mm2": round(poly.area, 5),
-                        "span_mm": round(span, 4),
+                        "x": round(mx, 4),
+                        "y": round(my, 4),
+                        "neck_width_mm": round(dist, 4),
+                        "area_mm2": round(dist * dist, 5),
+                        "span_mm": round(dist, 4),
                         "limit_mm": min_copper_neck_mm,
+                        "source": "ring_bridge",
                         "message": (
-                            f"{lname}: narrow copper sliver/neck (<{min_copper_neck_mm:.3f} mm) at "
-                            f"({c.x:.2f}, {c.y:.2f}), span={span:.3f} mm."
+                            f"{lname}: narrow copper bridge ({dist:.4f} mm < {min_copper_neck_mm:.3f} mm) "
+                            f"between clearance boundaries at ({mx:.2f}, {my:.2f})."
                         ),
                     }
                 )
                 cnt += 1
                 if cnt >= max_findings_per_kind:
                     break
+
+            if cnt < max_findings_per_kind:
+                r_neck = min_copper_neck_mm * 0.5
+                opened = geom.buffer(-r_neck, quad_segs=8).buffer(r_neck, quad_segs=8)
+                necks = geom.difference(opened)
+                morph_dedup_r = max(min_copper_neck_mm * 1.5, 0.25)
+                for poly in _iter_polygons(necks):
+                    if poly.area < min_feature_area_mm2 * 2.0:
+                        continue
+                    minx, miny, maxx, maxy = poly.bounds
+                    span = max(maxx - minx, maxy - miny)
+                    if span < min_copper_neck_mm * 1.2:
+                        continue
+                    c = poly.centroid
+                    if any(math.hypot(c.x - rx, c.y - ry) <= morph_dedup_r for rx, ry in recorded_neck_pts):
+                        continue
+                    findings.append(
+                        {
+                            "code": "COPPER_NARROW_NECK",
+                            "severity": "warning",
+                            "layer": lname,
+                            "x": round(c.x, 4),
+                            "y": round(c.y, 4),
+                            "area_mm2": round(poly.area, 5),
+                            "span_mm": round(span, 4),
+                            "limit_mm": min_copper_neck_mm,
+                            "message": (
+                                f"{lname}: narrow copper sliver/neck (<{min_copper_neck_mm:.3f} mm) at "
+                                f"({c.x:.2f}, {c.y:.2f}), span={span:.3f} mm."
+                            ),
+                        }
+                    )
+                    cnt += 1
+                    if cnt >= max_findings_per_kind:
+                        break
 
     # 2. Drill-to-drill (and G85 slot-to-drill) wall spacing
     if len(drills) >= 2 and min_drill_gap_mm > 0:
@@ -549,8 +634,71 @@ def audit_gerber_geometry(
                     if s_cnt >= max_findings_per_kind:
                         break
 
+    # 7. Plated via drills inside solder-paste openings (VIPPO / resin-plug + copper-cap verification)
+    via_in_paste_count = 0
+    if paste_layers and drills and max_vippo_via_dia_mm > 0:
+        paste_pairs = [
+            ("TOP", ("GTP", "TOPPASTE", "TOP"), ("GBS", "BOTTOMSOLDERMASK", "BOT")),
+            ("BOT", ("GBP", "BOTTOMPASTE", "BOT"), ("GTS", "TOPSOLDERMASK", "TOP")),
+        ]
+        for _side_tag, paste_keys, opp_mask_keys in paste_pairs:
+            p_entry = next(
+                ((k, v) for k, v in paste_layers.items() if k.upper() in paste_keys),
+                None,
+            )
+            if p_entry is None:
+                continue
+            pname, pgeom = p_entry
+            if pgeom is None or pgeom.is_empty:
+                continue
+            opp_m_entry = next(
+                ((k, v) for k, v in mask_layers.items() if k.upper() in opp_mask_keys),
+                None,
+            )
+            opp_mgeom = opp_m_entry[1] if opp_m_entry is not None else None
+            layer_hits = 0
+            opp_tented_cnt = 0
+            sample_coords: list[dict[str, float]] = []
+            for d in drills:
+                if not d.get("plated", True) or d.get("slot"):
+                    continue
+                dia = float(d["dia"])
+                if dia <= 0 or dia > max_vippo_via_dia_mm:
+                    continue
+                r_hole = dia * 0.5
+                pt = Point(float(d["x"]), float(d["y"]))
+                if outline_boundary is not None and pt.distance(outline_boundary) <= r_hole + 0.15:
+                    continue
+                hole_poly = pt.buffer(r_hole, quad_segs=16)
+                if pgeom.intersection(hole_poly).area <= 1e-4:
+                    continue
+                layer_hits += 1
+                if opp_mgeom is None or opp_mgeom.is_empty or opp_mgeom.intersection(hole_poly).area <= 1e-4:
+                    opp_tented_cnt += 1
+                if len(sample_coords) < 10:
+                    sample_coords.append({"x": round(float(d["x"]), 4), "y": round(float(d["y"]), 4), "dia": round(dia, 4)})
+            if layer_hits > 0:
+                via_in_paste_count += layer_hits
+                findings.append(
+                    {
+                        "code": "VIA_IN_PASTE_VIPPO_NOTICE",
+                        "severity": "info",
+                        "layer": pname,
+                        "count": layer_hits,
+                        "opposite_tented_count": opp_tented_cnt,
+                        "max_via_dia_mm": max_vippo_via_dia_mm,
+                        "sample_coords": sample_coords,
+                        "message": (
+                            f"{pname}: {layer_hits} plated via drill(s) (D<={max_vippo_via_dia_mm:.2f} mm) "
+                            f"overlap solder-paste openings ({opp_tented_cnt} opposite-side tented); "
+                            f"confirm resin-plug + copper-cap (VIPPO) on the fab order to prevent solder wicking."
+                        ),
+                    }
+                )
+
     err_count = sum(1 for f in findings if f["severity"] == "error")
     warn_count = sum(1 for f in findings if f["severity"] == "warning")
+    info_count = sum(1 for f in findings if f["severity"] == "info")
     return {
         "ok": err_count == 0,
         "copper_layers_checked": sorted(copper_layers.keys()),
@@ -558,8 +706,10 @@ def audit_gerber_geometry(
         "paste_layers_checked": sorted(paste_layers.keys()),
         "silk_layers_checked": sorted(silk_layers.keys()),
         "drill_count": len(drills),
+        "via_in_paste_count": via_in_paste_count,
         "error_count": err_count,
         "warning_count": warn_count,
+        "info_count": info_count,
         "findings": findings,
     }
 

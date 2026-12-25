@@ -1229,8 +1229,10 @@ def _cmd_gerber_audit(args: argparse.Namespace) -> int:
         "copper_layers_checked": report["copper_layers_checked"],
         "silk_layers_checked": report.get("silk_layers_checked", []),
         "drill_count": report["drill_count"],
+        "via_in_paste_count": report.get("via_in_paste_count", 0),
         "error_count": report["error_count"],
         "warning_count": report["warning_count"],
+        "info_count": report.get("info_count", 0),
         "findings_sample": report["findings"][:20],
     }
     if strip_rep is not None:

@@ -145,7 +145,7 @@ GND 走线和过孔由用户处理时，单独列为“待用户布线和打孔�
 1. PCB DRC 为 0（报告先确认查完，见上节）。改过焊盘网络的，存盘、关闭、重开后再跑，否则连通缓存旧，会误报。
 2. 未布通为 0。
 3. **叠层对称性、真实板厚与阻抗复核通过**（`pcbtwin stackup-audit --nominal-thickness ... --check-trace ...`，拦截扩删层遗留默认 `12.6 mil` 介质、非对称压合与阻抗失配，并同步核查所有克隆姊妹板，`LV-22` / `AP-51`）。
-4. **真实 RS-274X Gerber + DRL 极性合并审计通过**（`pcbtwin gerber-audit`，支持目录或 `.zip`，核查 2 oz 微缝、窄颈、钻孔壁厚、邮票半孔切向环宽、阻焊桥、禁膏焊盘与**丝印擦塞油盖油过孔钻孔投影 `SILK_ON_PLUGGED_VIA_HOLE`**；对 `DNP`/裸测试盘仍出膏的原生包可用 `--strip-paste-refs` 剥离锡膏开口并复验 `0.00000 mm²`）。
+4. **真实 RS-274X Gerber + DRL 极性合并审计通过**（`pcbtwin gerber-audit`，支持目录或 `.zip`，核查 2 oz 微缝、**全铜层含内层分割电源面的反焊盘夹窄细铜桥（`COPPER_NARROW_NECK` `ring_bridge`）**、钻孔壁厚、邮票半孔切向环宽、阻焊桥、禁膏焊盘、**丝印擦塞油盖油过孔钻孔投影 `SILK_ON_PLUGGED_VIA_HOLE`** 与**钢网开口内盘中孔 `VIA_IN_PASTE_VIPPO_NOTICE` 树脂塞孔加盖铜工艺确认**；对 `DNP`/裸测试盘仍出膏的原生包可用 `--strip-paste-refs` 剥离锡膏开口并复验 `0.00000 mm²`）。
 5. 原理图编译后 ERC 无 error；warning 逐条过，保留哪些由用户定。
 6. 原理图和 PCB 器件对照：两边多出的都为 0，工程目录下未挂入主工程文件的游离废弃图纸页已归档清退；三方物料、位号规范性（无纯数字/未编号 `?` 位号，`INVALID_DESIGNATOR_FORMAT = 0`）与单板导入 BOM 同步核验通过（`pcbtwin bom-audit`，`C-B2B-09`）。
 7. 逐脚网络对照：原理图每个引脚的网对 PCB 每个焊盘的网（并可输出 `pcbtwin sch-contract` 硬件-固件接口契约 JSON 供 BSP/单测对账）。允许的差异只有单脚网的命名（原理图自动起名、PCB 空网），其余都要查清。
