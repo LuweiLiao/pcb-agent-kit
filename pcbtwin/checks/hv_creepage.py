@@ -13,8 +13,14 @@ import math
 import re
 from typing import Any, Sequence
 
+from shapely import covers as _shp_covers
+from shapely import distance as _shp_distance
+from shapely import shortest_line as _shp_shortest_line
 from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry.polygon import orient
 from shapely.ops import nearest_points, unary_union
+from shapely.prepared import prep
+from shapely.strtree import STRtree
 
 from pcbtwin.checks._geom import (
     board_layers,
@@ -741,13 +747,254 @@ def _classify_slots(
     return eff, thin
 
 
+def _fill_tiny_holes(geom: Any, max_hole_area: float) -> Any:
+    """Fill tiny interior pinholes created when closing narrow bent outline slots."""
+    if geom is None or geom.is_empty:
+        return geom
+    polys: list[Any] = []
+    for part in getattr(geom, "geoms", [geom]):
+        if part.geom_type != "Polygon" or part.is_empty:
+            continue
+        kept = [r for r in part.interiors if Polygon(r).area > max_hole_area]
+        polys.append(Polygon(part.exterior, kept).buffer(0))
+    return unary_union(polys).buffer(0) if polys else geom
+
+
+def _max_inscribed_width_mm(poly: Any, upper_mm: float, iters: int = 18) -> float:
+    """Return approximate maximum inscribed circle diameter (mm) inside ``poly``."""
+    lo, hi = 0.0, max(0.0, float(upper_mm) * 0.5)
+    for _ in range(iters):
+        mid = 0.5 * (lo + hi)
+        if mid <= 1e-6 or not poly.buffer(-mid, quad_segs=12).is_empty:
+            lo = mid
+        else:
+            hi = mid
+    return 2.0 * lo
+
+
+def _extract_embedded_slot_record(
+    sp: Any,
+    closed_boundary: Any,
+    min_slot_width_mm: float,
+    *,
+    effective_for_creepage: bool,
+    width_upper_mm: float,
+) -> dict[str, Any]:
+    """Measure width, unfolded length, depth, and bbox for one embedded outline slot."""
+    max_w = _max_inscribed_width_mm(sp, width_upper_mm)
+    mouth_geom = sp.boundary.intersection(closed_boundary.buffer(1e-3))
+    mouth_parts = [g for g in getattr(mouth_geom, "geoms", [mouth_geom]) if getattr(g, "length", 0.0) > 0.05]
+    mouth_len = float(mouth_geom.length)
+    mouth_w = 0.0
+    if mouth_parts:
+        # Chord length between mouth endpoints matches true slot mouth width cleanly
+        m_widths = []
+        for g in mouth_parts:
+            if g.geom_type == "LineString" and len(g.coords) >= 2:
+                m_widths.append(math.dist(g.coords[0], g.coords[-1]))
+            else:
+                m_widths.append(float(g.length))
+        mouth_w = min(m_widths)
+    if 0.05 < mouth_w <= max_w + 0.02:
+        width_mm = mouth_w
+    else:
+        width_mm = max_w
+    max_depth = max(
+        (Point(x, y).distance(closed_boundary) for x, y in sp.exterior.coords),
+        default=0.0,
+    )
+    wall_len = max(0.0, float(sp.boundary.length) - mouth_len)
+    unfolded_len = max(max_depth, 0.5 * max(0.0, wall_len - width_mm))
+    rec: dict[str, Any] = {
+        "width_mm": round(width_mm, 4),
+        "max_width_mm": round(max_w, 4),
+        "length_mm": round(unfolded_len, 4),
+        "max_depth_mm": round(max_depth, 4),
+        "area_mm2": round(float(sp.area), 4),
+        "bbox": [round(float(v), 4) for v in sp.bounds],
+        "effective_for_creepage": effective_for_creepage,
+    }
+    if not effective_for_creepage:
+        rec["reason"] = (
+            f"embedded slot width {width_mm:.4f} mm < min_slot_width_mm {min_slot_width_mm:.4f} mm"
+        )
+    return rec
+
+
+def _detect_embedded_outline_slots(
+    board_poly: Any,
+    min_slot_width_mm: float = 1.0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[Any], Any]:
+    """Detect milled slots/notches carved directly into the board outline polygon.
+
+    Uses morphological closing at ``r = (min_slot_width_mm - 1e-3) / 2`` so any
+    carved groove narrower than ``min_slot_width_mm`` (straight, L-shaped, Z-shaped,
+    or angled) is identified and bridged ONLY in the returned ``iec_board_poly``,
+    preventing illegal creepage credit across sub-minimum slots without altering
+    wider ``>= min_slot_width_mm`` slots or unrelated concave corners.
+
+    Returns ``(all_embedded_slots, sub_min_slots, sub_min_polys, iec_board_poly)``.
+    """
+    if board_poly is None or board_poly.is_empty or min_slot_width_mm <= 1e-3:
+        return [], [], [], board_poly
+
+    r_sub = max(0.0, (float(min_slot_width_mm) - 1e-3) * 0.5)
+    if r_sub <= 1e-4:
+        return [], [], [], board_poly
+
+    # Use mitre join (join_style=2, mitre_limit=1.5) so flat slot mouths close flush
+    # with the board edge instead of leaving a circular dip inside the outline.
+    closed = (
+        board_poly.buffer(r_sub, quad_segs=16, join_style=2, mitre_limit=1.5)
+        .buffer(-r_sub, quad_segs=16, join_style=2, mitre_limit=1.5)
+        .buffer(0)
+    )
+    closed = _fill_tiny_holes(closed, 0.5 * (min_slot_width_mm ** 2))
+    closed_b = closed.boundary
+    diff = closed.difference(board_poly).buffer(0)
+
+    min_area = 0.25 * (min_slot_width_mm ** 2)
+    min_depth = 0.5 * float(min_slot_width_mm)
+
+    sub_min_polys: list[Any] = []
+    sub_min_records: list[dict[str, Any]] = []
+    all_records: list[dict[str, Any]] = []
+
+    for sp in getattr(diff, "geoms", [diff]):
+        if sp.geom_type != "Polygon" or sp.is_empty or sp.area < min_area:
+            continue
+        max_depth = max(
+            (Point(x, y).distance(closed_b) for x, y in sp.exterior.coords),
+            default=0.0,
+        )
+        if max_depth < min_depth:
+            continue
+        rec = _extract_embedded_slot_record(
+            sp,
+            closed_b,
+            min_slot_width_mm,
+            effective_for_creepage=False,
+            width_upper_mm=min_slot_width_mm * 1.5,
+        )
+        # Safety check: if a carved groove somehow exceeds min_slot_width_mm at
+        # both mouth and narrowest section, do not illegally bridge it.
+        if rec["width_mm"] >= min_slot_width_mm - 1e-4 and rec["max_width_mm"] >= min_slot_width_mm - 1e-4:
+            rec["effective_for_creepage"] = True
+            rec.pop("reason", None)
+            all_records.append(rec)
+            continue
+        sub_min_polys.append(sp)
+        sub_min_records.append(rec)
+        all_records.append(rec)
+
+    iec_board_poly = (
+        unary_union([board_poly, *sub_min_polys]).buffer(0)
+        if sub_min_polys
+        else board_poly
+    )
+
+    # Probe wider elongated carved slots (>= min_slot_width_mm) for reporting only.
+    r_eff = min(2.5, max(float(min_slot_width_mm) * 1.5, 1.5))
+    if r_eff > r_sub + 0.05:
+        closed_eff = (
+            iec_board_poly.buffer(r_eff, quad_segs=16, join_style=2, mitre_limit=1.5)
+            .buffer(-r_eff, quad_segs=16, join_style=2, mitre_limit=1.5)
+            .buffer(0)
+        )
+        closed_eff = _fill_tiny_holes(closed_eff, 0.5 * ((2.0 * r_eff) ** 2))
+        closed_eff_b = closed_eff.boundary
+        diff_eff = closed_eff.difference(iec_board_poly).buffer(0)
+        for sp in getattr(diff_eff, "geoms", [diff_eff]):
+            if sp.geom_type != "Polygon" or sp.is_empty or sp.area < max(0.5, min_slot_width_mm ** 2):
+                continue
+            max_depth = max(
+                (Point(x, y).distance(closed_eff_b) for x, y in sp.exterior.coords),
+                default=0.0,
+            )
+            if max_depth < max(1.0, 1.2 * min_slot_width_mm):
+                continue
+            rec = _extract_embedded_slot_record(
+                sp,
+                closed_eff_b,
+                min_slot_width_mm,
+                effective_for_creepage=True,
+                width_upper_mm=2.0 * r_eff * 1.5,
+            )
+            if rec["width_mm"] >= min_slot_width_mm - 1e-4 and rec["max_depth_mm"] >= max(1.0, 1.2 * rec["width_mm"]):
+                all_records.append(rec)
+
+    all_records.sort(key=lambda r: (r["bbox"][0], r["bbox"][1]))
+    sub_min_records.sort(key=lambda r: (r["bbox"][0], r["bbox"][1]))
+    return all_records, sub_min_records, sub_min_polys, iec_board_poly
+
+
+def _extract_reflex_vertices(
+    eff_slots: list[Polygon],
+    surface: Any,
+    obst: Any,
+) -> list[tuple[float, float]]:
+    """Collect turning-point candidate vertices (reflex outline + convex hole/slot corners)."""
+    verts: list[tuple[float, float]] = []
+    eps = 0.002
+
+    def _add_ring_reflex(ring_coords: Sequence[tuple[float, float]], *, check_surface: bool) -> None:
+        pts = [(float(x), float(y)) for x, y in list(ring_coords)[:-1]]
+        n = len(pts)
+        if n < 3:
+            return
+        for i in range(n):
+            px, py = pts[(i - 1) % n]
+            cx, cy = pts[i]
+            nx, ny = pts[(i + 1) % n]
+            # Material lies to the LEFT of CCW exterior / CW interior directed edges;
+            # negative cross product marks a reflex (taut-string turning) corner.
+            cross = (cx - px) * (ny - cy) - (cy - py) * (nx - cx)
+            if cross >= -1e-7:
+                continue
+            pt = Point(cx, cy)
+            if check_surface and surface is not None:
+                if not surface.contains(pt):
+                    continue
+            elif obst is not None and obst.contains(pt):
+                continue
+            verts.append((cx, cy))
+
+    for s in eff_slots:
+        expanded = s.buffer(eps, quad_segs=1, join_style=2)
+        for part in getattr(expanded, "geoms", [expanded]):
+            if part.geom_type != "Polygon" or part.is_empty:
+                continue
+            # Slot exterior is CW relative to surrounding copper material
+            po = orient(part, sign=-1.0)
+            _add_ring_reflex(po.exterior.coords, check_surface=(surface is not None))
+
+    if surface is not None and not surface.is_empty:
+        inset = surface.buffer(-eps, quad_segs=1, join_style=2)
+        for part in getattr(inset, "geoms", [inset]):
+            if part.geom_type != "Polygon" or part.is_empty:
+                continue
+            po = orient(part, sign=1.0)
+            _add_ring_reflex(po.exterior.coords, check_surface=True)
+            for ring in po.interiors:
+                _add_ring_reflex(ring.coords, check_surface=True)
+
+    uniq: list[tuple[float, float]] = []
+    for v in verts:
+        if all(math.hypot(v[0] - u[0], v[1] - u[1]) > 1e-3 for u in uniq):
+            uniq.append(v)
+    return uniq
+
+
 def _build_visibility_context(
     eff_slots: list[Polygon],
     outline: list[tuple[float, float]] | None,
+    *,
+    board_poly: Any = None,
 ) -> tuple[Any, Any, list[tuple[float, float]]]:
     """Return ``(obst_union, surface_tol, obstacle_vertices)`` for visibility routing."""
     obst = unary_union(eff_slots) if eff_slots else None
-    board_poly = Polygon(outline).buffer(0) if outline and len(outline) >= 3 else None
+    if board_poly is None and outline and len(outline) >= 3:
+        board_poly = Polygon(outline).buffer(0)
 
     surface = None
     surface_tol = None
@@ -755,41 +1002,265 @@ def _build_visibility_context(
         surface = board_poly.difference(obst) if obst is not None else board_poly
         surface_tol = surface.buffer(1e-3)
 
-    verts: list[tuple[float, float]] = []
-    eps = 0.002
-
-    def _add_ring_verts(geom: Any, *, check_surface: bool) -> None:
-        if geom is None or geom.is_empty:
-            return
-        for part in getattr(geom, "geoms", [geom]):
-            if part.geom_type != "Polygon":
-                continue
-            rings = [part.exterior] + list(part.interiors)
-            for ring in rings:
-                for x, y in list(ring.coords)[:-1]:
-                    pt = Point(x, y)
-                    if check_surface and surface is not None:
-                        if not surface.contains(pt):
-                            continue
-                    elif obst is not None and obst.contains(pt):
-                        continue
-                    verts.append((float(x), float(y)))
-
-    for s in eff_slots:
-        expanded = s.buffer(eps, quad_segs=1, join_style=2)
-        _add_ring_verts(expanded, check_surface=(surface is not None))
-
-    if surface is not None:
-        inset = surface.buffer(-eps, quad_segs=1, join_style=2)
-        _add_ring_verts(inset, check_surface=True)
-
-    # Deduplicate near-identical vertices
-    uniq: list[tuple[float, float]] = []
-    for v in verts:
-        if all(math.hypot(v[0] - u[0], v[1] - u[1]) > 1e-3 for u in uniq):
-            uniq.append(v)
-
+    uniq = _extract_reflex_vertices(eff_slots, surface, obst)
     return obst, surface_tol, uniq
+
+
+class _VisibilityGraph:
+    """Cached visibility graph + APSP matrix for fast exact surface creepage."""
+
+    def __init__(
+        self,
+        eff_slots: list[Polygon],
+        board_poly: Any = None,
+        outline: list[tuple[float, float]] | None = None,
+    ) -> None:
+        self.obst = unary_union(eff_slots) if eff_slots else None
+        if board_poly is None and outline and len(outline) >= 3:
+            board_poly = Polygon(outline).buffer(0)
+        self.board_poly = board_poly
+
+        self.surface = None
+        self.surface_tol = None
+        if board_poly is not None and not board_poly.is_empty:
+            self.surface = board_poly.difference(self.obst) if self.obst is not None else board_poly
+            self.surface_tol = self.surface.buffer(1e-3)
+
+        self.is_convex = False
+        if (
+            self.obst is None
+            and self.surface is not None
+            and self.surface.geom_type == "Polygon"
+            and not self.surface.interiors
+        ):
+            ch_area = float(self.surface.convex_hull.area)
+            if ch_area > 0.0 and float(self.surface.area) >= ch_area - 1e-6 * max(1.0, ch_area):
+                self.is_convex = True
+
+        self.obst_prep = prep(self.obst) if (self.obst is not None and not self.is_convex) else None
+        self.surface_tol_prep = (
+            prep(self.surface_tol) if (self.surface_tol is not None and not self.is_convex) else None
+        )
+
+        self.verts: list[tuple[float, float]] = (
+            [] if self.is_convex else _extract_reflex_vertices(eff_slots, self.surface, self.obst)
+        )
+        self._apsp_ready = False
+        self._adj: list[list[tuple[int, float]]] = []
+        self._dist_mat: list[list[float]] = []
+        self._next_mat: list[list[int]] = []
+        self._pt_vis_cache: dict[tuple[float, float], list[tuple[int, float]]] = {}
+        self._geom_vis_cache: dict[Any, list[tuple[int, float, tuple[float, float]]]] = {}
+        self._geom_dist_cache: dict[Any, tuple[list[float], list[tuple[int, tuple[float, float]] | None]]] = {}
+
+    def is_visible(self, p: tuple[float, float], q: tuple[float, float]) -> bool:
+        if self.is_convex or (self.obst is None and self.surface_tol is None):
+            return True
+        if math.hypot(p[0] - q[0], p[1] - q[1]) <= 1e-9:
+            return True
+        ln = LineString([p, q])
+        if self.obst_prep is not None and self.obst_prep.intersects(ln):
+            if ln.crosses(self.obst) or ln.within(self.obst):
+                return False
+            if ln.intersection(self.obst).length > 1e-5:
+                return False
+        if self.surface_tol_prep is not None and not self.surface_tol_prep.covers(ln):
+            return False
+        return True
+
+    def _ensure_apsp(self) -> None:
+        if self._apsp_ready:
+            return
+        verts = self.verts
+        nv = len(verts)
+        adj: list[list[tuple[int, float]]] = [[] for _ in range(nv)]
+        for i in range(nv):
+            pi = verts[i]
+            for j in range(i + 1, nv):
+                pj = verts[j]
+                if self.is_visible(pi, pj):
+                    d = math.dist(pi, pj)
+                    adj[i].append((j, d))
+                    adj[j].append((i, d))
+
+        inf = float("inf")
+        dist_mat: list[list[float]] = []
+        next_mat: list[list[int]] = []
+        for s in range(nv):
+            dist = [inf] * nv
+            nxt = [-1] * nv
+            dist[s] = 0.0
+            nxt[s] = s
+            pq: list[tuple[float, int]] = [(0.0, s)]
+            while pq:
+                d, u = heapq.heappop(pq)
+                if d > dist[u]:
+                    continue
+                for v, w in adj[u]:
+                    nd = d + w
+                    if nd < dist[v]:
+                        dist[v] = nd
+                        nxt[v] = v if u == s else nxt[u]
+                        heapq.heappush(pq, (nd, v))
+            dist_mat.append(dist)
+            next_mat.append(nxt)
+
+        self._adj = adj
+        self._dist_mat = dist_mat
+        self._next_mat = next_mat
+        self._apsp_ready = True
+
+    def _vis_from_point(self, p: tuple[float, float]) -> list[tuple[int, float]]:
+        key = (round(p[0], 6), round(p[1], 6))
+        cached = self._pt_vis_cache.get(key)
+        if cached is not None:
+            return cached
+        res: list[tuple[int, float]] = []
+        for idx, v in enumerate(self.verts):
+            if self.is_visible(p, v):
+                res.append((idx, math.dist(p, v)))
+        self._pt_vis_cache[key] = res
+        return res
+
+    def _vis_for_geom(
+        self,
+        key: Any,
+        geom: Any,
+        extra_pt: tuple[float, float],
+    ) -> list[tuple[int, float, tuple[float, float]]]:
+        if key is not None:
+            cached = self._geom_vis_cache.get(key)
+            if cached is not None:
+                return cached
+        best: dict[int, tuple[float, tuple[float, float]]] = {}
+        samples = [extra_pt] + _sample_boundary(geom, 24)
+        for pt in samples:
+            for v_idx, d in self._vis_from_point(pt):
+                prev = best.get(v_idx)
+                if prev is None or d < prev[0]:
+                    best[v_idx] = (d, pt)
+        out = [(v_idx, d, pt) for v_idx, (d, pt) in best.items()]
+        if key is not None:
+            self._geom_vis_cache[key] = out
+        return out
+
+    def _source_dists(
+        self,
+        key: Any,
+        geom: Any,
+        extra_pt: tuple[float, float],
+    ) -> tuple[list[float], list[tuple[int, tuple[float, float]] | None]]:
+        if key is not None:
+            cached = self._geom_dist_cache.get(key)
+            if cached is not None:
+                return cached
+        self._ensure_apsp()
+        nv = len(self.verts)
+        inf = float("inf")
+        dist_vec = [inf] * nv
+        src_vec: list[tuple[int, tuple[float, float]] | None] = [None] * nv
+        vis_h = self._vis_for_geom(key, geom, extra_pt)
+        dmat = self._dist_mat
+        for u, du, p_h in vis_h:
+            row = dmat[u]
+            for v in range(nv):
+                cand = du + row[v]
+                if cand < dist_vec[v]:
+                    dist_vec[v] = cand
+                    src_vec[v] = (u, p_h)
+        out = (dist_vec, src_vec)
+        if key is not None:
+            self._geom_dist_cache[key] = out
+        return out
+
+    def _reconstruct_path(
+        self,
+        p_h: tuple[float, float],
+        u: int,
+        v: int,
+        p_l: tuple[float, float],
+    ) -> list[tuple[float, float]]:
+        path = [p_h]
+        cur = u
+        path.append(self.verts[cur])
+        nxt_row = self._next_mat
+        steps = 0
+        limit = len(self.verts) + 2
+        while cur != v and steps < limit:
+            nxt = nxt_row[cur][v]
+            if nxt < 0 or nxt == cur:
+                break
+            cur = nxt
+            path.append(self.verts[cur])
+            steps += 1
+        path.append(p_l)
+        return path
+
+    def point_distance(self, pa: tuple[float, float], pb: tuple[float, float]) -> tuple[float, list[tuple[float, float]]]:
+        if math.dist(pa, pb) <= 1e-9:
+            return 0.0, [pa, pb]
+        if self.is_visible(pa, pb):
+            return math.dist(pa, pb), [pa, pb]
+        self._ensure_apsp()
+        vis_a = self._vis_from_point(pa)
+        vis_b = self._vis_from_point(pb)
+        best_d = float("inf")
+        best_pair: tuple[int, int] | None = None
+        dmat = self._dist_mat
+        for u, du in vis_a:
+            row = dmat[u]
+            for v, dv in vis_b:
+                cand = du + row[v] + dv
+                if cand < best_d:
+                    best_d = cand
+                    best_pair = (u, v)
+        if best_pair is None:
+            return float("inf"), []
+        return best_d, self._reconstruct_path(pa, best_pair[0], best_pair[1], pb)
+
+    def geom_distance(
+        self,
+        ga: Any,
+        gb: Any,
+        *,
+        key_a: Any = None,
+        key_b: Any = None,
+        known_clr: float | None = None,
+        need_path: bool = True,
+    ) -> tuple[float, list[tuple[float, float]]]:
+        if self.is_convex or (self.obst is None and self.surface_tol is None):
+            d = float(ga.distance(gb)) if known_clr is None else known_clr
+            if not need_path:
+                return d, []
+            pa, pb = nearest_points(ga, gb)
+            return d, [(float(pa.x), float(pa.y)), (float(pb.x), float(pb.y))]
+
+        pa, pb = nearest_points(ga, gb)
+        pt_a = (float(pa.x), float(pa.y))
+        pt_b = (float(pb.x), float(pb.y))
+        straight = math.dist(pt_a, pt_b)
+        if straight <= 1e-9:
+            return 0.0, [pt_a, pt_b]
+        if self.is_visible(pt_a, pt_b):
+            return straight, [pt_a, pt_b]
+
+        dist_vec, src_vec = self._source_dists(key_a, ga, pt_a)
+        vis_l = self._vis_for_geom(key_b, gb, pt_b)
+        best_d = float("inf")
+        best_v = -1
+        best_pl: tuple[float, float] = pt_b
+        for v, dv, p_l in vis_l:
+            cand = dist_vec[v] + dv
+            if cand < best_d:
+                best_d = cand
+                best_v = v
+                best_pl = p_l
+        if best_v < 0 or src_vec[best_v] is None:
+            return float("inf"), []
+        if not need_path:
+            return best_d, []
+        u, p_h = src_vec[best_v]
+        return best_d, self._reconstruct_path(p_h, u, best_v, best_pl)
 
 
 def _is_visible(
@@ -867,7 +1338,9 @@ def creepage_distance_mm(
 
     Routes strictly over board surface (staying outside effective slots whose
     narrowest width >= ``min_slot_width_mm`` and inside ``outline`` if provided)
-    using a visibility graph and Dijkstra's shortest path algorithm.
+    using a cached visibility graph and Dijkstra shortest paths. Narrow slots
+    carved directly into ``outline`` (< ``min_slot_width_mm``) are bridged so
+    they do not grant illegal creepage credit.
     """
     pa = (float(pt_a[0]), float(pt_a[1]))
     pb = (float(pt_b[0]), float(pt_b[1]))
@@ -875,12 +1348,16 @@ def creepage_distance_mm(
         return 0.0
 
     eff_slots, _thin = _classify_slots(slots or [], min_slot_width_mm=min_slot_width_mm)
-    obst, surface_tol, verts = _build_visibility_context(eff_slots, outline)
+    raw_board_poly = Polygon(outline).buffer(0) if outline and len(outline) >= 3 else None
+    if raw_board_poly is not None and not raw_board_poly.is_empty:
+        _all_emb, _sub_emb, _sub_polys, iec_board_poly = _detect_embedded_outline_slots(
+            raw_board_poly, min_slot_width_mm=min_slot_width_mm
+        )
+    else:
+        iec_board_poly = None
 
-    if _is_visible(pa, pb, obst, surface_tol):
-        return math.dist(pa, pb)
-
-    dist, _path = _dijkstra_vis([pa], [pb], verts, obst, surface_tol)
+    vg = _VisibilityGraph(eff_slots, board_poly=iec_board_poly)
+    dist, _path = vg.point_distance(pa, pb)
     return dist
 
 
@@ -999,12 +1476,24 @@ def check_hv_isolation(
     )
     eff_slots, thin_slots = _classify_slots(raw_slots, min_slot_width_mm=min_slot_w)
     outline = [(float(p[0]), float(p[1])) for p in board.get("outline", [])] or None
-    obst, surface_tol, vis_verts = _build_visibility_context(eff_slots, outline)
+    raw_board_poly = Polygon(outline).buffer(0) if outline and len(outline) >= 3 else None
+    if raw_board_poly is not None and not raw_board_poly.is_empty:
+        embedded_slots, sub_min_slots, _sub_polys, iec_board_poly = _detect_embedded_outline_slots(
+            raw_board_poly, min_slot_width_mm=min_slot_w
+        )
+    else:
+        embedded_slots, sub_min_slots, iec_board_poly = [], [], None
+
+    vg = _VisibilityGraph(eff_slots, board_poly=iec_board_poly)
+    raw_vg = _VisibilityGraph(eff_slots, board_poly=raw_board_poly) if sub_min_slots else None
+    has_cpg_barrier = bool(eff_slots) or (not vg.is_convex and vg.surface_tol is not None)
 
     violations: list[dict[str, Any]] = []
     min_creepage: float | None = None
+    min_raw_creepage: float | None = None
     min_clearance: float | None = None
     min_layout_clearance: float | None = None
+    min_cpg_pair: tuple[dict[str, Any], dict[str, Any], float] | None = None
 
     def _upd_clr(val: float, *, same_component: bool = False) -> None:
         nonlocal min_clearance, min_layout_clearance
@@ -1013,35 +1502,59 @@ def check_hv_isolation(
         if not same_component and (min_layout_clearance is None or val < min_layout_clearance):
             min_layout_clearance = val
 
-    def _upd_cpg(val: float) -> None:
-        nonlocal min_creepage
+    def _upd_cpg(val: float, ha: dict[str, Any] | None = None, hb: dict[str, Any] | None = None) -> None:
+        nonlocal min_creepage, min_cpg_pair
         if min_creepage is None or val < min_creepage:
             min_creepage = val
+            if ha is not None and hb is not None:
+                min_cpg_pair = (ha, hb, val)
 
-    # ---- 1. Outer layers: HV <-> LV (air clearance + slot-aware surface creepage) ----
+    # Precompute per-net IEC limits once
+    hv_net_limits: dict[str, tuple[float, float, float]] = {}
+    for hn, vv in hv_nets.items():
+        v_h = abs(float(vv))
+        v_iso = v_h if v_h > 0.0 else max_hv
+        lim = iec60664_limits_mm(
+            v_iso,
+            grade=grade,
+            pollution_degree=pollution_degree,
+            material_group=material_group,
+        )
+        hv_net_limits[hn] = (v_iso, lim["clearance_mm"], lim["creepage_mm"])
+
+    # ---- 1. Outer layers: HV <-> LV (STRtree-pruned air clearance + cached visibility creepage) ----
     for lay in sorted(outer_layers):
         h_lay = [o for o in hv_objs if lay in o["layers"]]
         l_lay = [o for o in lv_objs if lay in o["layers"]]
         if not h_lay or not l_lay:
             continue
 
-        for h in h_lay:
-            v_h = abs(float(hv_nets[h["net"]]))
-            # If a 0 V net is explicitly placed in hv_nets (e.g. isolated HV return),
-            # isolate it against LV at the HV domain's maximum working voltage.
-            v_iso = v_h if v_h > 0.0 else max_hv
-            lim = iec60664_limits_mm(
-                v_iso,
-                grade=grade,
-                pollution_degree=pollution_degree,
-                material_group=material_group,
-            )
-            req_clr = lim["clearance_mm"]
-            req_cpg = lim["creepage_mm"]
+        l_geoms = [o["g"] for o in l_lay]
+        l_tree = STRtree(l_geoms)
+        matched_any = False
 
-            for l_obj in l_lay:
+        for h in h_lay:
+            v_iso, req_clr, req_cpg = hv_net_limits[h["net"]]
+            search_d = max(req_clr, req_cpg + 2.0)
+            cand_idxs = l_tree.query(h["g"], predicate="dwithin", distance=search_d)
+            if len(cand_idxs) == 0:
+                continue
+            matched_any = True
+            cand_geoms = [l_geoms[int(idx)] for idx in cand_idxs]
+            dists = _shp_distance(h["g"], cand_geoms)
+            h_key = ("h", lay, id(h))
+
+            # Batch-test direct visibility in C for concave/slotted surfaces
+            cpg_vis_mask: list[bool] | None = None
+            cpg_lines: Any = None
+            if has_cpg_barrier and vg.obst is None and vg.surface_tol is not None:
+                cpg_lines = _shp_shortest_line(h["g"], cand_geoms)
+                cpg_vis_mask = _shp_covers(vg.surface_tol, cpg_lines).tolist()
+
+            for k, raw_idx in enumerate(cand_idxs):
+                l_obj = l_lay[int(raw_idx)]
+                clr_d = float(dists[k])
                 same_comp = _is_same_component_pair(h, l_obj)
-                clr_d = float(h["g"].distance(l_obj["g"]))
                 _upd_clr(clr_d, same_component=same_comp)
 
                 if clr_d < req_clr - 1e-6:
@@ -1060,18 +1573,25 @@ def check_hv_isolation(
                         }
                     )
 
-                if eff_slots and clr_d < req_cpg + 2.0:
-                    cpg_d, path = _creepage_between_geoms(
-                        h["g"], l_obj["g"], obst, surface_tol, vis_verts
-                    )
-                elif outline is not None and clr_d < req_cpg + 2.0:
-                    cpg_d, path = _creepage_between_geoms(
-                        h["g"], l_obj["g"], obst, surface_tol, vis_verts
-                    )
+                if has_cpg_barrier and clr_d < req_cpg + 2.0:
+                    if cpg_vis_mask is not None and cpg_vis_mask[k]:
+                        cpg_d = clr_d
+                        ln = cpg_lines[k]
+                        path = [(float(ln.coords[0][0]), float(ln.coords[0][1])), (float(ln.coords[-1][0]), float(ln.coords[-1][1]))] if cpg_d < req_cpg - 1e-6 else []
+                    else:
+                        l_key = ("l", lay, id(l_obj))
+                        cpg_d, path = vg.geom_distance(
+                            h["g"],
+                            l_obj["g"],
+                            key_a=h_key,
+                            key_b=l_key,
+                            known_clr=clr_d,
+                            need_path=True,
+                        )
                 else:
                     cpg_d, path = clr_d, []
 
-                _upd_cpg(cpg_d)
+                _upd_cpg(cpg_d, h, l_obj)
                 if cpg_d < req_cpg - 1e-6:
                     violations.append(
                         {
@@ -1089,29 +1609,70 @@ def check_hv_isolation(
                         }
                     )
 
+        # If no pair fell within search_d, still report exact global minimum clearance/creepage.
+        if not matched_any:
+            for h in h_lay:
+                nearest_idx = int(l_tree.nearest(h["g"]))
+                l_obj = l_lay[nearest_idx]
+                clr_d = float(h["g"].distance(l_obj["g"]))
+                same_comp = _is_same_component_pair(h, l_obj)
+                _upd_clr(clr_d, same_component=same_comp)
+                _upd_cpg(clr_d, h, l_obj)
+
+        # Ensure min_layout_clearance is populated even when only same-comp pairs were within search_d.
+        if min_layout_clearance is None:
+            for h in h_lay:
+                n_idx = int(l_tree.nearest(h["g"]))
+                l_obj = l_lay[n_idx]
+                if not _is_same_component_pair(h, l_obj):
+                    _upd_clr(float(h["g"].distance(l_obj["g"])), same_component=False)
+            if min_layout_clearance is None:
+                for h in h_lay:
+                    for l_obj in l_lay:
+                        if not _is_same_component_pair(h, l_obj):
+                            _upd_clr(float(h["g"].distance(l_obj["g"])), same_component=False)
+
     # ---- 2. Outer layers: HV <-> different-potential HV (IPC-2221B functional) ----
     for lay in sorted(outer_layers):
         h_lay = [o for o in hv_objs if lay in o["layers"]]
-        for i in range(len(h_lay)):
-            h1 = h_lay[i]
-            for j in range(i + 1, len(h_lay)):
+        if len(h_lay) < 2:
+            continue
+        h_geoms = [o["g"] for o in h_lay]
+        h_tree = STRtree(h_geoms)
+        max_v_lay = max(abs(float(hv_nets[o["net"]])) for o in h_lay)
+        min_v_lay = min(abs(float(hv_nets[o["net"]])) for o in h_lay)
+        max_req_lay = ipc2221_clearance_mm(max_v_lay - min_v_lay, internal=False, coated=False)
+        search_d = max_req_lay + 2.0
+
+        for i, h1 in enumerate(h_lay):
+            v1 = abs(float(hv_nets[h1["net"]]))
+            cand_idxs = h_tree.query(h1["g"], predicate="dwithin", distance=search_d)
+            cand_j = [int(idx) for idx in cand_idxs if int(idx) > i and h_lay[int(idx)]["net"] != h1["net"]]
+            if not cand_j:
+                continue
+            dists = _shp_distance(h1["g"], [h_geoms[j] for j in cand_j])
+            k1 = ("h", lay, id(h1))
+            for k, j in enumerate(cand_j):
                 h2 = h_lay[j]
-                if h1["net"] == h2["net"]:
-                    continue
-                dv = abs(float(hv_nets[h1["net"]]) - float(hv_nets[h2["net"]]))
+                dv = abs(v1 - abs(float(hv_nets[h2["net"]])))
                 if dv <= 0.0:
                     continue
                 same_comp = _is_same_component_pair(h1, h2)
                 req = ipc2221_clearance_mm(dv, internal=False, coated=False)
-                clr_d = float(h1["g"].distance(h2["g"]))
+                clr_d = float(dists[k])
                 _upd_clr(clr_d, same_component=same_comp)
-                if (eff_slots or outline is not None) and clr_d < req + 2.0:
-                    cpg_d, path = _creepage_between_geoms(
-                        h1["g"], h2["g"], obst, surface_tol, vis_verts
+                if has_cpg_barrier and clr_d < req + 2.0:
+                    cpg_d, path = vg.geom_distance(
+                        h1["g"],
+                        h2["g"],
+                        key_a=k1,
+                        key_b=("h", lay, id(h2)),
+                        known_clr=clr_d,
+                        need_path=True,
                     )
                 else:
                     cpg_d, path = clr_d, []
-                _upd_cpg(cpg_d)
+                _upd_cpg(cpg_d, h1, h2)
                 if cpg_d < req - 1e-6:
                     violations.append(
                         {
@@ -1134,58 +1695,95 @@ def check_hv_isolation(
         h_lay = [o for o in hv_objs if lay in o["layers"]]
         l_lay = [o for o in lv_objs if lay in o["layers"]]
 
-        for h in h_lay:
-            v_h = abs(float(hv_nets[h["net"]]))
-            v_iso = v_h if v_h > 0.0 else max_hv
-            req_int = ipc2221_clearance_mm(v_iso, internal=True)
-            for l_obj in l_lay:
-                same_comp = _is_same_component_pair(h, l_obj)
-                d = float(h["g"].distance(l_obj["g"]))
-                _upd_clr(d, same_component=same_comp)
-                if d < req_int - 1e-6:
-                    violations.append(
-                        {
-                            "kind": "INNER_CLEARANCE",
-                            "layer": lay,
-                            "net_a": h["net"],
-                            "net_b": l_obj["net"],
-                            "id_a": h["id"],
-                            "id_b": l_obj["id"],
-                            "voltage_v": v_iso,
-                            "measured_mm": round(d, 4),
-                            "required_mm": req_int,
-                            "same_component": same_comp,
-                        }
+        if h_lay and l_lay:
+            l_geoms = [o["g"] for o in l_lay]
+            l_tree = STRtree(l_geoms)
+            matched_inner = False
+            for h in h_lay:
+                v_iso = hv_net_limits[h["net"]][0]
+                req_int = ipc2221_clearance_mm(v_iso, internal=True)
+                cand_idxs = l_tree.query(h["g"], predicate="dwithin", distance=req_int + 1.0)
+                if len(cand_idxs) == 0:
+                    continue
+                matched_inner = True
+                dists = _shp_distance(h["g"], [l_geoms[int(idx)] for idx in cand_idxs])
+                for k, raw_idx in enumerate(cand_idxs):
+                    l_obj = l_lay[int(raw_idx)]
+                    same_comp = _is_same_component_pair(h, l_obj)
+                    d = float(dists[k])
+                    _upd_clr(d, same_component=same_comp)
+                    if d < req_int - 1e-6:
+                        violations.append(
+                            {
+                                "kind": "INNER_CLEARANCE",
+                                "layer": lay,
+                                "net_a": h["net"],
+                                "net_b": l_obj["net"],
+                                "id_a": h["id"],
+                                "id_b": l_obj["id"],
+                                "voltage_v": v_iso,
+                                "measured_mm": round(d, 4),
+                                "required_mm": req_int,
+                                "same_component": same_comp,
+                            }
+                        )
+            if not matched_inner:
+                for h in h_lay:
+                    l_obj = l_lay[int(l_tree.nearest(h["g"]))]
+                    _upd_clr(
+                        float(h["g"].distance(l_obj["g"])),
+                        same_component=_is_same_component_pair(h, l_obj),
                     )
 
-        for i in range(len(h_lay)):
-            h1 = h_lay[i]
-            for j in range(i + 1, len(h_lay)):
-                h2 = h_lay[j]
-                if h1["net"] == h2["net"]:
+        if len(h_lay) >= 2:
+            h_geoms = [o["g"] for o in h_lay]
+            h_tree = STRtree(h_geoms)
+            max_v_in = max(abs(float(hv_nets[o["net"]])) for o in h_lay)
+            min_v_in = min(abs(float(hv_nets[o["net"]])) for o in h_lay)
+            search_in = ipc2221_clearance_mm(max_v_in - min_v_in, internal=True) + 1.0
+            for i, h1 in enumerate(h_lay):
+                v1 = abs(float(hv_nets[h1["net"]]))
+                cand_idxs = h_tree.query(h1["g"], predicate="dwithin", distance=search_in)
+                cand_j = [int(idx) for idx in cand_idxs if int(idx) > i and h_lay[int(idx)]["net"] != h1["net"]]
+                if not cand_j:
                     continue
-                dv = abs(float(hv_nets[h1["net"]]) - float(hv_nets[h2["net"]]))
-                if dv <= 0.0:
-                    continue
-                same_comp = _is_same_component_pair(h1, h2)
-                req_int = ipc2221_clearance_mm(dv, internal=True)
-                d = float(h1["g"].distance(h2["g"]))
-                _upd_clr(d, same_component=same_comp)
-                if d < req_int - 1e-6:
-                    violations.append(
-                        {
-                            "kind": "INNER_HV_CLEARANCE",
-                            "layer": lay,
-                            "net_a": h1["net"],
-                            "net_b": h2["net"],
-                            "id_a": h1["id"],
-                            "id_b": h2["id"],
-                            "voltage_v": dv,
-                            "measured_mm": round(d, 4),
-                            "required_mm": req_int,
-                            "same_component": same_comp,
-                        }
-                    )
+                dists = _shp_distance(h1["g"], [h_geoms[j] for j in cand_j])
+                for k, j in enumerate(cand_j):
+                    h2 = h_lay[j]
+                    dv = abs(v1 - abs(float(hv_nets[h2["net"]])))
+                    if dv <= 0.0:
+                        continue
+                    same_comp = _is_same_component_pair(h1, h2)
+                    req_int = ipc2221_clearance_mm(dv, internal=True)
+                    d = float(dists[k])
+                    _upd_clr(d, same_component=same_comp)
+                    if d < req_int - 1e-6:
+                        violations.append(
+                            {
+                                "kind": "INNER_HV_CLEARANCE",
+                                "layer": lay,
+                                "net_a": h1["net"],
+                                "net_b": h2["net"],
+                                "id_a": h1["id"],
+                                "id_b": h2["id"],
+                                "voltage_v": dv,
+                                "measured_mm": round(d, 4),
+                                "required_mm": req_int,
+                                "same_component": same_comp,
+                            }
+                        )
+
+    if raw_vg is not None and min_cpg_pair is not None:
+        raw_d, _raw_path = raw_vg.geom_distance(
+            min_cpg_pair[0]["g"],
+            min_cpg_pair[1]["g"],
+            key_a=("raw", id(min_cpg_pair[0])),
+            key_b=("raw", id(min_cpg_pair[1])),
+            need_path=False,
+        )
+        min_raw_creepage = raw_d
+    else:
+        min_raw_creepage = min_creepage
 
     violations.sort(key=lambda v: (v["measured_mm"] - v["required_mm"], v["layer"], v["net_a"]))
     fixed_same_comp_cnt = sum(1 for v in violations if v.get("same_component"))
@@ -1201,17 +1799,40 @@ def check_hv_isolation(
         placements=placements,
     )
 
+    if sub_min_slots:
+        widths = sorted({s["width_mm"] for s in sub_min_slots})
+        arch_findings.append(
+            {
+                "code": "SUB_MIN_OUTLINE_SLOT",
+                "severity": "warning",
+                "detail": (
+                    f"{len(sub_min_slots)} embedded outline milled slot(s) narrower than "
+                    f"IEC 60664-1 PD{pollution_degree} min_slot_width_mm={min_slot_w:.2f} mm "
+                    f"(widths={widths} mm); bridged for bare-FR4 effective creepage calculation."
+                ),
+                "slots": sub_min_slots,
+            }
+        )
+
     return {
         "ok": len(violations) == 0,
         "grade": ref_lim["grade"],
         "pollution_degree": pollution_degree,
         "material_group": material_group,
+        "min_slot_width_mm": min_slot_w,
         "effective_slots": len(eff_slots),
-        "ignored_thin_slots": len(thin_slots),
+        "ignored_thin_slots": len(thin_slots) + len(sub_min_slots),
+        "embedded_outline_slots": embedded_slots,
+        "sub_min_width_slots": sub_min_slots,
         "min_creepage_mm": (
             None
             if min_creepage is None
             else (float("inf") if math.isinf(min_creepage) else round(min_creepage, 4))
+        ),
+        "raw_min_creepage_mm": (
+            None
+            if min_raw_creepage is None
+            else (float("inf") if math.isinf(min_raw_creepage) else round(min_raw_creepage, 4))
         ),
         "min_clearance_mm": (
             None if min_clearance is None else round(min_clearance, 4)

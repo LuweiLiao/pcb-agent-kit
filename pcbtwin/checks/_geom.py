@@ -20,13 +20,18 @@ POWER_OR_GND_NET_RE = re.compile(
     r"^(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
     r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
     r"(?:"
-    r"(?:[A-Z0-9]+[_-])*(?:GND|PGND|AGND|DGND|HGND|SGND|CGND|EARTH|CHASSIS|"
-    r"VCC|VDD|VDDA|VSS|VBAT|VIN|VOUT|VBUS|VM|VMOT|VPWR|VSYS|VCORE|VCAP|"
-    r"AVCC|AVDD|DVDD|DVSS|AVSS|PVDD|PVSS|PVCC|DVCC|VREF|VDDIO|VCCA|VCCD|"
+    r"(?:[A-Z0-9]+[_-])*(?:GND|PGND|AGND|DGND|HGND|HVGND|SGND|CGND|EARTH|CHASSIS|"
+    r"VSS|AVSS|DVSS|PVSS)"
+    r"(?:\d+V\d*|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+)*"
+    r"|(?:PE|FG)"
+    r"|(?:[A-Z0-9]+[_-])*SHIELD(?:[_-][A-Z0-9]+)*"
+    r"|(?!.*[_-]ADC(?:$|[_-]))(?:"
+    r"(?:[A-Z0-9]+[_-])*(?:VCC|VDD|VDDA|VBAT|VIN|VOUT|VBUS|VM|VMOT|VPWR|VSYS|VCORE|VCAP|"
+    r"AVCC|AVDD|DVDD|PVDD|PVCC|DVCC|VREF|VDDIO|VCCA|VCCD|"
     r"VANA|VDIG|VIO|VAUX|VDRV|VREG|VSUP|DCBUS|PWR|POWER)"
     r"(?:\d+V\d*|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+)*"
     r"|(?:[A-Z0-9]+[_-])*(?:[ADPM]?\d+V\d*|[+-]?\d+(?:\.\d+)?V\d*|V\d+P\d+)(?:[_-][A-Z0-9]+)*"
-    r")$",
+    r"))$",
     re.IGNORECASE,
 )
 
@@ -75,7 +80,26 @@ def apply_drop_ad(
         if not raw_idxs or key not in new_board:
             continue
         idx_set = {int(i) for i in raw_idxs}
-        new_board[key] = [row for i, row in enumerate(new_board[key]) if i not in idx_set]
+        if key == "tracks":
+            raw_spokes = board.get("thermal_spoke_indices")
+            spoke_set = (
+                {int(i) for i in raw_spokes}
+                if isinstance(raw_spokes, (list, tuple, set))
+                else set()
+            )
+            new_tracks = []
+            new_spokes: list[int] = []
+            for i, row in enumerate(new_board["tracks"]):
+                if i in idx_set:
+                    continue
+                if i in spoke_set:
+                    new_spokes.append(len(new_tracks))
+                new_tracks.append(row)
+            new_board["tracks"] = new_tracks
+            if spoke_set:
+                new_board["thermal_spoke_indices"] = new_spokes
+        else:
+            new_board[key] = [row for i, row in enumerate(new_board[key]) if i not in idx_set]
 
     new_rt = {k: v for k, v in rt.items() if k != "drop_ad"}
     if route is not rt and isinstance(route.get("route"), dict):
@@ -486,43 +510,54 @@ def iter_merged_primitives(
     arcs: list[dict[str, Any]] = []
     regions: list[dict[str, Any]] = []
 
+    raw_spoke_idxs = board.get("thermal_spoke_indices")
+    spoke_idx_set = (
+        {int(i) for i in raw_spoke_idxs}
+        if isinstance(raw_spoke_idxs, (list, tuple, set))
+        else set()
+    )
+
     # Baseline board.json copper (compact list format or dict format)
     for idx, t in enumerate(board.get("tracks", [])):
         if isinstance(t, dict):
             net = str(t.get("net") or "")
             if net in replace_nets:
                 continue
+            is_spoke = (str(t.get("kind") or "") == "thermal_spoke") or (idx in spoke_idx_set)
             pts = [(float(p[0]), float(p[1])) for p in t.get("pts") or []]
             if len(pts) < 2 and t.get("segs"):
                 _append_native_segments(t, str(t.get("id", f"bt{idx}")),
                                         str(t.get("net") or ""), tracks, arcs)
             if len(pts) >= 2:
-                tracks.append(
-                    {
-                        "id": str(t.get("id", f"bt{idx}")),
-                        "net": net,
-                        "layer": str(t["layer"]),
-                        "w": float(t["w"]),
-                        "pts": pts,
-                        "segs": t.get("segs"),
-                        "grp": str(t.get("grp", "")),
-                    }
-                )
+                rec = {
+                    "id": str(t.get("id", f"bt{idx}")),
+                    "net": net,
+                    "layer": str(t["layer"]),
+                    "w": float(t["w"]),
+                    "pts": pts,
+                    "segs": t.get("segs"),
+                    "grp": str(t.get("grp", "")),
+                }
+                if is_spoke:
+                    rec["kind"] = "thermal_spoke"
+                tracks.append(rec)
         elif len(t) >= 7:
             net = str(t[1] or "")
             if net in replace_nets:
                 continue
-            tracks.append(
-                {
-                    "id": f"bt{idx}",
-                    "net": net,
-                    "layer": str(t[0]),
-                    "w": float(t[6]),
-                    "pts": [(float(t[2]), float(t[3])), (float(t[4]), float(t[5]))],
-                    "segs": None,
-                    "grp": "",
-                }
-            )
+            is_spoke = (idx in spoke_idx_set) or (len(t) >= 8 and str(t[7]) == "thermal_spoke")
+            rec = {
+                "id": f"bt{idx}",
+                "net": net,
+                "layer": str(t[0]),
+                "w": float(t[6]),
+                "pts": [(float(t[2]), float(t[3])), (float(t[4]), float(t[5]))],
+                "segs": None,
+                "grp": "",
+            }
+            if is_spoke:
+                rec["kind"] = "thermal_spoke"
+            tracks.append(rec)
 
     for idx, a in enumerate(board.get("arcs", [])):
         if isinstance(a, dict):
@@ -631,34 +666,38 @@ def iter_merged_primitives(
     # Scenario route copper
     for idx, t in enumerate(rt.get("tracks", [])):
         if isinstance(t, dict):
+            is_spoke = str(t.get("kind") or "") == "thermal_spoke"
             pts = [(float(p[0]), float(p[1])) for p in t.get("pts") or []]
             if len(pts) < 2 and t.get("segs"):
                 _append_native_segments(t, str(t.get("id", f"t{idx}")),
                                         str(t.get("net") or ""), tracks, arcs)
             if len(pts) >= 2:
-                tracks.append(
-                    {
-                        "id": str(t.get("id", f"t{idx}")),
-                        "net": str(t.get("net") or ""),
-                        "layer": str(t["layer"]),
-                        "w": float(t["w"]),
-                        "pts": pts,
-                        "segs": t.get("segs"),
-                        "grp": str(t.get("grp", "")),
-                    }
-                )
-        elif len(t) >= 7:
-            tracks.append(
-                {
-                    "id": f"t{idx}",
-                    "net": str(t[1] or ""),
-                    "layer": str(t[0]),
-                    "w": float(t[6]),
-                    "pts": [(float(t[2]), float(t[3])), (float(t[4]), float(t[5]))],
-                    "segs": None,
-                    "grp": "",
+                rec = {
+                    "id": str(t.get("id", f"t{idx}")),
+                    "net": str(t.get("net") or ""),
+                    "layer": str(t["layer"]),
+                    "w": float(t["w"]),
+                    "pts": pts,
+                    "segs": t.get("segs"),
+                    "grp": str(t.get("grp", "")),
                 }
-            )
+                if is_spoke:
+                    rec["kind"] = "thermal_spoke"
+                tracks.append(rec)
+        elif len(t) >= 7:
+            is_spoke = len(t) >= 8 and str(t[7]) == "thermal_spoke"
+            rec = {
+                "id": f"t{idx}",
+                "net": str(t[1] or ""),
+                "layer": str(t[0]),
+                "w": float(t[6]),
+                "pts": [(float(t[2]), float(t[3])), (float(t[4]), float(t[5]))],
+                "segs": None,
+                "grp": "",
+            }
+            if is_spoke:
+                rec["kind"] = "thermal_spoke"
+            tracks.append(rec)
 
     for idx, a in enumerate(rt.get("arcs", [])):
         if isinstance(a, dict):

@@ -59,6 +59,10 @@ _NET_ROLE_P_RE = re.compile(
 _UNDERSCORE_P_RE = re.compile(r"^(.+)_P(\d*)$", re.IGNORECASE)
 _UNDERSCORE_POS_RE = re.compile(r"^(.+)_POS(\d*)$", re.IGNORECASE)
 _CAN_H_RE = re.compile(r"^(.*(?:CAN|RS485|485)[0-9_]*)H(\d*)$", re.IGNORECASE)
+_RS485_AB_RE = re.compile(
+    r"^(.*(?:^|[^A-Z0-9])(?:RS[-_]?485|485)[0-9_-]*)A(\d*)$",
+    re.IGNORECASE,
+)
 _CLK_AB_RE = re.compile(
     r"^(.*(?:^|[^A-Z0-9])(?:CLK|CK)(?:(?:_|-)?(?:O|OUT))?\d*(?:_|-)?\d*)A(\d*)$",
     re.IGNORECASE,
@@ -137,6 +141,10 @@ def _pair_candidates(net_name: str) -> list[str]:
     if m:
         pre, sfx = m.group(1), m.group(2)
         _add(f"{pre}L{sfx}")
+    m = _RS485_AB_RE.match(net_name)
+    if m:
+        pre, sfx = m.group(1), m.group(2)
+        _add(f"{pre}B{sfx}")
     m = _CLK_AB_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)

@@ -587,7 +587,12 @@ def _cmd_hv_check(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "ok": res["ok"],
+                "effective_slots": res.get("effective_slots", 0),
+                "ignored_thin_slots": res.get("ignored_thin_slots", 0),
+                "embedded_outline_slots": len(res.get("embedded_outline_slots", [])),
+                "sub_min_width_slots": len(res.get("sub_min_width_slots", [])),
                 "min_creepage_mm": res.get("min_creepage_mm"),
+                "raw_min_creepage_mm": res.get("raw_min_creepage_mm"),
                 "min_clearance_mm": res.get("min_clearance_mm"),
                 "min_layout_clearance_mm": res.get("min_layout_clearance_mm"),
                 "violations": len(res.get("violations", [])),

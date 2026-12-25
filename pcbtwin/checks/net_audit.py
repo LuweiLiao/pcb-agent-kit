@@ -224,6 +224,12 @@ _CONNECTOR_PKG_RE = re.compile(
     re.IGNORECASE,
 )
 _SHIELD_CONN_RE = re.compile(r"(?:USB|TYPE[-_]?C|CONN|SHIELD|JACK|SD[-_]?CARD|TF[-_]?CARD)", re.IGNORECASE)
+_DISCRETE_PASSIVE_PKG_RE = re.compile(
+    r"(?:^|[^A-Z0-9])(?:R|C|L|FB|D)?(?:01005|0201|0402|0603|0805|1206|1210)(?:$|[^A-Z0-9])"
+    r"|SOD[-_]?(?:123|323|523|80|882|923)",
+    re.IGNORECASE,
+)
+_DISCRETE_PASSIVE_REF_RE = re.compile(r"^(?:R|C|L|D|FB)\d", re.IGNORECASE)
 _EP_PIN_NAMES = {"0", "EP", "PAD", "TAB", "THERMAL", "GND_EP", "SLUG", "SHIELD"}
 _SHIELD_PIN_NAMES = {"0", "SH", "SHIELD", "MP", "MT", "MH"}
 
@@ -519,16 +525,19 @@ def scan_craft_defects(
         for t in net_tracks[net]:
             layer = t["layer"]
             tid = t["id"]
+            is_spoke = str(t.get("kind") or "") == "thermal_spoke"
             for a, b in _track_straight_segments(t):
                 a, b = sorted((a, b))
                 u, length = _vec(a, b)
-                if length <= 1e-3 + 1e-12:
+                if not is_spoke and length <= 1e-3 + 1e-12:
                     add_finding(net, layer, "DEGENERATE_SEG", "HIGH",
                                 ((a[0]+b[0])/2, (a[1]+b[1])/2), [tid],
                                 f"degenerate micro/zero-length segment {length:.6f}mm <= 0.0010mm")
                 edge = {"a": a, "b": b, "u": u, "len": length, "tid": tid,
-                        "w": t["w"], "ls": LineString([a, b])}
+                        "w": t["w"], "ls": LineString([a, b]), "is_spoke": is_spoke}
                 by_layer[layer].append(edge)
+                if is_spoke:
+                    continue
                 if 1e-3 + 1e-12 < length < 0.08 - 1e-10 and not _inside_smd_pad(net, layer, edge["ls"]):
                     add_finding(net, layer, "TINY_SEG", "MED",
                                 ((a[0]+b[0])/2, (a[1]+b[1])/2), [tid],
@@ -622,15 +631,20 @@ def scan_craft_defects(
         for layer in sorted(by_layer):
             edges = by_layer[layer]
             edges.sort(key=lambda e: (e["a"], e["b"], e["w"], e["tid"]))
-            for ids, piece in _overlapping_lines(edges):
-                mid = piece.interpolate(0.5, normalized=True)
-                add_finding(net, layer, "DUPLICATE_SEGMENT", "MEDIUM", (mid.x, mid.y), ids,
-                            f"repeated centerline {piece.length:.6f}mm")
-                findings[-1].update(start=list(piece.coords[0]), end=list(piece.coords[-1]),
-                                    overlap_mm=round(piece.length, 9))
-                overlap_mm += piece.length
+            craft_edges = [e for e in edges if not e.get("is_spoke")]
+            if craft_edges:
+                for ids, piece in _overlapping_lines(craft_edges):
+                    mid = piece.interpolate(0.5, normalized=True)
+                    add_finding(net, layer, "DUPLICATE_SEGMENT", "MEDIUM", (mid.x, mid.y), ids,
+                                f"repeated centerline {piece.length:.6f}mm")
+                    findings[-1].update(start=list(piece.coords[0]), end=list(piece.coords[-1]),
+                                        overlap_mm=round(piece.length, 9))
+                    overlap_mm += piece.length
             # Degenerate pieces must never become turn vectors.
             edges[:] = [e for e in edges if e["len"] > 1e-3 + 1e-12]
+            craft_edges = [e for e in edges if not e.get("is_spoke")]
+            if not craft_edges:
+                continue
             stops = [p["g"] for p in net_pads[net] if layer in p["layers"]]
             stops.extend(Point(v["x"], v["y"]) for v in net_vias[net] if layer in via_span(v, layers_all))
             for arc in net_arcs[net]:
@@ -645,7 +659,7 @@ def scan_craft_defects(
 
             # Exact copies are one physical edge. Keep all originals for the
             # overlap report, width checks, contacts and merged-copper checks.
-            unique = {(e["a"], e["b"]): e for e in edges}
+            unique = {(e["a"], e["b"]): e for e in craft_edges}
             for chain, closed in straight_chains(list(unique.values()), at_stop):
                 if len(chain) < 2:
                     continue
@@ -812,7 +826,8 @@ def scan_craft_defects(
 
         # ---- 2. Inter-segment junctions (ACUTE_JUNCTION + WIDTH_BULGE) ----
         for layer, slist in by_layer.items():
-            if not slist:
+            craft_slist = [s for s in slist if not s.get("is_spoke")]
+            if not craft_slist:
                 continue
             junc_pts: list[tuple[float, float]] = []
 
@@ -822,19 +837,19 @@ def scan_craft_defects(
                         return
                 junc_pts.append(xy)
 
-            for s in slist:
+            for s in craft_slist:
                 _add_jpt(s["a"])
                 _add_jpt(s["b"])
 
             # Spatial index for fast segment-segment crossings & interior T-touches
-            ls_list = [s["ls"] for s in slist]
+            ls_list = [s["ls"] for s in craft_slist]
             tree = STRtree(ls_list)
-            for i, s1 in enumerate(slist):
+            for i, s1 in enumerate(craft_slist):
                 for j_idx in tree.query(s1["ls"].buffer(0.01)):
                     j = int(j_idx)
                     if j <= i:
                         continue
-                    inter = _seg_intersection(s1["ls"], slist[j]["ls"])
+                    inter = _seg_intersection(s1["ls"], craft_slist[j]["ls"])
                     if inter is not None:
                         _add_jpt(inter)
 
@@ -844,7 +859,7 @@ def scan_craft_defects(
             for jp in junc_pts:
                 # Collect incident rays: (ux, uy, tid, is_interior, w)
                 dirs: list[tuple[float, float, str, bool, float]] = []
-                for s in slist:
+                for s in craft_slist:
                     da = math.hypot(s["a"][0] - jp[0], s["a"][1] - jp[1])
                     db = math.hypot(s["b"][0] - jp[0], s["b"][1] - jp[1])
                     u = s["u"]
@@ -1031,7 +1046,7 @@ def scan_craft_defects(
                 pad_touch_box = pad_g.buffer(0.015)
                 pad_contain_box = pad_g.buffer(0.02)
                 oblique_segs: list[dict[str, Any]] = []
-                for s in slist:
+                for s in craft_slist:
                     if not pad_touch_box.intersects(s["ls"]):
                         continue
                     if pad_contain_box.contains(s["ls"]):
@@ -1163,9 +1178,23 @@ def scan_craft_defects(
                 pad_a = max(float(p["g"].area), 1e-9)
                 comp_d = comps_meta.get(p["ref"]) or {}
                 pkg = str(comp_d.get("pkg") or comp_d.get("footprint") or "")
+                hr = max(float(v.get("h", 0.0)), 0.0) / 2.0
+                drill_in_pad = (hr > 1e-4) and p["g"].buffer(0.015).contains(
+                    vpt.buffer(hr, quad_segs=16)
+                )
                 in_pad_clean = p["g"].buffer(0.015).contains(vg)
+                pofv_exempt = _is_pofv_exempt_pad(p, pkg, allow_pofv, pofv_set)
+                is_discrete_small_passive = (parea < 2.5) and (
+                    bool(pkg and _DISCRETE_PASSIVE_PKG_RE.search(pkg))
+                    or bool(_DISCRETE_PASSIVE_REF_RE.match(str(p.get("ref") or "")))
+                )
+                is_large_power_pad = (
+                    (parea >= 2.5)
+                    or (pmin >= 2.0)
+                    or pofv_exempt
+                )
                 if in_pad_clean or dc <= 0.025:
-                    if _is_pofv_exempt_pad(p, pkg, allow_pofv, pofv_set):
+                    if pofv_exempt:
                         continue
                     add_finding(
                         net,
@@ -1182,12 +1211,35 @@ def scan_craft_defects(
                         ),
                     )
                     continue
-                # Restrict pour-submerged POWER_PAD_EDGE_VIA relaxation to genuine
-                # power/thermal/busbar pads so small chip passives (e.g. 0201/0402/0603)
-                # submerged in a same-net pour still flag HIGH:NIBBLING_VIA.
+                if drill_in_pad and ov_ratio >= 0.85:
+                    if pofv_exempt:
+                        continue
+                    if not is_large_power_pad:
+                        add_finding(
+                            net,
+                            pad_layer,
+                            "VIA_IN_PAD_NON_POFV",
+                            "HIGH",
+                            (vx, vy),
+                            [v["id"], p["id"]],
+                            (
+                                f"non-POFV drill-in-pad via on {p['id']} ({pkg or 'SMD'}, "
+                                f"{pw:.2f}x{ph:.2f}mm, dc={dc:.3f}mm, drill={v['h']:.2f}mm, "
+                                f"overlap={ov_ratio:.0%}); route short exit stub before dropping via "
+                                f"or pass --allow-pofv / --pofv-pads"
+                            ),
+                        )
+                        continue
+                # Restrict POWER_PAD_EDGE_VIA relaxation to genuine large power/thermal/EP
+                # pads (>= 2.5 mm^2, min>=2.0 mm, POFV-exempt EP/BGA/shield, or non-passive
+                # >= 2.0 mm^2 pour-submerged tabs) so standard discrete 2-pin SMD passives
+                # (0201/0402/0603/0805/SOD-123) never silently downgrade to INFO.
                 pad_regs = [rg for lay_r in p["layers"] for rg in reg_by_layer.get(lay_r, [])]
                 in_power_pour = False
-                is_pour_eligible_pad = pad_a >= 2.0 or (pmin >= 1.2 and pmax >= 1.2)
+                is_pour_eligible_pad = (
+                    (not is_discrete_small_passive)
+                    and (pad_a >= 2.0 or (pmin >= 1.2 and pmax >= 1.2))
+                )
                 if is_pour_eligible_pad and pad_regs:
                     in_power_pour = any(
                         rg["g"].area >= 2.0 * pad_a
@@ -1195,7 +1247,7 @@ def scan_craft_defects(
                         and rg["g"].buffer(0.01).contains(vpt)
                         for rg in pad_regs
                     )
-                is_power_thermal_pad = (pmin >= 1.0 and parea >= 1.2) or in_power_pour
+                is_power_thermal_pad = is_large_power_pad or in_power_pour
                 if is_power_thermal_pad:
                     add_finding(
                         net,
@@ -2120,10 +2172,19 @@ def _detect_pretzel_branches(
 
 
 _POWER_NET_RE = POWER_OR_GND_NET_RE
+_CHASSIS_GUARD_NET_RE = re.compile(
+    r"^(?:PE|FG|EARTH|CHASSIS|(?:[A-Z0-9]+[_-])*SHIELD(?:[_-][A-Z0-9]+)*)$",
+    re.IGNORECASE,
+)
 
 
 def _is_power_net_name(net: str) -> bool:
     return is_power_or_gnd_net(net)
+
+
+def _is_chassis_guard_net(net: str) -> bool:
+    s = str(net or "").strip()
+    return bool(s and _CHASSIS_GUARD_NET_RE.match(s) and is_power_or_gnd_net(s))
 
 
 def _extract_layer_carrier_branches(
@@ -2691,6 +2752,10 @@ def scan_detour_audit(
                 float(pz["length_mm"]),
                 net_pad_recs[net],
                 comp_pkgs,
+            ) or (
+                _is_chassis_guard_net(net)
+                and len(net_pads[net]) >= 2
+                and float(pz.get("chord_mm", 1.0)) <= 0.1
             ):
                 exempted_pretzels.append(pz)
                 conn_bridge_exempt = True
@@ -2730,6 +2795,13 @@ def scan_detour_audit(
             )
             if pbus_info is not None:
                 parallel_power_bus_info.append(pbus_info)
+            elif (
+                _is_chassis_guard_net(net)
+                and not u_turns
+                and not pretzels
+                and len(net_pads[net]) >= 2
+            ):
+                pass
             else:
                 typec_info = _classify_typec_ab_bridge(
                     net,

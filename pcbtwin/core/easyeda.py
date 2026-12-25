@@ -1511,6 +1511,7 @@ def build_from_records(
     # Decode POUR / POURED solid copper regions and thermal-relief spoke strokes
     pours_decoded = 0
     thermal_spokes_decoded = 0
+    thermal_spoke_indices: list[int] = []
     for hid, pb in poured_records:
         pour_id = ""
         try:
@@ -1549,6 +1550,7 @@ def build_from_records(
                             tx2, ty2 = _r4(x2 * scale_mm - ox), _r4(y2 * scale_mm - oy)
                             if math.hypot(tx2 - tx1, ty2 - ty1) <= 1e-5:
                                 continue
+                            thermal_spoke_indices.append(len(tracks))
                             tracks.append([lay_name, net, tx1, ty1, tx2, ty2, w_mm])
                             thermal_spokes_decoded += 1
                             found_any = True
@@ -1666,6 +1668,8 @@ def build_from_records(
         "compregions": [],
         "stats": stats,
     }
+    if thermal_spoke_indices:
+        board_out["thermal_spoke_indices"] = thermal_spoke_indices
     if parse_warnings:
         board_out["warnings"] = parse_warnings
     if keepouts:
