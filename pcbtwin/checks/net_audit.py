@@ -1154,7 +1154,9 @@ def scan_craft_defects(
                 pw = float(p.get("w", 0.0))
                 ph = float(p.get("h", 0.0))
                 pmin = min(pw, ph)
+                pmax = max(pw, ph)
                 parea = pw * ph
+                pad_a = max(float(p["g"].area), 1e-9)
                 comp_d = comps_meta.get(p["ref"]) or {}
                 pkg = str(comp_d.get("pkg") or comp_d.get("footprint") or "")
                 in_pad_clean = p["g"].buffer(0.015).contains(vg)
@@ -1176,10 +1178,13 @@ def scan_craft_defects(
                         ),
                     )
                     continue
+                # Restrict pour-submerged POWER_PAD_EDGE_VIA relaxation to genuine
+                # power/thermal/busbar pads so small chip passives (e.g. 0201/0402/0603)
+                # submerged in a same-net pour still flag HIGH:NIBBLING_VIA.
                 pad_regs = [rg for lay_r in p["layers"] for rg in reg_by_layer.get(lay_r, [])]
                 in_power_pour = False
-                if pmin >= 0.40 and pad_regs:
-                    pad_a = max(p["g"].area, 1e-9)
+                is_pour_eligible_pad = pad_a >= 2.0 or (pmin >= 1.2 and pmax >= 1.2)
+                if is_pour_eligible_pad and pad_regs:
                     in_power_pour = any(
                         rg["g"].area >= 2.0 * pad_a
                         and rg["g"].intersection(p["g"]).area >= 0.70 * pad_a

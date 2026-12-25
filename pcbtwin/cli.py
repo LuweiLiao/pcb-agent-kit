@@ -583,7 +583,11 @@ def _cmd_hv_check(args: argparse.Namespace) -> int:
                 "ok": res["ok"],
                 "min_creepage_mm": res.get("min_creepage_mm"),
                 "min_clearance_mm": res.get("min_clearance_mm"),
+                "min_layout_clearance_mm": res.get("min_layout_clearance_mm"),
                 "violations": len(res.get("violations", [])),
+                "layout_introduced_count": res.get("layout_introduced_count", 0),
+                "fixed_same_component_count": res.get("fixed_same_component_count", 0),
+                "architecture_warnings": len(res.get("architecture_findings", [])),
             },
             ensure_ascii=False,
         )

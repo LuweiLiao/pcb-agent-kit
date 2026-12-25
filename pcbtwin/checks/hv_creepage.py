@@ -10,12 +10,459 @@ from __future__ import annotations
 
 import heapq
 import math
+import re
 from typing import Any, Sequence
 
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import nearest_points, unary_union
 
-from pcbtwin.checks._geom import board_layers, collect_copper, unwrap_route
+from pcbtwin.checks._geom import (
+    board_layers,
+    collect_copper,
+    effective_pad_geoms,
+    is_power_or_gnd_net,
+    iter_merged_primitives,
+    region_polygon,
+    unwrap_route,
+)
+
+_GND_TOKEN_RE = re.compile(
+    r"^(?:[A-Z0-9]+[_-])*(?:GND|PGND|AGND|DGND|HGND|SGND|CGND|VSS|AVSS|DVSS|PVSS)(?:[_-]?[A-Z0-9]*)?$",
+    re.IGNORECASE,
+)
+_EPS0_F_PER_M = 8.854187817e-12
+_DEFAULT_FR4_DK = 4.2
+
+
+def _is_same_component_pair(obj_a: dict[str, Any], obj_b: dict[str, Any]) -> bool:
+    """Return True when both copper primitives are fixed pads of the same real component."""
+    if obj_a.get("kind") != "pad" or obj_b.get("kind") != "pad":
+        return False
+    ref_a = str(obj_a.get("ref") or "").strip()
+    ref_b = str(obj_b.get("ref") or "").strip()
+    return bool(ref_a and ref_a == ref_b and not ref_a.startswith("_FREE_"))
+
+
+def _is_gnd_net(net: str, hv_set: set[str]) -> bool:
+    if not net or net in hv_set:
+        return False
+    return is_power_or_gnd_net(net) and bool(_GND_TOKEN_RE.match(net))
+
+
+def _adjacent_dielectrics(
+    board: dict[str, Any],
+    layers: list[str],
+) -> list[dict[str, Any]]:
+    """Extract adjacent copper-layer dielectric spacing (mm) and Dk from ``board['stackup']``."""
+    stackup = board.get("stackup")
+    if not isinstance(stackup, dict) or len(layers) < 2:
+        return []
+    raw_layers = stackup.get("layers")
+    if not isinstance(raw_layers, list) or not raw_layers:
+        return []
+    cu_positions = [i for i, item in enumerate(raw_layers) if isinstance(item, dict) and str(item.get("kind") or "").lower() == "copper"]
+    if len(cu_positions) != len(layers):
+        return []
+
+    pairs: list[dict[str, Any]] = []
+    for k in range(len(layers) - 1):
+        i0, i1 = cu_positions[k], cu_positions[k + 1]
+        d_total = 0.0
+        dk_vals: list[float] = []
+        dk_assumed = False
+        for item in raw_layers[i0 + 1 : i1]:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("kind") or "").lower() != "dielectric":
+                continue
+            d_raw = item.get("dielectric_mm")
+            if d_raw is None:
+                d_raw = item.get("thickness_mm")
+            try:
+                d_val = float(d_raw or 0.0)
+            except (TypeError, ValueError):
+                d_val = 0.0
+            if d_val <= 0.0:
+                continue
+            d_total += d_val
+            try:
+                dk_raw = float(item.get("dk") or 0.0)
+            except (TypeError, ValueError):
+                dk_raw = 0.0
+            if dk_raw > 0.0:
+                dk_vals.append(dk_raw)
+            else:
+                dk_assumed = True
+        if d_total <= 0.0:
+            continue
+        if dk_vals:
+            dk_eff = sum(dk_vals) / len(dk_vals)
+        else:
+            dk_eff = _DEFAULT_FR4_DK
+            dk_assumed = True
+        pairs.append(
+            {
+                "pair": f"{layers[k]}-{layers[k + 1]}",
+                "layer_a": layers[k],
+                "layer_b": layers[k + 1],
+                "dielectric_mm": round(d_total, 4),
+                "dk": round(dk_eff, 3),
+                "dk_assumed": dk_assumed,
+            }
+        )
+    return pairs
+
+
+def _comp_projection_poly(
+    comp: dict[str, Any],
+    pad_geoms: list[dict[str, Any]],
+    *,
+    has_override: bool,
+) -> Polygon:
+    """Return component footprint projection polygon (preferring ``aoutline`` when unmoved)."""
+    if not has_override:
+        ao = comp.get("aoutline")
+        if isinstance(ao, (list, tuple)) and len(ao) >= 3:
+            if isinstance(ao[0], (list, tuple)) and len(ao[0]) >= 2:
+                try:
+                    poly = Polygon([(float(p[0]), float(p[1])) for p in ao]).buffer(0)
+                    if not poly.is_empty and poly.area > 1e-6:
+                        return poly
+                except Exception:
+                    pass
+    if pad_geoms:
+        try:
+            env = unary_union([p["g"] for p in pad_geoms]).envelope
+            if not env.is_empty and env.area > 1e-6:
+                return env
+        except Exception:
+            pass
+    return Polygon()
+
+
+def _audit_hv_architecture(
+    board: dict[str, Any],
+    rt: dict[str, Any],
+    *,
+    layers: list[str],
+    outer_layers: set[str],
+    hv_set: set[str],
+    outline: list[tuple[float, float]] | None,
+    placements: dict[str, Any] | None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Cross-layer HV flood ratio, LV IC-over-HV projection, and HV-GND plane coupling audit."""
+    _tracks, _vias, _arcs, regions = iter_merged_primitives(board, rt)
+
+    board_area_mm2 = 0.0
+    if outline and len(outline) >= 3:
+        try:
+            bpoly = Polygon(outline).buffer(0)
+            board_area_mm2 = float(bpoly.area)
+        except Exception:
+            board_area_mm2 = 0.0
+
+    hv_regs_by_lay: dict[str, list[Polygon]] = {lay: [] for lay in layers}
+    gnd_regs_by_lay: dict[str, list[Polygon]] = {lay: [] for lay in layers}
+    hv_net_regs_by_lay: dict[str, dict[str, list[Polygon]]] = {lay: {} for lay in layers}
+    for reg in regions:
+        lay = str(reg.get("layer") or "")
+        net = str(reg.get("net") or "")
+        if lay not in hv_regs_by_lay or not net:
+            continue
+        poly = region_polygon(reg)
+        if poly.is_empty or poly.area <= 1e-6:
+            continue
+        if net in hv_set:
+            hv_regs_by_lay[lay].append(poly)
+            hv_net_regs_by_lay[lay].setdefault(net, []).append(poly)
+        elif _is_gnd_net(net, hv_set):
+            gnd_regs_by_lay[lay].append(poly)
+
+    hv_union: dict[str, Any] = {
+        lay: unary_union(plist).buffer(0) if plist else Polygon()
+        for lay, plist in hv_regs_by_lay.items()
+    }
+    gnd_union: dict[str, Any] = {
+        lay: unary_union(plist).buffer(0) if plist else Polygon()
+        for lay, plist in gnd_regs_by_lay.items()
+    }
+
+    if board_area_mm2 <= 1e-6:
+        all_polys = [p for p in (*hv_union.values(), *gnd_union.values()) if not p.is_empty]
+        if all_polys:
+            board_area_mm2 = float(unary_union(all_polys).envelope.area)
+
+    layer_summary: dict[str, dict[str, Any]] = {}
+    outer_hv_flood_ratio: dict[str, float] = {}
+    outer_gnd_ratio: dict[str, float] = {}
+    for lay in layers:
+        hv_a = float(hv_union[lay].area) if not hv_union[lay].is_empty else 0.0
+        gnd_a = float(gnd_union[lay].area) if not gnd_union[lay].is_empty else 0.0
+        hv_r = (hv_a / board_area_mm2) if board_area_mm2 > 1e-6 else 0.0
+        gnd_r = (gnd_a / board_area_mm2) if board_area_mm2 > 1e-6 else 0.0
+        layer_summary[lay] = {
+            "hv_area_mm2": round(hv_a, 2),
+            "gnd_area_mm2": round(gnd_a, 2),
+            "hv_ratio": round(hv_r, 4),
+            "gnd_ratio": round(gnd_r, 4),
+        }
+        if lay in outer_layers:
+            outer_hv_flood_ratio[lay] = round(hv_r, 4)
+            outer_gnd_ratio[lay] = round(gnd_r, 4)
+
+    # LV IC / control component projections over HV planes on non-component layers
+    pads_by_ref: dict[str, list[dict[str, Any]]] = {}
+    for p in effective_pad_geoms(board, placements):
+        pads_by_ref.setdefault(str(p.get("ref") or ""), []).append(p)
+
+    comps = board.get("comps") or {}
+    pl_map = placements or {}
+    comp_side_counts: dict[str, int] = {}
+    lv_comp_over_hv: list[dict[str, Any]] = []
+    for ref, comp in sorted(comps.items()):
+        if not isinstance(comp, dict) or ref.startswith("_"):
+            continue
+        cpads = pads_by_ref.get(ref, [])
+        if not cpads:
+            continue
+        side = str(cpads[0].get("side") or comp.get("side") or "TOP").upper()
+        comp_side_counts[side] = comp_side_counts.get(side, 0) + 1
+        comp_nets = {str(p.get("net") or "") for p in cpads if p.get("net")}
+        has_hv_pin = bool(comp_nets & hv_set)
+        lv_sig_nets = {n for n in comp_nets if n not in hv_set and not _is_gnd_net(n, hv_set)}
+        is_pure_lv = not has_hv_pin and bool(lv_sig_nets) and (
+            len(cpads) >= 3 or ref.upper().startswith(("U", "IC", "X", "Y"))
+        )
+        is_mixed_ic = has_hv_pin and len(cpads) >= 4 and len(lv_sig_nets) >= 2
+        if not (is_pure_lv or is_mixed_ic):
+            continue
+        proj = _comp_projection_poly(comp, cpads, has_override=(ref in pl_map))
+        if proj.is_empty or proj.area <= 1e-6:
+            continue
+        proj_area = float(proj.area)
+        for lay in layers:
+            if lay == side or hv_union[lay].is_empty:
+                continue
+            ov_hv = float(hv_union[lay].intersection(proj).area)
+            ratio = ov_hv / proj_area
+            if ratio < 0.25:
+                continue
+            ov_gnd = float(gnd_union[lay].intersection(proj).area) if not gnd_union[lay].is_empty else 0.0
+            nets_hit = sorted(
+                net
+                for net, nlist in hv_net_regs_by_lay[lay].items()
+                if unary_union(nlist).buffer(0).intersection(proj).area >= 0.05 * proj_area
+            )
+            lv_comp_over_hv.append(
+                {
+                    "ref": ref,
+                    "layer": lay,
+                    "comp_side": side,
+                    "pure_lv": is_pure_lv,
+                    "overlap_ratio": round(ratio, 4),
+                    "overlap_area_mm2": round(ov_hv, 2),
+                    "bbox_area_mm2": round(proj_area, 2),
+                    "gnd_overlap_ratio": round(ov_gnd / proj_area, 4),
+                    "hv_nets": nets_hit,
+                }
+            )
+    lv_comp_over_hv.sort(key=lambda r: (not r["pure_lv"], -r["overlap_ratio"], r["ref"], r["layer"]))
+
+    # Per-HV-net planar unions (generic, zero hardcoded net names) for bus-level coupling breakdown
+    hv_net_union: dict[str, dict[str, Any]] = {}
+    for lay in layers:
+        for net, nlist in hv_net_regs_by_lay[lay].items():
+            hv_net_union.setdefault(net, {})[lay] = unary_union(nlist).buffer(0)
+
+    # Adjacent-layer HV <-> GND plane-pair dielectric coupling (from stackup)
+    adj_pairs = _adjacent_dielectrics(board, layers)
+    adj_coupling: list[dict[str, Any]] = []
+    total_cap_pf = 0.0
+    total_ov_mm2 = 0.0
+    per_net_acc: dict[str, dict[str, Any]] = {}
+    min_stackup_d_mm: float | None = None
+    for ap in adj_pairs:
+        la, lb = ap["layer_a"], ap["layer_b"]
+        d_mm = float(ap["dielectric_mm"])
+        dk = float(ap["dk"])
+        if min_stackup_d_mm is None or d_mm < min_stackup_d_mm:
+            min_stackup_d_mm = d_mm
+        ov_ab = (
+            float(hv_union[la].intersection(gnd_union[lb]).area)
+            if (not hv_union[la].is_empty and not gnd_union[lb].is_empty)
+            else 0.0
+        )
+        ov_ba = (
+            float(hv_union[lb].intersection(gnd_union[la]).area)
+            if (not hv_union[lb].is_empty and not gnd_union[la].is_empty)
+            else 0.0
+        )
+        ov_tot = ov_ab + ov_ba
+        cap_pf = (_EPS0_F_PER_M * dk * (ov_tot * 1e-6) / (d_mm * 1e-3)) * 1e12
+        total_cap_pf += cap_pf
+        total_ov_mm2 += ov_tot
+        adj_coupling.append(
+            {
+                "pair": ap["pair"],
+                "dielectric_mm": d_mm,
+                "dk": dk,
+                "dk_assumed": ap["dk_assumed"],
+                "overlap_hv_gnd_mm2": round(ov_tot, 2),
+                "capacitance_pf": round(cap_pf, 2),
+            }
+        )
+        for net, lmap in hv_net_union.items():
+            na_g = lmap.get(la)
+            nb_g = lmap.get(lb)
+            nov_ab = (
+                float(na_g.intersection(gnd_union[lb]).area)
+                if (na_g is not None and not na_g.is_empty and not gnd_union[lb].is_empty)
+                else 0.0
+            )
+            nov_ba = (
+                float(nb_g.intersection(gnd_union[la]).area)
+                if (nb_g is not None and not nb_g.is_empty and not gnd_union[la].is_empty)
+                else 0.0
+            )
+            nov = nov_ab + nov_ba
+            if nov > 0.0:
+                ncap = (_EPS0_F_PER_M * dk * (nov * 1e-6) / (d_mm * 1e-3)) * 1e12
+                rec = per_net_acc.setdefault(net, {"capacitance_pf": 0.0, "overlap_mm2": 0.0, "pairs": []})
+                rec["capacitance_pf"] += ncap
+                rec["overlap_mm2"] += nov
+                rec["pairs"].append((nov, ap["pair"], d_mm, ncap))
+
+    per_net_coupling: dict[str, dict[str, Any]] = {}
+    for net, rec in sorted(per_net_acc.items(), key=lambda kv: -kv[1]["overlap_mm2"]):
+        if rec["overlap_mm2"] < 1.0:
+            continue
+        best_ov = max(rec["pairs"], key=lambda t: t[0])
+        per_net_coupling[net] = {
+            "capacitance_pf": round(rec["capacitance_pf"], 2),
+            "overlap_mm2": round(rec["overlap_mm2"], 2),
+            "dominant_overlap_pair": best_ov[1],
+            "dominant_dielectric_mm": best_ov[2],
+            "dominant_pair_capacitance_pf": round(best_ov[3], 2),
+        }
+
+    active_pairs = [p for p in adj_coupling if p["overlap_hv_gnd_mm2"] >= 10.0]
+    tightest_pair = min(active_pairs, key=lambda p: p["dielectric_mm"]) if active_pairs else None
+    dominant_pair = max(active_pairs, key=lambda p: p["capacitance_pf"]) if active_pairs else None
+    dominant_overlap_pair = max(active_pairs, key=lambda p: p["overlap_hv_gnd_mm2"]) if active_pairs else None
+    cap_density = (total_cap_pf / total_ov_mm2) if total_ov_mm2 > 1e-6 else None
+
+    total_hv_area = sum(layer_summary[lay]["hv_area_mm2"] for lay in layers)
+    arch_findings: list[dict[str, Any]] = []
+    if len(layers) >= 4 and board_area_mm2 > 1e-6 and total_hv_area > 0.0:
+        for lay in sorted(outer_layers):
+            hv_r = outer_hv_flood_ratio.get(lay, 0.0)
+            gnd_r = outer_gnd_ratio.get(lay, 0.0)
+            # Flag heatsink/outer HV flood replacing GND shield (particularly single-sided boards)
+            if (hv_r >= 0.45 and gnd_r < 0.25) or (hv_r >= 0.50 and hv_r > gnd_r * 2.0):
+                arch_findings.append(
+                    {
+                        "code": "OUTER_HV_FLOOD",
+                        "severity": "warning",
+                        "layer": lay,
+                        "detail": (
+                            f"outer layer {lay} carries {hv_r:.1%} HV copper flood "
+                            f"with only {gnd_r:.1%} GND pour; keep heatsink/outer sides "
+                            f"GND-shielded and localize HV busbars under power stages"
+                        ),
+                        "metrics": {
+                            "outer_hv_flood_ratio": hv_r,
+                            "outer_gnd_ratio": gnd_r,
+                            "hv_area_mm2": layer_summary[lay]["hv_area_mm2"],
+                            "gnd_area_mm2": layer_summary[lay]["gnd_area_mm2"],
+                            "comp_count_on_layer": comp_side_counts.get(lay, 0),
+                        },
+                    }
+                )
+
+    pure_lv_heavy = [r for r in lv_comp_over_hv if r["pure_lv"] and r["overlap_ratio"] >= 0.50]
+    if pure_lv_heavy:
+        sample_refs = sorted({r["ref"] for r in pure_lv_heavy})[:10]
+        layers_hit = sorted({r["layer"] for r in pure_lv_heavy})
+        arch_findings.append(
+            {
+                "code": "LV_COMP_OVER_HV_PLANE",
+                "severity": "warning",
+                "layer": ",".join(layers_hit),
+                "detail": (
+                    f"{len({r['ref'] for r in pure_lv_heavy})} pure-LV IC/control component(s) "
+                    f"({', '.join(sample_refs)}) have >=50% bbox projection over HV copper planes "
+                    f"on {', '.join(layers_hit)}"
+                ),
+                "metrics": {
+                    "component_count": len({r["ref"] for r in pure_lv_heavy}),
+                    "layers": layers_hit,
+                    "components": sample_refs,
+                    "max_overlap_ratio": max(r["overlap_ratio"] for r in pure_lv_heavy),
+                },
+            }
+        )
+
+    if (
+        len(layers) >= 4
+        and adj_pairs
+        and total_hv_area >= 200.0
+        and min_stackup_d_mm is not None
+        and min_stackup_d_mm <= 0.15
+    ):
+        if dominant_overlap_pair is None or (
+            dominant_overlap_pair["dielectric_mm"] >= 0.30
+            and dominant_overlap_pair["dielectric_mm"] >= 2.5 * min_stackup_d_mm
+        ):
+            dom_d = dominant_overlap_pair["dielectric_mm"] if dominant_overlap_pair else None
+            dom_name = dominant_overlap_pair["pair"] if dominant_overlap_pair else None
+            dom_ov = dominant_overlap_pair["overlap_hv_gnd_mm2"] if dominant_overlap_pair else 0.0
+            dom_share = (dom_ov / total_ov_mm2) if total_ov_mm2 > 1e-6 else 0.0
+            arch_findings.append(
+                {
+                    "code": "HV_GND_WEAK_COUPLING",
+                    "severity": "warning",
+                    "layer": dom_name or "STACKUP",
+                    "detail": (
+                        f"primary HV-to-GND plane overlap ({dom_ov:.1f} mm^2, {dom_share:.0%} of total) "
+                        f"sits across thick {dom_d if dom_d is not None else 'N/A'} mm dielectric on "
+                        f"{dom_name or 'none'} vs thin {min_stackup_d_mm:.4f} mm prepreg available "
+                        f"(total={total_cap_pf:.1f} pF, density={cap_density:.3f} pF/mm^2)"
+                        if cap_density is not None
+                        else f"no adjacent HV-to-GND plane coupling found across stackup"
+                    ),
+                    "metrics": {
+                        "adjacent_hv_gnd_capacitance_pf": round(total_cap_pf, 2),
+                        "capacitance_density_pf_per_mm2": round(cap_density, 4) if cap_density is not None else None,
+                        "dominant_overlap_pair": dom_name,
+                        "dominant_overlap_mm2": round(dom_ov, 2),
+                        "dominant_overlap_share": round(dom_share, 4),
+                        "dominant_dielectric_mm": dom_d,
+                        "min_stackup_dielectric_mm": round(min_stackup_d_mm, 4),
+                    },
+                }
+            )
+
+    hv_arch = {
+        "board_area_mm2": round(board_area_mm2, 2),
+        "hv_nets_checked": sorted(hv_set),
+        "layer_summary": layer_summary,
+        "outer_hv_flood_ratio": outer_hv_flood_ratio,
+        "outer_gnd_ratio": outer_gnd_ratio,
+        "lv_comp_over_hv_plane": lv_comp_over_hv,
+        "adjacent_hv_gnd_pairs": adj_coupling,
+        "adjacent_hv_gnd_capacitance_pf": round(total_cap_pf, 2) if adj_pairs else None,
+        "capacitance_density_pf_per_mm2": round(cap_density, 4) if (adj_pairs and cap_density is not None) else None,
+        "per_net_hv_gnd_coupling": per_net_coupling,
+        "tightest_hv_gnd_pair": tightest_pair["pair"] if tightest_pair else None,
+        "tightest_hv_gnd_dielectric_mm": tightest_pair["dielectric_mm"] if tightest_pair else None,
+        "dominant_hv_gnd_pair": dominant_pair["pair"] if dominant_pair else None,
+        "dominant_hv_gnd_dielectric_mm": dominant_pair["dielectric_mm"] if dominant_pair else None,
+        "dominant_overlap_pair": dominant_overlap_pair["pair"] if dominant_overlap_pair else None,
+        "dominant_overlap_dielectric_mm": dominant_overlap_pair["dielectric_mm"] if dominant_overlap_pair else None,
+        "min_stackup_dielectric_mm": round(min_stackup_d_mm, 4) if min_stackup_d_mm is not None else None,
+        "findings": arch_findings,
+    }
+    return hv_arch, arch_findings
 
 # ---- IEC 60664-1 Table F.4: Creepage distances (mm) by working voltage (Vrms) ----
 # Pollution Degree 2: (Material Group I, Material Group II, Material Group IIIa/IIIb)
@@ -557,11 +1004,14 @@ def check_hv_isolation(
     violations: list[dict[str, Any]] = []
     min_creepage: float | None = None
     min_clearance: float | None = None
+    min_layout_clearance: float | None = None
 
-    def _upd_clr(val: float) -> None:
-        nonlocal min_clearance
+    def _upd_clr(val: float, *, same_component: bool = False) -> None:
+        nonlocal min_clearance, min_layout_clearance
         if min_clearance is None or val < min_clearance:
             min_clearance = val
+        if not same_component and (min_layout_clearance is None or val < min_layout_clearance):
+            min_layout_clearance = val
 
     def _upd_cpg(val: float) -> None:
         nonlocal min_creepage
@@ -590,8 +1040,9 @@ def check_hv_isolation(
             req_cpg = lim["creepage_mm"]
 
             for l_obj in l_lay:
+                same_comp = _is_same_component_pair(h, l_obj)
                 clr_d = float(h["g"].distance(l_obj["g"]))
-                _upd_clr(clr_d)
+                _upd_clr(clr_d, same_component=same_comp)
 
                 if clr_d < req_clr - 1e-6:
                     violations.append(
@@ -605,6 +1056,7 @@ def check_hv_isolation(
                             "voltage_v": v_iso,
                             "measured_mm": round(clr_d, 4),
                             "required_mm": req_clr,
+                            "same_component": same_comp,
                         }
                     )
 
@@ -632,6 +1084,7 @@ def check_hv_isolation(
                             "voltage_v": v_iso,
                             "measured_mm": round(cpg_d, 4),
                             "required_mm": req_cpg,
+                            "same_component": same_comp,
                             "path": [[round(p[0], 3), round(p[1], 3)] for p in path],
                         }
                     )
@@ -648,9 +1101,10 @@ def check_hv_isolation(
                 dv = abs(float(hv_nets[h1["net"]]) - float(hv_nets[h2["net"]]))
                 if dv <= 0.0:
                     continue
+                same_comp = _is_same_component_pair(h1, h2)
                 req = ipc2221_clearance_mm(dv, internal=False, coated=False)
                 clr_d = float(h1["g"].distance(h2["g"]))
-                _upd_clr(clr_d)
+                _upd_clr(clr_d, same_component=same_comp)
                 if (eff_slots or outline is not None) and clr_d < req + 2.0:
                     cpg_d, path = _creepage_between_geoms(
                         h1["g"], h2["g"], obst, surface_tol, vis_verts
@@ -670,6 +1124,7 @@ def check_hv_isolation(
                             "voltage_v": dv,
                             "measured_mm": round(cpg_d, 4),
                             "required_mm": req,
+                            "same_component": same_comp,
                             "path": [[round(p[0], 3), round(p[1], 3)] for p in path],
                         }
                     )
@@ -684,8 +1139,9 @@ def check_hv_isolation(
             v_iso = v_h if v_h > 0.0 else max_hv
             req_int = ipc2221_clearance_mm(v_iso, internal=True)
             for l_obj in l_lay:
+                same_comp = _is_same_component_pair(h, l_obj)
                 d = float(h["g"].distance(l_obj["g"]))
-                _upd_clr(d)
+                _upd_clr(d, same_component=same_comp)
                 if d < req_int - 1e-6:
                     violations.append(
                         {
@@ -698,6 +1154,7 @@ def check_hv_isolation(
                             "voltage_v": v_iso,
                             "measured_mm": round(d, 4),
                             "required_mm": req_int,
+                            "same_component": same_comp,
                         }
                     )
 
@@ -710,9 +1167,10 @@ def check_hv_isolation(
                 dv = abs(float(hv_nets[h1["net"]]) - float(hv_nets[h2["net"]]))
                 if dv <= 0.0:
                     continue
+                same_comp = _is_same_component_pair(h1, h2)
                 req_int = ipc2221_clearance_mm(dv, internal=True)
                 d = float(h1["g"].distance(h2["g"]))
-                _upd_clr(d)
+                _upd_clr(d, same_component=same_comp)
                 if d < req_int - 1e-6:
                     violations.append(
                         {
@@ -725,10 +1183,24 @@ def check_hv_isolation(
                             "voltage_v": dv,
                             "measured_mm": round(d, 4),
                             "required_mm": req_int,
+                            "same_component": same_comp,
                         }
                     )
 
     violations.sort(key=lambda v: (v["measured_mm"] - v["required_mm"], v["layer"], v["net_a"]))
+    fixed_same_comp_cnt = sum(1 for v in violations if v.get("same_component"))
+    layout_intro_cnt = len(violations) - fixed_same_comp_cnt
+
+    hv_arch, arch_findings = _audit_hv_architecture(
+        board,
+        rt,
+        layers=layers,
+        outer_layers=outer_layers,
+        hv_set=hv_set,
+        outline=outline,
+        placements=placements,
+    )
+
     return {
         "ok": len(violations) == 0,
         "grade": ref_lim["grade"],
@@ -744,5 +1216,12 @@ def check_hv_isolation(
         "min_clearance_mm": (
             None if min_clearance is None else round(min_clearance, 4)
         ),
+        "min_layout_clearance_mm": (
+            None if min_layout_clearance is None else round(min_layout_clearance, 4)
+        ),
+        "layout_introduced_count": layout_intro_cnt,
+        "fixed_same_component_count": fixed_same_comp_cnt,
         "violations": violations,
+        "hv_architecture": hv_arch,
+        "architecture_findings": arch_findings,
     }
