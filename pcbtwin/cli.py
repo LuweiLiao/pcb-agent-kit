@@ -321,17 +321,18 @@ def _cmd_taper(args: argparse.Namespace) -> int:
 def _cmd_audit(args: argparse.Namespace) -> int:
     from pcbtwin.checks import render_net_montage, scan_craft_defects
     from pcbtwin.checks._geom import apply_drop_ad
+    from pcbtwin.core.route_check import is_gnd_plane_net
 
     board = _load_json(args.board)
     scen = _load_json(args.scenario) if args.scenario else {}
     route, placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
     board, route = apply_drop_ad(board, route)
     if args.skip_nets is None:
-        skip: set[str] = set() if args.include_gnd else {"GND"}
+        skip: set[str] | None = set() if args.include_gnd else None
     else:
         skip = {s.strip() for s in args.skip_nets if s and s.strip()}
         if args.include_gnd:
-            skip = {n for n in skip if n.upper() != "GND"}
+            skip = {n for n in skip if not is_gnd_plane_net(n)}
     report = scan_craft_defects(
         board,
         route,
@@ -365,7 +366,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                 "defect_total": report.get("defect_total", report["total"]),
                 "info_total": report.get("info_total", 0),
                 "gnd_included": report.get("gnd_included", False),
-                "skip_nets": report.get("skip_nets", sorted(skip)),
+                "skip_nets": report.get("skip_nets", sorted(skip or ())),
                 "summary": report["summary"],
                 "duplicate_overlap_mm": report["duplicate_overlap_mm"],
                 "unrouted_pad_findings": report["unrouted_pad_findings"],
@@ -448,7 +449,9 @@ def _cmd_detour_audit(args: argparse.Namespace) -> int:
     )
     if args.output:
         _save_json(args.output, report)
-    gnd_vias_excluded = bool(report.get("gnd_vias_excluded", any(s.upper() == "GND" for s in (skip or {"GND"}))))
+    gnd_vias_excluded = bool(
+        report.get("gnd_vias_excluded", skip is None or any(s.upper() == "GND" for s in skip))
+    )
     out_det: dict[str, Any] = {
         "ok": report["ok"],
         "flagged_count": report["flagged_count"],
@@ -536,9 +539,12 @@ def _cmd_cutout_check(args: argparse.Namespace) -> int:
             {
                 "ok": report["ok"],
                 "cutouts_checked": report["cutouts_checked"],
+                "npth_holes_checked": report.get("npth_holes_checked", 0),
                 "severed_count": report["severed_count"],
                 "protrusion_count": report["protrusion_count"],
                 "clearance_count": report["clearance_count"],
+                "npth_severed_count": report.get("npth_severed_count", 0),
+                "npth_clearance_count": report.get("npth_clearance_count", 0),
                 "violation_count": report["violation_count"],
             },
             ensure_ascii=False,
@@ -1070,6 +1076,8 @@ def _cmd_stackup_audit(args: argparse.Namespace) -> int:
                 "nominal_thickness_mm": report["nominal_thickness_mm"],
                 "error_count": report["error_count"],
                 "warning_count": report["warning_count"],
+                "info_count": report.get("info_count", 0),
+                "reference_impedance_guidance": report.get("reference_impedance_guidance"),
                 "impedance_results": report["impedance_results"],
                 "findings": report["findings"][:20],
             },

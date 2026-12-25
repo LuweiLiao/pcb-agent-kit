@@ -140,6 +140,25 @@ def check_cutouts(
         try:
             hx = float(raw_h["x"])
             hy = float(raw_h["y"])
+            if (
+                str(raw_h.get("hole_shape") or "").lower() == "slot"
+                and raw_h.get("slot_length") is not None
+                and raw_h.get("slot_width") is not None
+            ):
+                slen = float(raw_h["slot_length"])
+                swid = float(raw_h["slot_width"])
+                srot = math.radians(float(raw_h.get("slot_rot") or 0.0))
+                if swid > 1e-6 and slen > 1e-6:
+                    half_seg = max(0.0, (slen - swid) / 2.0)
+                    if half_seg > 1e-6:
+                        dx, dy = half_seg * math.cos(srot), half_seg * math.sin(srot)
+                        npoly = LineString([(hx - dx, hy - dy), (hx + dx, hy + dy)]).buffer(
+                            swid / 2.0, quad_segs=16
+                        )
+                    else:
+                        npoly = Point(hx, hy).buffer(swid / 2.0, quad_segs=16)
+                    npth_polys.append((idx, str(raw_h.get("ref") or ""), npoly))
+                continue
             hr = float(raw_h["r"]) if raw_h.get("r") is not None else float(raw_h["dia"]) / 2.0
         except (KeyError, TypeError, ValueError):
             continue

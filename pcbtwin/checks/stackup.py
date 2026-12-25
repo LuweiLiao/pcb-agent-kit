@@ -502,27 +502,77 @@ def calc_diff_microstrip_zdiff(
     return round(2.0 * z0 * coupling, 2)
 
 
+def _cohn_stripline_cf(t_mm: float, b_mm: float) -> float:
+    """Single-edge normalized fringing capacitance for finite-thickness stripline (Cohn 1955)."""
+    r = min(max(t_mm, 0.0) / max(b_mm, 1e-9), 0.99)
+    if r <= 1e-9:
+        return (2.0 / math.pi) * math.log(2.0)
+    return (1.0 / math.pi) * (
+        (2.0 / (1.0 - r)) * math.log(1.0 / (1.0 - r) + 1.0)
+        - (1.0 / (1.0 - r) - 1.0) * math.log(1.0 / ((1.0 - r) ** 2) - 1.0)
+    )
+
+
+def _estimate_microstrip_width_for_z0(
+    target_ohm: float,
+    h_mm: float,
+    t_mm: float,
+    er: float,
+    *,
+    w_min: float = 0.02,
+    w_max: float = 2.0,
+) -> float | None:
+    """Bisect outer-layer microstrip trace width (mm) achieving ``target_ohm``."""
+    if h_mm <= 0 or er <= 1.0 or target_ohm <= 0:
+        return None
+    z_hi = calc_microstrip_z0(w_min, h_mm, t_mm, er)
+    z_lo = calc_microstrip_z0(w_max, h_mm, t_mm, er)
+    if target_ohm >= z_hi:
+        return round(w_min, 4)
+    if target_ohm <= z_lo:
+        return round(w_max, 4)
+    lo, hi = w_min, w_max
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if calc_microstrip_z0(mid, h_mm, t_mm, er) > target_ohm:
+            lo = mid
+        else:
+            hi = mid
+    return round(0.5 * (lo + hi), 4)
+
+
 def calc_stripline_z0(w_mm: float, h1_mm: float, h2_mm: float, t_mm: float = 0.018, er: float = 4.2) -> float:
-    """Asymmetric/symmetric stripline single-ended impedance (Ohms)."""
-    b = h1_mm + h2_mm + t_mm
-    if w_mm <= 0 or b <= t_mm or er <= 1.0:
+    """Asymmetric/symmetric stripline single-ended impedance (Ohms).
+
+    Uses harmonic effective reference spacing ``h_eff = 2*h1*h2/(h1+h2)``
+    (``b_eff = 2*h_eff + t``), IPC-2141 narrow-strip equation for ``w/(b_eff-t) < 0.35``,
+    and exact Cohn wide-strip finite-thickness fringing for ``w/(b_eff-t) >= 0.35``.
+    Reduces identically to symmetric Cohn/IPC-2141 stripline when ``h1 == h2``.
+    """
+    if w_mm <= 0 or h1_mm <= 0 or h2_mm <= 0 or t_mm < 0 or er <= 1.0:
         raise ValueError("Invalid stripline geometry")
-    h_eff = 2.0 * h1_mm * h2_mm / (h1_mm + h2_mm)
-    arg = (4.0 * b) / (math.pi * (0.8 * w_mm + t_mm))
-    z_sym = (60.0 / math.sqrt(er)) * math.log(max(1.05, arg))
-    # Mild asymmetry factor when trace is closer to one plane
-    asym = 1.0 - 0.12 * abs(h1_mm - h2_mm) / max(h1_mm + h2_mm, 1e-6)
-    _ = h_eff
-    return round(z_sym * asym, 2)
+    h_eff = (2.0 * h1_mm * h2_mm) / (h1_mm + h2_mm)
+    b_eff = 2.0 * h_eff + t_mm
+    if b_eff <= t_mm:
+        raise ValueError("Invalid stripline geometry")
+    u = w_mm / max(b_eff - t_mm, 1e-9)
+    if u >= 0.35:
+        cf = _cohn_stripline_cf(t_mm, b_eff)
+        z0 = (94.15 / math.sqrt(er)) / (u + cf)
+    else:
+        arg = (4.0 * b_eff) / (0.67 * math.pi * (0.8 * w_mm + t_mm))
+        z0 = (60.0 / math.sqrt(er)) * math.log(max(1.05, arg))
+    return round(z0, 2)
 
 
 def calc_diff_stripline_zdiff(
     w_mm: float, s_mm: float, h1_mm: float, h2_mm: float, t_mm: float = 0.018, er: float = 4.2
 ) -> float:
-    """Coupled stripline differential impedance (Ohms)."""
+    """Coupled asymmetric/symmetric stripline differential impedance (Ohms)."""
     z0 = calc_stripline_z0(w_mm, h1_mm, h2_mm, t_mm, er)
-    h_ref = min(h1_mm, h2_mm)
-    coupling = 1.0 - 0.347 * math.exp(-2.9 * (s_mm / max(h_ref, 1e-6)))
+    h_eff = (2.0 * h1_mm * h2_mm) / (h1_mm + h2_mm)
+    b_eff = 2.0 * h_eff + t_mm
+    coupling = 1.0 - 0.347 * math.exp(-2.9 * (s_mm / max(b_eff, 1e-6)))
     return round(2.0 * z0 * coupling, 2)
 
 
@@ -768,7 +818,7 @@ def audit_stackup(
                 continue
             h1, dk1 = up
             h2, dk2 = dn
-            dk = (h1 * dk1 + h2 * dk2) / (h1 + h2)
+            dk = (dk1 / h1 + dk2 / h2) / (1.0 / h1 + 1.0 / h2)
             if s_mm is not None and float(s_mm) > 0:
                 calc = calc_diff_stripline_zdiff(w_mm, float(s_mm), h1, h2, t_mm, dk)
                 mode = "diff_stripline"
@@ -804,6 +854,62 @@ def audit_stackup(
                 }
             )
 
+    # 5. Reference microstrip impedance guidance & ultra-thin stackup notice (non-fatal info)
+    ref_guidance: dict[str, Any] | None = None
+    cu_positions = [idx for idx, r in enumerate(layers) if r["copper_mm"] > 0]
+    if len(cu_positions) >= 2 and total_mm >= 0.20:
+        outer_candidates: list[tuple[str, float, float, float]] = []
+        top_adj = _adjacent_dielectric(layers, cu_positions[0], 1)
+        if top_adj is not None:
+            outer_candidates.append(
+                (str(layers[cu_positions[0]].get("name") or "TOP"), top_adj[0], layers[cu_positions[0]]["copper_mm"] or 0.035, top_adj[1])
+            )
+        bot_adj = _adjacent_dielectric(layers, cu_positions[-1], -1)
+        if bot_adj is not None:
+            outer_candidates.append(
+                (str(layers[cu_positions[-1]].get("name") or "BOT"), bot_adj[0], layers[cu_positions[-1]]["copper_mm"] or 0.035, bot_adj[1])
+            )
+        if outer_candidates:
+            ref_layer, h_out, t_out, dk_out = min(outer_candidates, key=lambda x: x[1])
+            std_widths = (0.10, 0.12, 0.127, 0.15, 0.20, 0.254)
+            z0_by_w = {
+                f"{w:g}mm": calc_microstrip_z0(w, h_out, t_out, dk_out)
+                for w in std_widths
+            }
+            w50 = _estimate_microstrip_width_for_z0(50.0, h_out, t_out, dk_out)
+            ref_guidance = {
+                "reference_layer": ref_layer,
+                "outer_prepreg_mm": round(h_out, 5),
+                "outer_copper_mm": round(t_out, 5),
+                "outer_dk": round(dk_out, 3),
+                "estimated_50ohm_width_mm": w50,
+                "z0_at_widths_ohm": z0_by_w,
+            }
+            is_ultra_thin = nominal_thickness_mm is None and total_mm < 1.2
+            is_thin_prepreg = h_out < 0.10
+            if is_ultra_thin or is_thin_prepreg:
+                reasons: list[str] = []
+                if is_ultra_thin:
+                    reasons.append(f"total thickness {total_mm:.3f} mm (< 1.20 mm)")
+                if is_thin_prepreg:
+                    reasons.append(f"outer prepreg {h_out:.4f} mm (< 0.10 mm)")
+                sample_str = ", ".join(f"{k}={v:.2f}Ω" for k, v in z0_by_w.items())
+                findings.append(
+                    {
+                        "code": "THIN_STACKUP_IMPEDANCE_NOTICE",
+                        "severity": "info",
+                        "total_thickness_mm": round(total_mm, 4),
+                        "outer_prepreg_mm": round(h_out, 5),
+                        "outer_dk": round(dk_out, 3),
+                        "estimated_50ohm_width_mm": w50,
+                        "z0_at_widths_ohm": z0_by_w,
+                        "message": (
+                            f"Thin stackup detected ({'; '.join(reasons)}): estimated 50Ω SE microstrip "
+                            f"width is ~{w50:.3f} mm ({ref_layer}, Dk={dk_out:.2f}); reference Z0: {sample_str}."
+                        ),
+                    }
+                )
+
     err_count = sum(1 for f in findings if f["severity"] == "error")
     return {
         "ok": err_count == 0,
@@ -814,6 +920,8 @@ def audit_stackup(
         "nominal_thickness_mm": nominal_thickness_mm,
         "error_count": err_count,
         "warning_count": sum(1 for f in findings if f["severity"] == "warning"),
+        "info_count": sum(1 for f in findings if f["severity"] == "info"),
+        "reference_impedance_guidance": ref_guidance,
         "impedance_results": imp_results,
         "findings": findings,
     }

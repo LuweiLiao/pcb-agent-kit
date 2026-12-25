@@ -256,7 +256,8 @@ def effective_pad_geoms(
         sx = -1.0 if mir else 1.0
 
         for idx, pad in enumerate(comp.get("pads", [])):
-            th = bool(pad.get("th", float(pad.get("hole", 0.0)) > 1e-6))
+            is_plated = pad.get("plated") is not False
+            th = is_plated and bool(pad.get("th", float(pad.get("hole", 0.0)) > 1e-6))
             hole = float(pad.get("hole", 0.0)) if th else 0.0
             if ov is None and "ax" in pad and "ay" in pad:
                 ax = float(pad["ax"])
@@ -303,6 +304,7 @@ def effective_pad_geoms(
                 "arot": arot,
                 "shape": shape,
                 "th": th,
+                "plated": is_plated,
                 "hole": hole,
                 "side": side,
             }

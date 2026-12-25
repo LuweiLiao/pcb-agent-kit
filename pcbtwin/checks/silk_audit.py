@@ -128,7 +128,14 @@ def _build_component_envelopes(
         comp_sides[sref] = c_side
 
         cpads = pads_by_ref.get(sref, [])
-        has_th = any(bool(p.get("th")) or ("TOP" in p.get("layers", []) and "BOT" in p.get("layers", [])) for p in cpads)
+        has_th = any(
+            p.get("plated") is not False
+            and (
+                bool(p.get("th"))
+                or ("TOP" in p.get("layers", []) and "BOT" in p.get("layers", []))
+            )
+            for p in cpads
+        )
         comp_has_th[sref] = has_th
 
         geoms: list[Any] = [p["g"] for p in cpads if p.get("g") is not None and not p["g"].is_empty]
@@ -203,6 +210,8 @@ def audit_silkscreen(
 
     outer_pads: dict[str, list[dict[str, Any]]] = {"TOP": [], "BOT": []}
     for p in pads:
+        if p.get("plated") is False:
+            continue
         p_layers = set(p.get("layers") or [])
         if p.get("th") or top_layer in p_layers or "TOP" in p_layers:
             outer_pads["TOP"].append(p)
@@ -214,14 +223,20 @@ def audit_silkscreen(
         plist = outer_pads[side_k]
         pad_trees[side_k] = (STRtree([p["g"] for p in plist]) if plist else None, plist)
 
+    # Scope SILK_AMBIGUOUS_OWNER envelopes to components mounted on side S (or whose own
+    # visible designator label sits on side S), preventing opposite-side TH bodies from
+    # stealing ownership of SMD labels while keeping TH pad overlap checks on both sides.
     envs_by_side: dict[str, list[tuple[str, Polygon]]] = {"TOP": [], "BOT": []}
+    comps_map = _board_comps(board)
     for ref, env in envelopes.items():
         c_side = comp_sides.get(ref, "TOP")
+        envs_by_side[c_side].append((ref, env))
         if comp_has_th.get(ref, False):
-            envs_by_side["TOP"].append((ref, env))
-            envs_by_side["BOT"].append((ref, env))
-        else:
-            envs_by_side[c_side].append((ref, env))
+            lbl = (comps_map.get(ref) or {}).get("designator_label")
+            if isinstance(lbl, dict) and bool(lbl.get("visible", True)):
+                l_s = _normalize_side(lbl.get("side") or lbl.get("layer_id"), default=c_side)
+                if l_s != c_side:
+                    envs_by_side[l_s].append((ref, env))
 
     findings: list[dict[str, Any]] = []
     visible_items: list[dict[str, Any]] = []

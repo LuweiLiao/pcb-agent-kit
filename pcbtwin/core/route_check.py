@@ -7,14 +7,46 @@ python -I tools/route_check.py <板目录>     打印汇总
 import json
 import math
 import os
+import re
 import sys
 import time
 
 POWER = ('+', 'VDD', 'VBUS', 'VCAP', 'VREF')      # 只用于把飞线长度分成信号/电源两项
 
+GND_PLANE_NET_RE = re.compile(
+    r"^(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
+    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
+    r"(?:[A-Z0-9]+[_-])*(?:GND[AD]?|PGND|AGND|DGND|HGND|HVGND|SGND|CGND|"
+    r"VSS[AD]?|AVSS|DVSS|PVSS|EARTH|CHASSIS)(?:[_-][A-Z0-9]+|\d+)*$",
+    re.IGNORECASE,
+)
+
+POWER_RAIL_NET_RE = re.compile(
+    r"^(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
+    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
+    r"(?:"
+    r"(?:[A-Z0-9]+[_-])*(?:VCC|VDD|VDDA|VBAT|VIN|VOUT|VBUS|VM|VMOT|VPWR|VSYS|"
+    r"VCORE|VCAP|AVCC|AVDD|DVDD|PVDD|PVCC|DVCC|VREF|VDDIO|VCCA|VCCD|VANA|VDIG|"
+    r"VIO|VAUX|VDRV|VREG|VSUP|DCBUS|PWR|POWER)"
+    r"(?:\d+V\d*|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+)*"
+    r"|(?:[A-Z0-9]+[_-])*(?:[ADPM]?\d+V\d*|[+-]?\d+(?:\.\d+)?V\d*|V\d+P\d+)(?:[_-][A-Z0-9]+)*"
+    r"|[ADPM]\d+\.\d+(?:[_-][A-Z0-9]+)*"
+    r"|[A-Z0-9][A-Z0-9_.-]*\+"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_gnd_plane_net(n):
+    s = str(n or '').strip()
+    return bool(s and GND_PLANE_NET_RE.match(s))
+
 
 def is_power(n):
-    return n == 'GND' or n.upper().startswith(POWER)
+    s = str(n or '').strip()
+    if not s:
+        return False
+    return is_gnd_plane_net(s) or s.upper().startswith(POWER) or bool(POWER_RAIL_NET_RE.match(s))
 
 
 def _seg_dist(p, a, b):
@@ -484,7 +516,7 @@ def check(board, design, placements=None, *, with_clearance=False, min_clearance
         state[n] = 'done' if groups == 1 else ('part' if groups < len(ps) else 'none')
         for a, b in rs:
             item = [n, [round(a[0], 4), round(a[1], 4)], [round(b[0], 4), round(b[1], 4)]]
-            (rats_gnd if n == 'GND' else rats).append(item)     # GND 单列：twin-core 的飞线本来就不画 GND
+            (rats_gnd if is_gnd_plane_net(n) else rats).append(item)     # GND 单列：twin-core 的飞线本来就不画 GND
             L = math.dist(a, b)
             if is_power(n):
                 pwr_mm += L

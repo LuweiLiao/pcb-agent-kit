@@ -42,6 +42,7 @@ from pcbtwin.checks._geom import (
     iter_merged_primitives,
     region_polygon,
 )
+from pcbtwin.core.route_check import GND_PLANE_NET_RE, is_gnd_plane_net
 
 # Color palette for arbitrary layer stacks (RGB)
 _LAYER_PALETTE: dict[str, tuple[int, int, int]] = {
@@ -217,12 +218,7 @@ _IC_PIN_COUNT_RE = re.compile(
     r"(?:QFN|DFN|SON|WSON|HVSON|PDFN|LGA|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)[-_]?(\d+)",
     re.IGNORECASE,
 )
-_GND_PLANE_NET_RE = re.compile(
-    r"^(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
-    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
-    r"(?:[A-Z0-9]+[_-])*(?:GND|PGND|AGND|DGND|HGND|SGND|CGND|EARTH|CHASSIS)(?:[_-][A-Z0-9]+|\d+)*$",
-    re.IGNORECASE,
-)
+_GND_PLANE_NET_RE = GND_PLANE_NET_RE
 _CONNECTOR_PKG_RE = re.compile(
     r"(?:TYPE[-_]?C|USB[-_]?C|USB|CONN|RECEPT|HEADER|JACK|FPC|FFC|B2B|BOARD[-_]?TO[-_]?BOARD|RJ45|HDMI|SD[-_]?CARD|TF[-_]?CARD)",
     re.IGNORECASE,
@@ -339,16 +335,24 @@ def scan_craft_defects(
     dict
         ``{"summary": {kind: count}, "findings": [...], "total": int}``.
     """
-    skip = (
-        {"GND"}
-        if skip_nets is None
-        else {str(s).strip() for s in skip_nets if str(s).strip()}
-    )
     pofv_set = set(pofv_pads or ())
     comps_meta = board.get("comps") or {}
     layers_all = board_layers(board)
     pads = effective_pad_geoms(board, placements)
     tracks, vias, _arcs, regions = iter_merged_primitives(board, route)
+    if skip_nets is None:
+        all_net_names = {
+            str(x.get("net") or "")
+            for seq in (tracks, vias, pads, regions)
+            for x in seq
+            if x.get("net")
+        } | {str(k) for k in (board.get("nets") or {})}
+        matched_gnds = {n for n in all_net_names if is_gnd_plane_net(n)}
+        skip = matched_gnds if matched_gnds else {"GND"}
+        gnd_included_flag = False
+    else:
+        skip = {str(s).strip() for s in skip_nets if str(s).strip()}
+        gnd_included_flag = not any(is_gnd_plane_net(n) for n in skip)
 
     net_tracks: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     net_vias: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
@@ -1321,9 +1325,9 @@ def scan_craft_defects(
                 # sitting inside a shared continuous board-wide plane (area >= 10 mm^2
                 # on GND nets, or shared across >= 2 layers on GND/power plane nets),
                 # while keeping Section 4a and single-layer non-GND power/signal checks active.
-                is_gnd_plane_net = bool(_GND_PLANE_NET_RE.match(net.strip()))
+                is_gnd_plane = is_gnd_plane_net(net)
                 in_shared_continuous_plane = (
-                    (is_gnd_plane_net and (shared_same_region_layers >= 2 or max_shared_region_area >= 10.0))
+                    (is_gnd_plane and (shared_same_region_layers >= 2 or max_shared_region_area >= 10.0))
                     or (is_power_or_gnd_net(net) and shared_same_region_layers >= 2)
                 )
                 if not partial_flagged and not power_array_tap and not in_shared_continuous_plane and len(cl) == 2:
@@ -1491,7 +1495,7 @@ def scan_craft_defects(
     return {
         "summary": summary,
         "skip_nets": sorted(skip),
-        "gnd_included": "GND" not in {n.upper() for n in skip},
+        "gnd_included": gnd_included_flag,
         "duplicate_overlap_mm": round(overlap_mm, 9),
         "via_contacts": via_contacts,
         "unrouted_pad_findings": pending_pad_contacts,
@@ -1729,11 +1733,6 @@ def render_net_montage(
         skip = set(skip_nets or set())
         target_nets = [n for n in nets if n and n not in skip]
     else:
-        skip = (
-        {"GND"}
-        if skip_nets is None
-        else {str(s).strip() for s in skip_nets if str(s).strip()}
-    )
         candidates = (
             {n for n, ps in net_pads.items() if len(ps) >= 2}
             | set(net_tracks.keys())
@@ -1741,6 +1740,11 @@ def render_net_montage(
             | set(net_vias.keys())
             | set(net_regions.keys())
         )
+        if skip_nets is None:
+            matched_gnds = {n for n in candidates if is_gnd_plane_net(n)}
+            skip = matched_gnds if matched_gnds else {"GND"}
+        else:
+            skip = {str(s).strip() for s in skip_nets if str(s).strip()}
         target_nets = sorted(n for n in candidates if n and n not in skip)
 
     if not target_nets:
@@ -2572,11 +2576,6 @@ def scan_detour_audit(
     Run after convergence and before ``padfix -> arcify -> finalize`` or cloud/EDA sync
     to identify nets that benefit from shortest-path shortening, channel straightening, and 1-neighbor swaps.
     """
-    skip = (
-        {"GND"}
-        if skip_nets is None
-        else {str(s).strip() for s in skip_nets if str(s).strip()}
-    )
     ordered_layers = board_layers(board)
     comps_meta = board.get("comps") or {}
     comp_pkgs = {
@@ -2585,6 +2584,19 @@ def scan_detour_audit(
     }
     pads = effective_pad_geoms(board, placements)
     tracks, vias, arcs, regions = iter_merged_primitives(board, route)
+    if skip_nets is None:
+        all_det_nets = {
+            str(x.get("net") or "")
+            for seq in (pads, tracks, arcs, vias, regions)
+            for x in seq
+            if x.get("net")
+        } | {str(k) for k in (board.get("nets") or {})}
+        matched_gnds = {n for n in all_det_nets if is_gnd_plane_net(n)}
+        skip = matched_gnds if matched_gnds else {"GND"}
+        gnd_vias_excluded_flag = True
+    else:
+        skip = {str(s).strip() for s in skip_nets if str(s).strip()}
+        gnd_vias_excluded_flag = any(is_gnd_plane_net(s) for s in skip)
 
     net_pads: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
     net_pad_recs: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
@@ -2800,7 +2812,7 @@ def scan_detour_audit(
         "total_length_mm": round(total_length, 3),
         "total_mst_mm": round(total_mst, 3),
         "total_vias": total_vias,
-        "gnd_vias_excluded": any(s.upper() == "GND" for s in skip),
+        "gnd_vias_excluded": gnd_vias_excluded_flag,
         "skip_nets": sorted(skip),
         "thresholds": {
             "min_ratio": float(min_ratio),

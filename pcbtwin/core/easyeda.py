@@ -333,8 +333,61 @@ def _extract_pad_dims(fb: dict) -> tuple[str, float, float, float, bool]:
     hw = float(hole.get("width", 0.0) or 0.0)
     hh = float(hole.get("height", 0.0) or 0.0)
     hole_mm = max(hw, hh) * MIL
-    is_th = hole_mm > 1e-6 or fb.get("layerId") == LAYER_MULTI
+    is_plated = fb.get("plated") is not False
+    is_th = is_plated and (hole_mm > 1e-6 or fb.get("layerId") == LAYER_MULTI)
     return shp, w_mm, h_mm, hole_mm, is_th
+
+
+def _append_npth_hole(
+    npth_holes: list[dict[str, Any]],
+    seen_npth: list[tuple[float, float, float, str, float, float]],
+    *,
+    ref: str,
+    x_mm: float,
+    y_mm: float,
+    hole_mm: float,
+    source: str,
+    slot_meta: dict[str, Any] | None = None,
+) -> bool:
+    """Append a round or slotted NPTH hole record with geometric deduplication."""
+    if slot_meta is not None:
+        h_shape = "slot"
+        s_len = float(slot_meta["slot_length"])
+        s_wid = float(slot_meta["slot_width"])
+        s_rot = float(slot_meta["slot_rot"]) % 180.0
+        r_mm = s_wid / 2.0
+    else:
+        h_shape = "round"
+        s_len = 0.0
+        s_wid = 0.0
+        s_rot = 0.0
+        r_mm = hole_mm / 2.0
+    if r_mm <= 1e-6:
+        return False
+    for ex, ey, er, eshp, eslen, esrot in seen_npth:
+        if math.hypot(x_mm - ex, y_mm - ey) > 1e-3 or eshp != h_shape:
+            continue
+        if abs(r_mm - er) > 1e-3:
+            continue
+        if h_shape == "slot":
+            ang_diff = abs(((s_rot - esrot) + 90.0) % 180.0 - 90.0)
+            if abs(s_len - eslen) > 1e-3 or ang_diff > 0.5:
+                continue
+        return False
+    seen_npth.append((x_mm, y_mm, r_mm, h_shape, s_len, s_rot))
+    rec: dict[str, Any] = {
+        "ref": ref,
+        "x": _r4(x_mm),
+        "y": _r4(y_mm),
+        "r": _r4(r_mm),
+        "dia": _r4(2.0 * r_mm),
+        "kind": "npth_hole",
+        "source": source,
+    }
+    if slot_meta is not None:
+        rec.update(slot_meta)
+    npth_holes.append(rec)
+    return True
 
 
 def _extract_slot_meta(fb: dict, arot_deg: float, mir: bool) -> dict[str, Any] | None:
@@ -973,7 +1026,7 @@ def build_from_records(
     # Build components and expand footprint pads using empirically verified TOP/BOT transforms
     comps: dict[str, dict] = {}
     npth_holes: list[dict[str, Any]] = []
-    seen_npth: list[tuple[float, float, float]] = []
+    seen_npth: list[tuple[float, float, float, str, float, float]] = []
     used_refs: set[str] = set()
     missing_fps = 0
     for idx, (cid, cb) in enumerate(raw_comps):
@@ -1127,6 +1180,21 @@ def build_from_records(
                 arot = ((ang - p_ang) if mir else (ang + p_ang)) % 360.0
 
                 shp, w_mm, h_mm, hole_mm, is_th = _extract_pad_dims(fb)
+                net = pad_nets.get((cid, pin), "") or str(fb.get("netName") or "")
+                is_plated = fb.get("plated") is not False
+                if not is_plated and hole_mm > 1e-6 and not net.strip():
+                    slot_meta = _extract_slot_meta(fb, arot, mir)
+                    _append_npth_hole(
+                        npth_holes,
+                        seen_npth,
+                        ref=ref,
+                        x_mm=ax,
+                        y_mm=ay,
+                        hole_mm=hole_mm,
+                        source="footprint_pad_npth",
+                        slot_meta=slot_meta,
+                    )
+                    continue
                 dp = fb.get("defaultPad") or {}
                 ptype = str(dp.get("padType", "RECT")).upper()
                 pad_poly_ring: list[list[float]] | None = None
@@ -1146,14 +1214,12 @@ def build_from_records(
                         pad_poly_ring = _clean_pad_poly_ring(pts_abs_mm)
 
                 plid = int(fb.get("layerId", LAYER_TOP))
-                if is_th or plid == LAYER_MULTI:
+                if is_th or (is_plated and plid == LAYER_MULTI):
                     p_layers = list(layers)
                 elif plid == LAYER_BOT:
                     p_layers = ["TOP" if mir else "BOT"]
                 else:
                     p_layers = ["BOT" if mir else "TOP"]
-
-                net = pad_nets.get((cid, pin), "") or str(fb.get("netName") or "")
 
                 # Canonical pcbtwin local coordinates (so route_check.effective_pads moves pads accurately)
                 dx, dy = ax - cx_mm, ay - cy_mm
@@ -1177,6 +1243,8 @@ def build_from_records(
                     "ly": _r4(ly0),
                     "lrot": _r4(lrot),
                 }
+                if not is_plated:
+                    pad_rec["plated"] = False
                 if is_th:
                     slot_meta = _extract_slot_meta(fb, arot, mir)
                     if slot_meta is not None:
@@ -1223,22 +1291,14 @@ def build_from_records(
                         hx_mm = cx_mm + lx_mm * ce - (sy * ly_mm) * se
                         hy_mm = cy_mm + lx_mm * se + (sy * ly_mm) * ce
                         r_mm = hr_mil * MIL
-                        if any(
-                            math.hypot(hx_mm - ex, hy_mm - ey) <= 1e-3 and abs(r_mm - er) <= 1e-3
-                            for ex, ey, er in seen_npth
-                        ):
-                            continue
-                        seen_npth.append((hx_mm, hy_mm, r_mm))
-                        npth_holes.append(
-                            {
-                                "ref": ref,
-                                "x": _r4(hx_mm),
-                                "y": _r4(hy_mm),
-                                "r": _r4(r_mm),
-                                "dia": _r4(2.0 * r_mm),
-                                "kind": "npth_hole",
-                                "source": "footprint_fill_multi",
-                            }
+                        _append_npth_hole(
+                            npth_holes,
+                            seen_npth,
+                            ref=ref,
+                            x_mm=hx_mm,
+                            y_mm=hy_mm,
+                            hole_mm=2.0 * r_mm,
+                            source="footprint_fill_multi",
                         )
 
         allp = silk_abs + pad_corners_abs
@@ -1261,8 +1321,27 @@ def build_from_records(
     free_pads = []
     for h, b in pcb_records:
         if h.get("type") == "PAD":
-            stray_pads += 1
             shp, w_mm, h_mm, hole_mm, is_th = _extract_pad_dims(b)
+            free_net = str(b.get("netName") or "")
+            is_plated = b.get("plated") is not False
+            free_ax = float(b.get("centerX", 0.0)) * MIL - ox
+            free_ay = float(b.get("centerY", 0.0)) * MIL - oy
+            free_arot = float(b.get("padAngle", 0.0)) % 360.0
+            if not is_plated and hole_mm > 1e-6 and not free_net.strip():
+                slot_meta = _extract_slot_meta(b, free_arot, False)
+                pin_lbl = str(b.get("num") or "").strip("\x00 ")
+                _append_npth_hole(
+                    npth_holes,
+                    seen_npth,
+                    ref=pin_lbl or str(h.get("id") or "npth"),
+                    x_mm=free_ax,
+                    y_mm=free_ay,
+                    hole_mm=hole_mm,
+                    source="board_pad_npth",
+                    slot_meta=slot_meta,
+                )
+                continue
+            stray_pads += 1
             dp = b.get("defaultPad") or {}
             ptype = str(dp.get("padType", "RECT")).upper()
             free_poly_ring: list[list[float]] | None = None
@@ -1275,16 +1354,20 @@ def build_from_records(
                         [(vx_mil * MIL - ox, vy_mil * MIL - oy) for vx_mil, vy_mil in raw_pts_mil]
                     )
             plid = int(b.get("layerId", LAYER_MULTI))
-            p_layers = list(layers) if (is_th or plid == LAYER_MULTI) else [cu_map.get(plid, "TOP")]
+            p_layers = (
+                list(layers)
+                if (is_th or (is_plated and plid == LAYER_MULTI))
+                else [cu_map.get(plid, "TOP")]
+            )
             free_rec: dict[str, Any] = {
                 "pin": str(b.get("num", str(stray_pads))),
-                "net": str(b.get("netName") or ""),
+                "net": free_net,
                 "layers": p_layers,
                 "th": is_th,
                 "hole": _r4(hole_mm) if is_th else 0.0,
-                "ax": _r4(float(b.get("centerX", 0.0)) * MIL - ox),
-                "ay": _r4(float(b.get("centerY", 0.0)) * MIL - oy),
-                "arot": _r4(float(b.get("padAngle", 0.0)) % 360.0),
+                "ax": _r4(free_ax),
+                "ay": _r4(free_ay),
+                "arot": _r4(free_arot),
                 "shape": shp,
                 "w": _r4(w_mm),
                 "h": _r4(h_mm),
@@ -1292,8 +1375,10 @@ def build_from_records(
                 "ly": 0.0,
                 "lrot": 0.0,
             }
+            if not is_plated:
+                free_rec["plated"] = False
             if is_th:
-                slot_meta = _extract_slot_meta(b, float(b.get("padAngle", 0.0)) % 360.0, False)
+                slot_meta = _extract_slot_meta(b, free_arot, False)
                 if slot_meta is not None:
                     free_rec.update(slot_meta)
             if free_poly_ring is not None:
@@ -1405,22 +1490,14 @@ def build_from_records(
                         hx_mm = hx_mil * MIL - ox
                         hy_mm = hy_mil * MIL - oy
                         r_mm = hr_mil * MIL
-                        if any(
-                            math.hypot(hx_mm - ex, hy_mm - ey) <= 1e-3 and abs(r_mm - er) <= 1e-3
-                            for ex, ey, er in seen_npth
-                        ):
-                            continue
-                        seen_npth.append((hx_mm, hy_mm, r_mm))
-                        npth_holes.append(
-                            {
-                                "ref": rec_id,
-                                "x": _r4(hx_mm),
-                                "y": _r4(hy_mm),
-                                "r": _r4(r_mm),
-                                "dia": _r4(2.0 * r_mm),
-                                "kind": "npth_hole",
-                                "source": "board_fill_multi",
-                            }
+                        _append_npth_hole(
+                            npth_holes,
+                            seen_npth,
+                            ref=rec_id,
+                            x_mm=hx_mm,
+                            y_mm=hy_mm,
+                            hole_mm=2.0 * r_mm,
+                            source="board_fill_multi",
                         )
                 continue
             if lid not in cu_map:
@@ -1657,6 +1734,8 @@ def build_from_live_snapshot(snap: dict, *, source: str = "easyeda-live") -> dic
         ox, oy = 0.0, 0.0
 
     comps: dict[str, dict] = {}
+    npth_holes: list[dict[str, Any]] = []
+    seen_npth: list[tuple[float, float, float, str, float, float]] = []
     for c in snap.get("components", []):
         ref = str(c.get("designator") or c.get("id") or "")
         mir = int(c.get("layer", LAYER_TOP)) == LAYER_BOT
@@ -1677,26 +1756,40 @@ def build_from_live_snapshot(snap: dict, *, source: str = "easyeda-live") -> dic
             ly0 = -dx * sv + dy * cv
             plid = int(p.get("layer", LAYER_TOP))
             hole_mm = float(p.get("hole", 0.0)) * MIL
-            is_th = hole_mm > 1e-6 or plid == LAYER_MULTI
+            is_plated = p.get("plated") is not False
+            p_net = str(p.get("net", ""))
+            if not is_plated and hole_mm > 1e-6 and not p_net.strip():
+                _append_npth_hole(
+                    npth_holes,
+                    seen_npth,
+                    ref=ref,
+                    x_mm=ax,
+                    y_mm=ay,
+                    hole_mm=hole_mm,
+                    source="snapshot_pad_npth",
+                )
+                continue
+            is_th = is_plated and (hole_mm > 1e-6 or plid == LAYER_MULTI)
             p_layers = list(layers) if is_th else [cu_map.get(plid, "BOT" if mir else "TOP")]
-            pads.append(
-                {
-                    "pin": str(p.get("pin", "")),
-                    "net": str(p.get("net", "")),
-                    "layers": p_layers,
-                    "th": is_th,
-                    "hole": _r4(hole_mm) if is_th else 0.0,
-                    "ax": _r4(ax),
-                    "ay": _r4(ay),
-                    "arot": _r4(arot),
-                    "shape": str(p.get("shape", "rect")),
-                    "w": _r4(float(p.get("w", 0.0)) * MIL),
-                    "h": _r4(float(p.get("h", 0.0)) * MIL),
-                    "lx": _r4(sx_twin * lx0),
-                    "ly": _r4(ly0),
-                    "lrot": _r4(((ang - arot) if mir else (arot - ang)) % 360.0),
-                }
-            )
+            pad_item: dict[str, Any] = {
+                "pin": str(p.get("pin", "")),
+                "net": p_net,
+                "layers": p_layers,
+                "th": is_th,
+                "hole": _r4(hole_mm) if is_th else 0.0,
+                "ax": _r4(ax),
+                "ay": _r4(ay),
+                "arot": _r4(arot),
+                "shape": str(p.get("shape", "rect")),
+                "w": _r4(float(p.get("w", 0.0)) * MIL),
+                "h": _r4(float(p.get("h", 0.0)) * MIL),
+                "lx": _r4(sx_twin * lx0),
+                "ly": _r4(ly0),
+                "lrot": _r4(((ang - arot) if mir else (arot - ang)) % 360.0),
+            }
+            if not is_plated:
+                pad_item["plated"] = False
+            pads.append(pad_item)
         comps[ref] = {
             "pkg": str(c.get("footprint", "")),
             "comment": str(c.get("comment", "")),
@@ -1771,7 +1864,7 @@ def build_from_live_snapshot(snap: dict, *, source: str = "easyeda-live") -> dic
             if p["net"]:
                 nets.setdefault(p["net"], []).append([ref, p["pin"], i])
 
-    return {
+    snap_out: dict[str, Any] = {
         "source": source,
         "eda": "easyeda-pro",
         "units": "mm",
@@ -1793,10 +1886,14 @@ def build_from_live_snapshot(snap: dict, *, source: str = "easyeda-live") -> dic
             "arcs_by_layer": dict(collections.Counter(a[0] for a in arcs)),
             "regions_by_layer": dict(collections.Counter(g[0] for g in regions)),
             "cutouts": len(cutouts_abs),
+            "npth_holes": len(npth_holes),
             "stray_pads": 0,
             "missing_footprints": 0,
         },
     }
+    if npth_holes:
+        snap_out["npth_holes"] = npth_holes
+    return snap_out
 
 
 def build(src: str | Path, *, footprints_dir: str | Path | None = None, pcb_index: int = 0) -> dict:
