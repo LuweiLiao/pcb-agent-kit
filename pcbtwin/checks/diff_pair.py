@@ -2,7 +2,8 @@
 
 Supports manual ``P:N`` specifications and automatic naming-based detection
 (``D+/D-``, ``*_DP/*_DM``, ``*_D+/*_D-``, ``*_DP/*_DN`` with optional channel
-indices, ``*_P/*_N``, ``CANH/CANL``, ``TX+/TX-``, ``RX+/RX-``, ``HDMI_*``).
+indices, ``*_P/*_N``, ``CANH/CANL``, ``TX+/TX-``, ``RX+/RX-``, ``HDMI_*``,
+and clock-stemmed ``CLKOA/CLKOB``, ``CLKA/CLKB``, ``CKA/CKB``, ``CLK_OUT_A/B``).
 
 For each pair it computes:
 1. Exact physical end-to-end copper path length along the routed graph (including
@@ -48,6 +49,7 @@ _DQS_P_RE = re.compile(r"^(.*DQS\d*)P(\d*)$", re.IGNORECASE)
 _FPGA_L_P_RE = re.compile(r"^((?:[A-Z0-9]+[_-])+L\d+)P(\d*)$", re.IGNORECASE)
 _IO_L_P_RE = re.compile(r"^(IO_L\d+)P(_[A-Z0-9_]+)?$", re.IGNORECASE)
 _SERDES_ROLE_P_RE = re.compile(r"^(.*(?:^|[_-])(?:TX|RX)\d*)P(\d*)$", re.IGNORECASE)
+_SERDES_PORT_LETTER_P_RE = re.compile(r"^(.*(?:^|[_-])(?:TX|RX)\d*)P([A-D])$", re.IGNORECASE)
 _ROLE_P_RE = re.compile(r"^(.*(?:RX|TX|CK|CLK|IN|OUT|AUX|LANE|SDAT|DATA|DAT|D|CH)\d*)P(\d*)$", re.IGNORECASE)
 _TR_P_RE = re.compile(r"^(.*[_-])([TR])P(\d*)$", re.IGNORECASE)
 _NET_ROLE_P_RE = re.compile(
@@ -57,6 +59,10 @@ _NET_ROLE_P_RE = re.compile(
 _UNDERSCORE_P_RE = re.compile(r"^(.+)_P(\d*)$", re.IGNORECASE)
 _UNDERSCORE_POS_RE = re.compile(r"^(.+)_POS(\d*)$", re.IGNORECASE)
 _CAN_H_RE = re.compile(r"^(.*(?:CAN|RS485|485)[0-9_]*)H(\d*)$", re.IGNORECASE)
+_CLK_AB_RE = re.compile(
+    r"^(.*(?:^|[^A-Z0-9])(?:CLK|CK)(?:(?:_|-)?(?:O|OUT))?\d*(?:_|-)?\d*)A(\d*)$",
+    re.IGNORECASE,
+)
 _TYPEC_PKG_RE = re.compile(r"TYPE.?C|USB.?C", re.IGNORECASE)
 
 
@@ -104,6 +110,9 @@ def _pair_candidates(net_name: str) -> list[str]:
     m = _SERDES_ROLE_P_RE.match(net_name)
     if m:
         _add(f"{m.group(1)}N{m.group(2)}")
+    m = _SERDES_PORT_LETTER_P_RE.match(net_name)
+    if m:
+        _add(f"{m.group(1)}N{m.group(2)}")
     m = _ROLE_P_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
@@ -128,6 +137,10 @@ def _pair_candidates(net_name: str) -> list[str]:
     if m:
         pre, sfx = m.group(1), m.group(2)
         _add(f"{pre}L{sfx}")
+    m = _CLK_AB_RE.match(net_name)
+    if m:
+        pre, sfx = m.group(1), m.group(2)
+        _add(f"{pre}B{sfx}")
     return cands
 
 
@@ -814,8 +827,13 @@ def _sample_coupling_gaps(
                             (sx, sy, sx, sy, r_mask, r_mask, 0.0, "circle")
                         )
 
-    def _in_breakout_mask(lay: str, x: float, y: float) -> bool:
-        for x0, y0, x1, y1, r_pos, r_neg, r_along, mode in breakout_masks.get(lay, ()):
+    def _in_masks(
+        masks: dict[str, list[tuple[float, float, float, float, float, float, float, str]]],
+        lay: str,
+        x: float,
+        y: float,
+    ) -> bool:
+        for x0, y0, x1, y1, r_pos, r_neg, r_along, mode in masks.get(lay, ()):
             if mode == "corridor":
                 dx, dy = x1 - x0, y1 - y0
                 seg_len = math.hypot(dx, dy)
@@ -840,6 +858,7 @@ def _sample_coupling_gaps(
         src_list: list[dict[str, Any]],
         dst_list: list[dict[str, Any]],
         lay: str,
+        masks: dict[str, list[tuple[float, float, float, float, float, float, float, str]]],
     ) -> None:
         nonlocal max_gap_info, min_gap_info
         if not src_list or not dst_list:
@@ -851,7 +870,7 @@ def _sample_coupling_gaps(
             n_steps = max(2, int(math.ceil(rec["len"] / max(sample_step_mm, 0.05))) + 1)
             for k in range(n_steps):
                 pt = ls.interpolate(k / (n_steps - 1), normalized=True)
-                if _in_breakout_mask(lay, float(pt.x), float(pt.y)):
+                if _in_masks(masks, lay, float(pt.x), float(pt.y)):
                     continue
                 idxs = tree.query(pt.buffer(coupling_window_mm))
                 best_dc = math.inf
@@ -884,14 +903,50 @@ def _sample_coupling_gaps(
                             "y": round(float(pt.y), 4),
                         }
 
+    mask_mode = "full"
     for lay in shared_layers:
-        _scan_direction(segs_p[lay], segs_n[lay], lay)
-        _scan_direction(segs_n[lay], segs_p[lay], lay)
+        _scan_direction(segs_p[lay], segs_n[lay], lay, breakout_masks)
+        _scan_direction(segs_n[lay], segs_p[lay], lay, breakout_masks)
+
+    raw_masked_sample_count = len(edge_gaps)
+    # Short passive-coupled pairs can be 100% swallowed by wide-pitch endpoint corridor masks.
+    # Fall back to clamped pad-body-only masks, then unmasked sampling if still empty, so real
+    # co-layer overlap always reports non-zero coupling metrics instead of silent None/ok=True.
+    if not edge_gaps and shared_layers:
+        shrunk_masks: dict[str, list[tuple[float, float, float, float, float, float, float, str]]] = (
+            collections.defaultdict(list)
+        )
+        for sp in (pads_p or []) + (pads_n or []):
+            sx, sy = sp["c"]
+            pad_half = 0.5 * max(float(sp.get("w", 0.0)), float(sp.get("h", 0.0)))
+            r_shrunk = min(pad_half + 0.05, 0.45)
+            for lay in sp.get("layers") or ():
+                if lay in shared_layers:
+                    shrunk_masks[lay].append((sx, sy, sx, sy, r_shrunk, r_shrunk, 0.0, "circle"))
+        if shrunk_masks:
+            max_gap_info = None
+            min_gap_info = None
+            for lay in shared_layers:
+                _scan_direction(segs_p[lay], segs_n[lay], lay, shrunk_masks)
+                _scan_direction(segs_n[lay], segs_p[lay], lay, shrunk_masks)
+            if edge_gaps:
+                mask_mode = "shrunk_endpoint"
+        if not edge_gaps:
+            max_gap_info = None
+            min_gap_info = None
+            empty_masks: dict[str, list[tuple[float, float, float, float, float, float, float, str]]] = {}
+            for lay in shared_layers:
+                _scan_direction(segs_p[lay], segs_n[lay], lay, empty_masks)
+                _scan_direction(segs_n[lay], segs_p[lay], lay, empty_masks)
+            if edge_gaps:
+                mask_mode = "unmasked_fallback"
 
     if not edge_gaps:
         return {
             "shared_layers": shared_layers,
             "sample_count": 0,
+            "raw_masked_sample_count": 0,
+            "breakout_mask_mode": mask_mode,
             "min_gap_mm": None,
             "median_gap_mm": None,
             "p95_gap_mm": None,
@@ -909,9 +964,10 @@ def _sample_coupling_gaps(
     med_gap = s_gaps[n // 2] if n % 2 else 0.5 * (s_gaps[n // 2 - 1] + s_gaps[n // 2])
     med_ctr = s_ctrs[n // 2] if n % 2 else 0.5 * (s_ctrs[n // 2 - 1] + s_ctrs[n // 2])
     p95_gap = s_gaps[min(n - 1, int(math.floor(0.95 * (n - 1))))]
-    return {
+    result = {
         "shared_layers": shared_layers,
         "sample_count": n,
+        "breakout_mask_mode": mask_mode,
         "min_gap_mm": round(s_gaps[0], 4),
         "median_gap_mm": round(med_gap, 4),
         "p95_gap_mm": round(p95_gap, 4),
@@ -922,6 +978,9 @@ def _sample_coupling_gaps(
         "max_gap_location": max_gap_info,
         "min_gap_location": min_gap_info,
     }
+    if mask_mode != "full":
+        result["raw_masked_sample_count"] = raw_masked_sample_count
+    return result
 
 
 def _detect_split_layer_runs(
@@ -1295,6 +1354,7 @@ def check_diff_pairs(
     skew_med_mm: float = 0.15,
     skew_high_mm: float = 0.50,
     max_gap_mm: float = 0.80,
+    max_median_gap_mm: float = 0.80,
     gap_ratio: float = 2.5,
     coupling_window_mm: float = 2.5,
     sample_step_mm: float = 0.20,
@@ -1672,9 +1732,10 @@ def check_diff_pairs(
                     metrics={"skew_mm": round(skew, 4), "len_p_mm": round(len_p, 4), "len_n_mm": round(len_n, 4), "method": method},
                 )
 
-        # Coupling gap check (localized excursion / decoupling bulge)
+        # Coupling gap check (localized excursion or sustained loose coupling)
         mg = coupling.get("max_gap_mm")
         med = coupling.get("median_gap_mm")
+        sc = int(coupling.get("sample_count") or 0)
         if mg is not None and med is not None:
             if mg > max_gap_mm and mg > gap_ratio * max(med, 0.05):
                 loc = coupling.get("max_gap_location") or {}
@@ -1693,7 +1754,30 @@ def check_diff_pairs(
                     layer=str(loc.get("layer", "")),
                     x=loc.get("x"),
                     y=loc.get("y"),
-                    metrics=coupling,
+                    metrics={**coupling, "mode": "localized_excursion"},
+                )
+            elif max_median_gap_mm > 0.0 and sc >= 4 and med > max_median_gap_mm:
+                loc = coupling.get("max_gap_location") or {}
+                sev = "HIGH" if med > 1.20 else "MEDIUM"
+                _add_finding(
+                    pair_label,
+                    net_p,
+                    net_n,
+                    "DIFF_DECOUPLED",
+                    sev,
+                    (
+                        f"sustained loose coupling on {loc.get('layer', '')}: "
+                        f"median edge gap {med:.3f}mm > {max_median_gap_mm:.2f}mm "
+                        f"(max {mg:.3f}mm, samples={sc})"
+                    ),
+                    layer=str(loc.get("layer", "")),
+                    x=loc.get("x"),
+                    y=loc.get("y"),
+                    metrics={
+                        **coupling,
+                        "mode": "sustained_median",
+                        "max_median_gap_mm": float(max_median_gap_mm),
+                    },
                 )
 
         # Via transition symmetry check
@@ -1759,6 +1843,7 @@ def check_diff_pairs(
             "skew_med_mm": float(skew_med_mm),
             "skew_high_mm": float(skew_high_mm),
             "max_gap_mm": float(max_gap_mm),
+            "max_median_gap_mm": float(max_median_gap_mm),
             "gap_ratio": float(gap_ratio),
             "coupling_window_mm": float(coupling_window_mm),
         },

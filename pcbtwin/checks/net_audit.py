@@ -2455,6 +2455,99 @@ def _is_local_rc_divider_hop(
     return len(refs) - len(non_passive_refs) >= 1
 
 
+_MATCHED_BUS_STEM_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*?)(\d+)$")
+
+
+def _exempt_matched_parallel_buses(
+    net_rows: list[dict[str, Any]],
+    *,
+    min_ratio: float,
+    min_members: int = 4,
+    min_length_mm: float = 5.0,
+    abs_spread_mm: float = 1.0,
+    rel_spread: float = 0.05,
+) -> list[dict[str, Any]]:
+    """Exempt DETOUR_RATIO on tightly length-matched parallel indexed bus families.
+
+    A family qualifies only when ``>= min_members`` non-power indexed nets share
+    the same alphabetic stem, all span ``>= min_length_mm``, their total length
+    spread stays within ``max(abs_spread_mm, rel_spread * max_len)``, and the
+    bus routing anchor (member with largest pad MST) itself meets ``ratio < min_ratio``.
+    Genuine ``U_TURN`` / ``PRETZEL`` defects on bus members are never suppressed.
+    """
+    by_stem: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for row in net_rows:
+        net = str(row.get("net") or "")
+        if is_power_or_gnd_net(net):
+            continue
+        m = _MATCHED_BUS_STEM_RE.match(net)
+        if not m:
+            continue
+        by_stem[m.group(1)].append(row)
+
+    bus_info: list[dict[str, Any]] = []
+    for stem in sorted(by_stem):
+        members = by_stem[stem]
+        if len(members) < min_members:
+            continue
+        if any(
+            r.get("detour_ratio") is None
+            or float(r.get("pad_mst_mm", 0.0)) <= 1e-6
+            or float(r.get("actual_length_mm", 0.0)) < min_length_mm
+            for r in members
+        ):
+            continue
+        lens = [float(r["actual_length_mm"]) for r in members]
+        min_len = min(lens)
+        max_len = max(lens)
+        spread = max_len - min_len
+        tol = max(abs_spread_mm, rel_spread * max_len)
+        if spread > tol + 1e-6:
+            continue
+        anchor = max(members, key=lambda r: float(r["pad_mst_mm"]))
+        anchor_ratio = float(anchor["detour_ratio"])
+        if anchor_ratio >= min_ratio:
+            continue
+        exempted_nets: list[str] = []
+        for row in members:
+            row["matched_parallel_bus"] = True
+            row["matched_bus_stem"] = stem
+            if (
+                "DETOUR_RATIO" in row["reasons"]
+                and not row.get("u_turns")
+                and not row.get("pretzels")
+            ):
+                row["reasons"] = [rs for rs in row["reasons"] if rs != "DETOUR_RATIO"]
+                row["matched_parallel_bus_exempt"] = True
+                row["exempted_detour_ratio"] = True
+                row["flagged"] = bool(row["reasons"])
+                exempted_nets.append(str(row["net"]))
+        if exempted_nets:
+            bus_info.append(
+                {
+                    "stem": stem,
+                    "kind": "MATCHED_PARALLEL_BUS",
+                    "severity": "INFO",
+                    "member_count": len(members),
+                    "anchor_net": str(anchor["net"]),
+                    "anchor_detour_ratio": round(anchor_ratio, 3),
+                    "min_length_mm": round(min_len, 3),
+                    "max_length_mm": round(max_len, 3),
+                    "spread_mm": round(spread, 3),
+                    "tolerance_mm": round(tol, 3),
+                    "exempted_count": len(exempted_nets),
+                    "exempted_nets": sorted(exempted_nets),
+                    "members": sorted(str(r["net"]) for r in members),
+                    "note": (
+                        f"Length-matched parallel bus '{stem}*' ({len(members)} members, "
+                        f"spread={spread:.3f}mm <= {tol:.3f}mm, anchor={anchor['net']} "
+                        f"{anchor_ratio:.3f}x); DETOUR_RATIO exempted for {len(exempted_nets)} member(s)"
+                    ),
+                }
+            )
+    return bus_info
+
+
 def scan_detour_audit(
     board: dict[str, Any],
     route: dict[str, Any] | None,
@@ -2676,8 +2769,9 @@ def scan_detour_audit(
         total_length += actual
         total_mst += mst
         total_vias += vcnt
-        if reasons:
-            flagged.append(row)
+
+    matched_bus_info = _exempt_matched_parallel_buses(net_rows, min_ratio=min_ratio)
+    flagged = [r for r in net_rows if r["flagged"]]
 
     flagged.sort(
         key=lambda r: (
@@ -2695,6 +2789,8 @@ def scan_detour_audit(
         "parallel_power_bus_info": parallel_power_bus_info,
         "typec_ab_bridge_count": len(typec_ab_bridge_info),
         "typec_ab_bridge_info": typec_ab_bridge_info,
+        "matched_parallel_bus_count": len(matched_bus_info),
+        "matched_parallel_bus_info": matched_bus_info,
         "total_nets": len(net_rows),
         "total_length_mm": round(total_length, 3),
         "total_mst_mm": round(total_mst, 3),

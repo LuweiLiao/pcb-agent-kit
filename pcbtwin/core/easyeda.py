@@ -126,8 +126,13 @@ def _sample_arc_points(
     return pts
 
 
-def decode_single_polygon(poly: list) -> list[tuple[float, float]]:
-    """Decode an EasyEDA `TPcbSinglePolygon` flat array (mil) into a list of `(x, y)` points (mil)."""
+def decode_single_polygon(poly: list, *, arc_scale: float = 1.0) -> list[tuple[float, float]]:
+    """Decode an EasyEDA `TPcbSinglePolygon` flat array (mil) into a list of `(x, y)` points (mil).
+
+    `arc_scale` converts stored `ARC`/`CARC` sweep angles to degrees (default ``1.0``
+    for `POURED`/`FILL`/`POLY`/`REGION`; negative-plane `LAYER_FILL` stores tenths of
+    a degree and passes ``arc_scale=0.1``).
+    """
     if not isinstance(poly, list) or not poly:
         return []
     head = poly[0]
@@ -193,7 +198,7 @@ def decode_single_polygon(poly: list) -> list[tuple[float, float]]:
         elif mode in ("ARC", "CARC"):
             if i + 2 >= len(poly):
                 break
-            ang = float(poly[i])
+            ang = float(poly[i]) * arc_scale
             ex, ey = float(poly[i + 1]), float(poly[i + 2])
             sx, sy = pts[-1]
             pts.extend(_sample_arc_points(sx, sy, ex, ey, ang))
@@ -398,6 +403,28 @@ def _layer_stack_from_records(records: list[tuple[dict, dict]]) -> list[tuple[in
             tname = f"L{idx + 1}"
         stack.append((lid, used_layers[lid], tname))
     return stack
+
+
+def _layer_types_from_records(records: list[tuple[dict, dict]]) -> dict[int, str]:
+    """Return `{easyeda_layer_id: layer_type_upper}` for active copper `LAYER` records."""
+    layer_types: dict[int, str] = {}
+    for h, b in records:
+        if h.get("type") != "LAYER":
+            continue
+        lid = b.get("layerId")
+        if lid is None:
+            try:
+                lid = int(json.loads(h.get("id", "[]"))[1])
+            except Exception:
+                continue
+        lid = int(lid)
+        if not b.get("use", True):
+            continue
+        if lid in (LAYER_TOP, LAYER_BOT) or (LAYER_INNER_START <= lid <= LAYER_INNER_END):
+            lt = str(b.get("layerType") or "").strip().upper()
+            if lt:
+                layer_types[lid] = lt
+    return layer_types
 
 
 def _poly_area_abs(pts: list[tuple[float, float]]) -> float:
@@ -1294,20 +1321,28 @@ def build_from_records(
     arcs = []
     vias = []
     regions = []
+    dropped_zero_len_tracks = 0
     for h, b in pcb_records:
         t = h.get("type")
         if t == "LINE":
             lid = int(b.get("layerId", 0) or 0)
             if lid not in cu_map:
                 continue
+            tx1 = _r4(float(b["startX"]) * MIL - ox)
+            ty1 = _r4(float(b["startY"]) * MIL - oy)
+            tx2 = _r4(float(b["endX"]) * MIL - ox)
+            ty2 = _r4(float(b["endY"]) * MIL - oy)
+            if math.hypot(tx2 - tx1, ty2 - ty1) <= 1e-5:
+                dropped_zero_len_tracks += 1
+                continue
             tracks.append(
                 [
                     cu_map[lid],
                     str(b.get("netName") or ""),
-                    _r4(float(b["startX"]) * MIL - ox),
-                    _r4(float(b["startY"]) * MIL - oy),
-                    _r4(float(b["endX"]) * MIL - ox),
-                    _r4(float(b["endY"]) * MIL - oy),
+                    tx1,
+                    ty1,
+                    tx2,
+                    ty2,
                     _r4(float(b.get("width", 10.0)) * MIL),
                 ]
             )
@@ -1454,6 +1489,47 @@ def build_from_records(
         if found_any:
             pours_decoded += 1
 
+    # Decode negative-plane LAYER_FILL records (outer polygon + antipad holes + thermal islands).
+    # EasyEDA Pro stores LAYER_FILL coordinates in mil and ARC/CARC angles in tenths of a degree (0.1 deg).
+    layer_fills_decoded = 0
+    layer_fill_regions_decoded = 0
+    for h, b in pcb_records:
+        if h.get("type") != "LAYER_FILL":
+            continue
+        fills_raw = b.get("fill")
+        if not isinstance(fills_raw, list) or not fills_raw:
+            continue
+        header_lid: int | None = None
+        try:
+            parts = json.loads(str(h.get("id") or "[]"))
+            if isinstance(parts, list) and len(parts) >= 2 and str(parts[0]) == "LAYER_FILL":
+                header_lid = int(parts[1])
+        except Exception:
+            header_lid = None
+        rec_found = False
+        for item in fills_raw:
+            if not isinstance(item, dict) or item.get("fill") is False:
+                continue
+            raw_lid = item.get("layerId")
+            lid = int(raw_lid) if raw_lid is not None and int(raw_lid or 0) != 0 else (header_lid or 0)
+            if lid not in cu_map:
+                continue
+            net = str(item.get("netName") or "")
+            lay_name = cu_map[lid]
+            rings_mm: list[list[tuple[float, float]]] = []
+            for sub in _extract_subpaths(item.get("path")):
+                pts_mil = decode_single_polygon(sub, arc_scale=0.1)
+                if len(pts_mil) >= 3:
+                    rings_mm.append([(x * MIL - ox, y * MIL - oy) for x, y in pts_mil])
+            if rings_mm:
+                classified = _classify_rings_to_regions(rings_mm, lay_name, net)
+                if classified:
+                    regions.extend(classified)
+                    layer_fill_regions_decoded += len(classified)
+                    rec_found = True
+        if rec_found:
+            layer_fills_decoded += 1
+
     nets: dict[str, list] = {}
     for ref, c in comps.items():
         for i, p in enumerate(c["pads"]):
@@ -1461,19 +1537,28 @@ def build_from_records(
                 nets.setdefault(p["net"], []).append([ref, p["pin"], i])
 
     keepouts = _extract_keepouts(pcb_records, cu_map, ox, oy)
+    layer_types = _layer_types_from_records(pcb_records)
 
     stats = {
         "tracks_by_layer": dict(collections.Counter(t[0] for t in tracks)),
         "arcs_by_layer": dict(collections.Counter(a[0] for a in arcs)),
         "regions_by_layer": dict(collections.Counter(g[0] for g in regions)),
         "pours_decoded": pours_decoded,
+        "layer_fills_decoded": layer_fills_decoded,
+        "layer_fill_regions_decoded": layer_fill_regions_decoded,
         "thermal_spokes_decoded": thermal_spokes_decoded,
+        "dropped_zero_len_tracks": dropped_zero_len_tracks,
         "cutouts": len(cutouts_abs),
         "npth_holes": len(npth_holes),
         "keepouts": len(keepouts),
         "stray_pads": stray_pads,
         "missing_footprints": missing_fps,
     }
+    parse_warnings: list[str] = []
+    if dropped_zero_len_tracks:
+        parse_warnings.append(
+            f"dropped {dropped_zero_len_tracks} degenerate zero-length LINE track(s) (<= 1e-5 mm)"
+        )
 
     from pcbtwin.checks.stackup import parse_easyeda_pcb_records_stackup
 
@@ -1487,7 +1572,12 @@ def build_from_records(
         "cutouts": [[[_r4(x - ox), _r4(y - oy)] for x, y in cut] for cut in cutouts_abs],
         "layers": layers,
         "layer_info": [
-            {"name": tname, "easyeda_id": lid, "easyeda_name": ename}
+            {
+                "name": tname,
+                "easyeda_id": lid,
+                "easyeda_name": ename,
+                **({"layer_type": layer_types[lid]} if lid in layer_types else {}),
+            }
             for lid, ename, tname in stack
         ],
         "comps": comps,
@@ -1499,6 +1589,8 @@ def build_from_records(
         "compregions": [],
         "stats": stats,
     }
+    if parse_warnings:
+        board_out["warnings"] = parse_warnings
     if keepouts:
         board_out["keepouts"] = keepouts
     if npth_holes:

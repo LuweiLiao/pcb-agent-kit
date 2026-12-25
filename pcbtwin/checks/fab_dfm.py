@@ -965,6 +965,11 @@ def check_fab_dfm(
             target_layers = set(layers) if ko_layer in ("MULTI", "ALL", "*") else {ko_layer}
             p_types = {str(x).upper() for x in (ko.get("prohibit_types") or []) if str(x).strip()}
             if p_types:
+                copper_promoted_strict = bool(
+                    strict_keepout
+                    and ("COPPER" in p_types)
+                    and not (p_types & {"TRACK", "TRACE"})
+                )
                 if strict_keepout and ("COPPER" in p_types):
                     forbid_track = True
                     forbid_via = True
@@ -974,10 +979,26 @@ def check_fab_dfm(
                     forbid_via = bool(p_types & {"VIA", "TRACK", "TRACE"})
                     forbid_pour = bool(p_types & {"FILL", "COPPER", "PLANE"})
             else:
+                copper_promoted_strict = False
                 forbid_track = True
                 forbid_via = True
                 forbid_pour = True
             ko_bounds = ko_poly.bounds
+
+            in_ko_pads_by_ln: dict[tuple[str, str], list[dict[str, Any]]] = collections.defaultdict(list)
+            if copper_promoted_strict and forbid_track:
+                for pd in pads:
+                    p_net = str(pd.get("net") or "")
+                    if not p_net or p_net in skip:
+                        continue
+                    pb = pd["g"].bounds
+                    if pb[2] < ko_bounds[0] or ko_bounds[2] < pb[0] or pb[3] < ko_bounds[1] or ko_bounds[3] < pb[1]:
+                        continue
+                    if not ko_poly.intersects(pd["g"]):
+                        continue
+                    for p_lay in pd.get("layers") or ():
+                        if p_lay in target_layers:
+                            in_ko_pads_by_ln[(p_lay, p_net)].append(pd)
 
             def _hit_area(geom: Any) -> float:
                 gb = geom.bounds
@@ -988,48 +1009,143 @@ def check_fab_dfm(
                 return float(ko_poly.intersection(geom).area)
 
             if forbid_track:
+                direct_exit_pts: dict[tuple[str, str], list[tuple[float, float]]] = collections.defaultdict(list)
                 for tr, tg in track_geoms_ko:
                     tlay = str(tr.get("layer") or "")
                     if tlay not in target_layers:
                         continue
                     area = _hit_area(tg)
                     if area > 1e-4:
+                        tnet = str(tr.get("net") or "")
                         ip = ko_poly.intersection(tg).representative_point()
-                        violations.append(
-                            {
-                                "type": "COPPER_IN_KEEPOUT",
-                                "severity": "error",
-                                "kind": "track",
-                                "id": str(tr.get("id") or ""),
-                                "keepout_id": ko_id,
-                                "layer": tlay,
-                                "net": str(tr.get("net") or ""),
-                                "overlap_area_mm2": round(area, 4),
-                                "x": round(float(ip.x), 4),
-                                "y": round(float(ip.y), 4),
-                            }
-                        )
+                        pts_t = tr.get("pts") or []
+                        matched_pads: list[str] = []
+                        in_len = 0.0
+                        if copper_promoted_strict and len(pts_t) >= 2:
+                            cand_pads = in_ko_pads_by_ln.get((tlay, tnet), ())
+                            if cand_pads:
+                                ls_t = LineString([(float(p[0]), float(p[1])) for p in pts_t])
+                                in_len = float(ko_poly.intersection(ls_t).length)
+                                if in_len <= 2.0:
+                                    for ep_xy in (pts_t[0], pts_t[-1]):
+                                        ep = Point(float(ep_xy[0]), float(ep_xy[1]))
+                                        for pd in cand_pads:
+                                            if pd["g"].buffer(0.05).contains(ep):
+                                                label = f"{pd.get('ref', '')}.{pd.get('pin', '')}"
+                                                if label not in matched_pads:
+                                                    matched_pads.append(label)
+                        if matched_pads:
+                            for ep_xy in (pts_t[0], pts_t[-1]):
+                                direct_exit_pts[(tlay, tnet)].append((float(ep_xy[0]), float(ep_xy[1])))
+                            violations.append(
+                                {
+                                    "type": "STARTER_PAD_KEEPOUT_EXIT",
+                                    "severity": "info",
+                                    "kind": "track",
+                                    "id": str(tr.get("id") or ""),
+                                    "keepout_id": ko_id,
+                                    "layer": tlay,
+                                    "net": tnet,
+                                    "starter_pads": sorted(matched_pads),
+                                    "in_keepout_length_mm": round(in_len, 4),
+                                    "overlap_area_mm2": round(area, 4),
+                                    "x": round(float(ip.x), 4),
+                                    "y": round(float(ip.y), 4),
+                                }
+                            )
+                        else:
+                            violations.append(
+                                {
+                                    "type": "COPPER_IN_KEEPOUT",
+                                    "severity": "error",
+                                    "kind": "track",
+                                    "id": str(tr.get("id") or ""),
+                                    "keepout_id": ko_id,
+                                    "layer": tlay,
+                                    "net": tnet,
+                                    "overlap_area_mm2": round(area, 4),
+                                    "x": round(float(ip.x), 4),
+                                    "y": round(float(ip.y), 4),
+                                }
+                            )
                 for ar, ag in arc_geoms_ko:
                     alay = str(ar.get("layer") or "")
                     if alay not in target_layers:
                         continue
                     area = _hit_area(ag)
                     if area > 1e-4:
+                        anet = str(ar.get("net") or "")
                         ip = ko_poly.intersection(ag).representative_point()
-                        violations.append(
-                            {
-                                "type": "COPPER_IN_KEEPOUT",
-                                "severity": "error",
+                        matched_pads_a: list[str] = []
+                        is_bridge_arc = False
+                        in_len_a = 0.0
+                        if copper_promoted_strict:
+                            apts = arc_polyline(
+                                float(ar["cx"]),
+                                float(ar["cy"]),
+                                float(ar["r"]),
+                                float(ar["sa"]),
+                                float(ar["ea"]),
+                            )
+                            if len(apts) >= 2:
+                                ls_a = LineString(apts)
+                                arc_len = float(ls_a.length)
+                                in_len_a = float(ko_poly.intersection(ls_a).length)
+                                cand_pads = in_ko_pads_by_ln.get((alay, anet), ())
+                                if cand_pads and in_len_a <= 2.0:
+                                    for ep_xy in (apts[0], apts[-1]):
+                                        ep = Point(float(ep_xy[0]), float(ep_xy[1]))
+                                        for pd in cand_pads:
+                                            if pd["g"].buffer(0.05).contains(ep):
+                                                label = f"{pd.get('ref', '')}.{pd.get('pin', '')}"
+                                                if label not in matched_pads_a:
+                                                    matched_pads_a.append(label)
+                                if not matched_pads_a and arc_len <= 1.0 and in_len_a <= 1.0:
+                                    adj_pts = direct_exit_pts.get((alay, anet), ())
+                                    if adj_pts:
+                                        end_hits = [
+                                            any(
+                                                math.hypot(float(ep_xy[0]) - qx, float(ep_xy[1]) - qy) <= 0.05
+                                                for qx, qy in adj_pts
+                                            )
+                                            for ep_xy in (apts[0], apts[-1])
+                                        ]
+                                        if all(end_hits):
+                                            is_bridge_arc = True
+                        if matched_pads_a or is_bridge_arc:
+                            rec_info: dict[str, Any] = {
+                                "type": "STARTER_PAD_KEEPOUT_EXIT",
+                                "severity": "info",
                                 "kind": "arc",
                                 "id": str(ar.get("id") or ""),
                                 "keepout_id": ko_id,
                                 "layer": alay,
-                                "net": str(ar.get("net") or ""),
+                                "net": anet,
+                                "in_keepout_length_mm": round(in_len_a, 4),
                                 "overlap_area_mm2": round(area, 4),
                                 "x": round(float(ip.x), 4),
                                 "y": round(float(ip.y), 4),
                             }
-                        )
+                            if matched_pads_a:
+                                rec_info["starter_pads"] = sorted(matched_pads_a)
+                            else:
+                                rec_info["connects_starter_exits"] = True
+                            violations.append(rec_info)
+                        else:
+                            violations.append(
+                                {
+                                    "type": "COPPER_IN_KEEPOUT",
+                                    "severity": "error",
+                                    "kind": "arc",
+                                    "id": str(ar.get("id") or ""),
+                                    "keepout_id": ko_id,
+                                    "layer": alay,
+                                    "net": anet,
+                                    "overlap_area_mm2": round(area, 4),
+                                    "x": round(float(ip.x), 4),
+                                    "y": round(float(ip.y), 4),
+                                }
+                            )
             if forbid_via:
                 for v, vspan, vg in via_geoms_ko:
                     if not (vspan & target_layers):
@@ -1088,6 +1204,7 @@ def check_fab_dfm(
     counts: dict[str, int] = collections.Counter(v["type"] for v in violations)
     error_count = sum(1 for v in violations if v.get("severity") == "error")
     warning_count = sum(1 for v in violations if v.get("severity") == "warning")
+    info_count = sum(1 for v in violations if v.get("severity") == "info")
 
     keepout_policy = {
         "strict_keepout": bool(strict_keepout),
@@ -1095,9 +1212,10 @@ def check_fab_dfm(
     }
 
     return {
-        "ok": len(violations) == 0,
+        "ok": error_count == 0 and warning_count == 0,
         "error_count": error_count,
         "warning_count": warning_count,
+        "info_count": info_count,
         "outline_checked": outline_checked,
         "keepout_policy": keepout_policy,
         "checked_drills": len(drills),

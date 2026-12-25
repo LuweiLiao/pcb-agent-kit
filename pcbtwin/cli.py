@@ -402,6 +402,7 @@ def _cmd_diff_check(args: argparse.Namespace) -> int:
         skew_med_mm=args.skew_med,
         skew_high_mm=args.skew_high,
         max_gap_mm=args.max_gap,
+        max_median_gap_mm=args.max_median_gap,
         gap_ratio=args.gap_ratio,
         coupling_window_mm=args.coupling_window,
     )
@@ -452,6 +453,7 @@ def _cmd_detour_audit(args: argparse.Namespace) -> int:
         "ok": report["ok"],
         "flagged_count": report["flagged_count"],
         "parallel_power_bus_count": report.get("parallel_power_bus_count", 0),
+        "matched_parallel_bus_count": report.get("matched_parallel_bus_count", 0),
         "total_nets": report["total_nets"],
         "total_length_mm": report["total_length_mm"],
         "total_vias": report["total_vias"],
@@ -459,6 +461,9 @@ def _cmd_detour_audit(args: argparse.Namespace) -> int:
         "flagged_nets": [r["net"] for r in report["flagged"][:20]],
         "parallel_power_bus_nets": [
             r["net"] for r in report.get("parallel_power_bus_info", [])[:20]
+        ],
+        "matched_parallel_bus_stems": [
+            r["stem"] for r in report.get("matched_parallel_bus_info", [])[:20]
         ],
     }
     if gnd_vias_excluded:
@@ -615,6 +620,7 @@ def _cmd_fab_check(args: argparse.Namespace) -> int:
                 "ok": res["ok"],
                 "error_count": res["error_count"],
                 "warning_count": res["warning_count"],
+                "info_count": res.get("info_count", 0),
                 "outline_checked": res["outline_checked"],
                 "keepout_policy": res["keepout_policy"],
                 "min_trace_width_mm": res["min_trace_width_mm"],
@@ -1553,6 +1559,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dif.add_argument("--skew-med", type=float, default=0.15, help="MEDIUM skew threshold in mm (default: 0.15)")
     p_dif.add_argument("--skew-high", type=float, default=0.50, help="HIGH skew threshold in mm (default: 0.50)")
     p_dif.add_argument("--max-gap", type=float, default=0.80, help="Max allowed local edge gap in mm before decoupling flag (default: 0.80)")
+    p_dif.add_argument("--max-median-gap", type=float, default=0.80, help="Max allowed sustained median edge gap in mm before decoupling flag (default: 0.80; 0 to disable)")
     p_dif.add_argument("--gap-ratio", type=float, default=2.5, help="Max-to-median edge gap ratio for decoupling flag (default: 2.5)")
     p_dif.add_argument("--coupling-window", type=float, default=2.5, help="Search window in mm for co-layer partner coupling (default: 2.5)")
     p_dif.add_argument("-o", "--output", default="")
