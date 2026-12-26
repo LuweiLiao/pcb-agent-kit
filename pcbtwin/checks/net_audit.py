@@ -156,6 +156,8 @@ def _is_pofv_exempt_pad(
     pkg: str,
     allow_pofv: bool,
     pofv_set: set[str],
+    *,
+    gnd_subpad_arrays: set[tuple[str, str]] | None = None,
 ) -> bool:
     """Return True if a centered/enclosed via-in-pad on ``pad`` is exempt from non-POFV gating.
 
@@ -163,8 +165,11 @@ def _is_pofv_exempt_pad(
     - Explicit ``allow_pofv=True`` or pad/ref listed in ``pofv_pads``
     - Large exposed/thermal/power pads (``area >= 4.0 mm^2`` or ``min(w, h) >= 2.0 mm``)
     - BGA / FBGA / TFBGA / WLCSP / CSP ball pads
-    - Compact IC exposed thermal pads (e.g. ``QFN``/``DFN``/``SON``/``LGA``/``QFP`` ``EP`` / pin ``0`` /
-      ``pin > perimeter_pin_count`` with ``min(w, h) >= 1.2 mm``, aligned with ``DEAD_END_VIA``)
+    - Compact IC exposed thermal pads (e.g. ``QFN``/``DFN``/``SON``/``LGA``/``QFP``/``USIP``/``SIP``/``SIL``
+      ``EP`` / pin ``0`` / ``pin > perimeter_pin_count`` with ``min(w, h) >= 1.2 mm``, or
+      ``min(w, h) >= 0.90 mm`` and ``area >= 1.50 mm^2`` for explicit EP/numbered-EP pads)
+    - Repeated same-``(ref, pin)`` GND thermal sub-pad arrays on multi-pin modules/ICs
+      (``count >= 4`` and combined area ``>= 4.0 mm^2``, excluding ``_FREE_*``, passives, and connectors)
     - Connector mechanical shield/mounting anchor tabs (``pin`` in ``0/SH/SHIELD/MP/MT/MH``)
     - Bare circular ``_FREE_PADS`` testpoints (no soldered component -> no wicking/tombstoning)
     """
@@ -188,13 +193,24 @@ def _is_pofv_exempt_pad(
         return True
 
     pin_up = pin.upper()
-    if pmin >= 1.2 and pkg_s and (_THERMAL_IC_RE.search(pkg_s) or _EP_PKG_RE.search(pkg_s)):
-        if pin_up in _EP_PIN_NAMES:
-            return True
-        if pin.isdigit():
+    if pkg_s and (_THERMAL_IC_RE.search(pkg_s) or _EP_PKG_RE.search(pkg_s)):
+        is_ep_pin = pin_up in _EP_PIN_NAMES
+        if not is_ep_pin and pin.isdigit():
             m_cnt = _IC_PIN_COUNT_RE.search(pkg_s)
             if m_cnt and int(pin) > int(m_cnt.group(1)):
-                return True
+                is_ep_pin = True
+        if is_ep_pin and (pmin >= 1.2 or (pmin >= 0.90 and parea >= 1.50)):
+            return True
+
+    if (
+        gnd_subpad_arrays
+        and ref
+        and not ref.startswith("_FREE_")
+        and pkg_s.upper() != "FREE_PADS"
+        and is_gnd_plane_net(str(pad.get("net") or ""))
+        and (ref, pin) in gnd_subpad_arrays
+    ):
+        return True
 
     if pin_up in _SHIELD_PIN_NAMES and pmin >= 0.6 and parea >= 0.9 and pkg_s and _SHIELD_CONN_RE.search(pkg_s):
         return True
@@ -211,11 +227,11 @@ _BGA_PKG_RE = re.compile(
 )
 _EP_PKG_RE = re.compile(r"(?:^|[^A-Z0-9])EP(?:[0-9._-]|$)", re.IGNORECASE)
 _THERMAL_IC_RE = re.compile(
-    r"(?:QFN|DFN|SON|WSON|HVSON|PDFN|LGA|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)",
+    r"(?:QFN|DFN|SON|WSON|HVSON|PDFN|LGA|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN|(?:^|[^A-Z])(?:USIP|SIP|SIL)(?:[-_]?\d|\b))",
     re.IGNORECASE,
 )
 _IC_PIN_COUNT_RE = re.compile(
-    r"(?:QFN|DFN|SON|WSON|HVSON|PDFN|LGA|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)[-_]?(\d+)",
+    r"(?:(?:QFN|DFN|SON|WSON|HVSON|PDFN|LGA|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)|(?:^|[^A-Z])(?:USIP|SIP|SIL))[-_]?(\d+)",
     re.IGNORECASE,
 )
 _GND_PLANE_NET_RE = GND_PLANE_NET_RE
@@ -392,6 +408,39 @@ def scan_craft_defects(
     all_nets = sorted(
         set(net_tracks.keys()) | set(net_vias.keys()) | set(net_regions.keys())
     )
+
+    # Identify repeated same-(ref, pin) SMD GND thermal sub-pad arrays on multi-pin
+    # modules/ICs (count >= 4, combined area >= 4.0 mm^2), strictly excluding synthetic
+    # _FREE_* wire-solder pads, discrete passives, connectors, and low-pin switches.
+    unique_pins_by_ref: dict[str, set[str]] = collections.defaultdict(set)
+    _subpad_counts: dict[tuple[str, str], int] = collections.Counter()
+    _subpad_areas: dict[tuple[str, str], float] = collections.defaultdict(float)
+    for p in pads:
+        ref_s = str(p.get("ref") or "")
+        pin_s = str(p.get("pin") or "")
+        if not ref_s or not pin_s:
+            continue
+        unique_pins_by_ref[ref_s].add(pin_s)
+        if p["th"] or ref_s.startswith("_FREE_"):
+            continue
+        if not is_gnd_plane_net(str(p.get("net") or "")):
+            continue
+        comp_d = comps_meta.get(ref_s) or {}
+        pkg_s = str(comp_d.get("pkg") or comp_d.get("footprint") or "")
+        if pkg_s.upper() == "FREE_PADS":
+            continue
+        if _DISCRETE_PASSIVE_REF_RE.match(ref_s) or (pkg_s and _DISCRETE_PASSIVE_PKG_RE.search(pkg_s)):
+            continue
+        if pkg_s and _CONNECTOR_PKG_RE.search(pkg_s):
+            continue
+        key = (ref_s, pin_s)
+        _subpad_counts[key] += 1
+        _subpad_areas[key] += float(p.get("w", 0.0)) * float(p.get("h", 0.0))
+    gnd_subpad_arrays: set[tuple[str, str]] = {
+        key
+        for key, cnt in _subpad_counts.items()
+        if cnt >= 4 and _subpad_areas[key] >= 4.0 and len(unique_pins_by_ref[key[0]]) >= 5
+    }
 
     # Identify differential-pair member nets once so symmetric 45-deg tuning trapezoids
     # with clean >= 0.80 mm flat bridges are not misflagged as short Z_KINK zigzags.
@@ -1183,7 +1232,13 @@ def scan_craft_defects(
                     vpt.buffer(hr, quad_segs=16)
                 )
                 in_pad_clean = p["g"].buffer(0.015).contains(vg)
-                pofv_exempt = _is_pofv_exempt_pad(p, pkg, allow_pofv, pofv_set)
+                pofv_exempt = _is_pofv_exempt_pad(
+                    p,
+                    pkg,
+                    allow_pofv,
+                    pofv_set,
+                    gnd_subpad_arrays=gnd_subpad_arrays,
+                )
                 is_discrete_small_passive = (parea < 2.5) and (
                     bool(pkg and _DISCRETE_PASSIVE_PKG_RE.search(pkg))
                     or bool(_DISCRETE_PASSIVE_REF_RE.match(str(p.get("ref") or "")))

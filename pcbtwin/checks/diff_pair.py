@@ -41,6 +41,14 @@ from pcbtwin.checks._geom import (
 # Ordered pattern list mapping positive-side net name -> regex(es) for partner negative-side net.
 _PLUS_MINUS_RE = re.compile(r"^(.*(?:D|TX|RX|CLK|DAT|DATA|MDI\d*|LAN\d*|LVDS\d*|HDMI\d*|ETH\d*|PCIE\d*|USB\d*)[A-Z0-9_]*)\+$", re.IGNORECASE)
 _GEN_PLUS_RE = re.compile(r"^(.*[A-Z0-9_])\+$", re.IGNORECASE)
+_INFIX_PLUS_MINUS_RE = re.compile(
+    r"^((?:[^+]*[_-])?(?:D|I|TX|RX|CLK|CK|DAT|DATA|SDAT|IN|OUT|AIN|DIFF|CAN|LIN|LVDS|HDMI|ETH|MDI|LAN|PCIE|USB|SENSE|SNS|ISNS|VSNS|CH|SIG)\d*)\+([A-Z0-9][A-Z0-9_]*)$",
+    re.IGNORECASE,
+)
+_INFIX_PWR_SFX_RE = re.compile(
+    r"^(?:\d+(?:[._V]\d+)?V\d*(?:_|$)|(?:GND|AGND|DGND|PGND|VSS|VDD|VCC|VEE|AVDD|DVDD|PVDD|AVEE|DVEE|VBUS|VBAT|VREF|VIN|VOUT|VSYS|VCORE|VPP|VNN|PWR|RAIL|HV|NC)(?:_|$))",
+    re.IGNORECASE,
+)
 _DP_RE = re.compile(r"^((?:.*_)?)DP(\d*)$", re.IGNORECASE)
 _SHORT_DP_RE = re.compile(r"^([A-Z])DP(\d*)$", re.IGNORECASE)
 _D_P_RE = re.compile(r"^(.*_)D_P(\d*)$", re.IGNORECASE)
@@ -81,6 +89,18 @@ def _pair_candidates(net_name: str) -> list[str]:
     m = _PLUS_MINUS_RE.match(net_name) or _GEN_PLUS_RE.match(net_name)
     if m:
         _add(m.group(1) + "-")
+    elif "+" in net_name and not _NON_SIGNAL_NET_RE.search(net_name):
+        mi = _INFIX_PLUS_MINUS_RE.match(net_name)
+        if mi:
+            pre, sfx = mi.group(1), mi.group(2)
+            cand = f"{pre}-{sfx}"
+            if (
+                not _INFIX_PWR_SFX_RE.match(sfx)
+                and not _NON_SIGNAL_NET_RE.search(pre)
+                and (sfx.isdigit() or not _NON_SIGNAL_NET_RE.search(sfx))
+                and not _NON_SIGNAL_NET_RE.search(cand)
+            ):
+                _add(cand)
     m = _D_P_BARE_RE.match(net_name)
     if m:
         sfx = m.group(1)
@@ -1744,6 +1764,11 @@ def check_diff_pairs(
         mg = coupling.get("max_gap_mm")
         med = coupling.get("median_gap_mm")
         sc = int(coupling.get("sample_count") or 0)
+        raw_sc = int(
+            coupling["raw_masked_sample_count"]
+            if "raw_masked_sample_count" in coupling
+            else sc
+        )
         if mg is not None and med is not None:
             if mg > max_gap_mm and mg > gap_ratio * max(med, 0.05):
                 loc = coupling.get("max_gap_location") or {}
@@ -1764,7 +1789,16 @@ def check_diff_pairs(
                     y=loc.get("y"),
                     metrics={**coupling, "mode": "localized_excursion"},
                 )
-            elif max_median_gap_mm > 0.0 and sc >= 4 and med > max_median_gap_mm:
+            elif (
+                max_median_gap_mm > 0.0
+                and sc >= 4
+                and med > max_median_gap_mm
+                and raw_sc > 0
+            ):
+                # When raw_masked_sample_count == 0, 100% of the co-layer run sits
+                # inside immutable wide-pitch endpoint breakout corridors; keep the
+                # shrunk/unmasked metrics for visibility without emitting a false
+                # sustained_median DIFF_DECOUPLED finding.
                 loc = coupling.get("max_gap_location") or {}
                 sev = "HIGH" if med > 1.20 else "MEDIUM"
                 _add_finding(
