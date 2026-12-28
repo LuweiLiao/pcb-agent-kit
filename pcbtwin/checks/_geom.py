@@ -30,7 +30,7 @@ POWER_OR_GND_NET_RE = re.compile(
     r"AVCC|AVDD|DVDD|PVDD|PVCC|DVCC|VREF|VDDIO|VCCA|VCCD|"
     r"VANA|VDIG|VIO|VAUX|VDRV|VREG|VSUP|DCBUS|PWR|POWER)"
     r"(?:\d+V\d*|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+)*"
-    r"|(?:[A-Z0-9]+[_-])*(?:[ADPM]?\d+V\d*|[+-]?\d+(?:\.\d+)?V\d*|V\d+P\d+)(?:[_-][A-Z0-9]+)*"
+    r"|(?:[A-Z0-9]+[_-])*(?:[ADPM+-]?\d+(?:\.\d+)?V\d*|V\d+P\d+)(?:[_-][A-Z0-9]+)*"
     r"))$",
     re.IGNORECASE,
 )
