@@ -80,6 +80,26 @@
 - 写之后，回读实际位置和转角，核对当前步骤的规则与邻近间距，并看原生板图确认局部连接和出口仍合理；以实板结果决定下一步。
 - 按[验证与交付](verification.md)完成保存、重载和图像复核。
 
+### 6. 空板自由布局与端到端联考的 `pcbtwin` 零信任门禁
+
+在离线空板自由布局或“自由布局 → 手工布线”端到端联考中，所有器件坐标 `(x, y, rot, side)` 必须由工程师/AI 结合网表与机械约束显式手工给出（严禁任何程序化/算法自动乱摆布局）；每轮调整后必须运行以下两道只读检查，**全部硬门禁清零且完成肉眼并排审图后方可进入手工布线阶段**：
+
+1. **量化零信任审计（`pcbtwin place-check`）**：
+   ```bash
+   pcbtwin place-check <placed_board.json> [--ref <ref_board.json>] [--bodies <bodies_dir>] -o <audit.json>
+   ```
+   除核验 `hard_gate_passed == true`（同面 2D/3D 碰撞、越界、安装孔/禁布区/开槽侵入全为 `0`）、加权 HPWL、确定性飞线交叉数、单面占用率与去耦/晶振距离外，必须逐项确认以下五类布局防呆项清零：
+   - `CONNECTOR_BACKSIDE_SHADOW`：沉板/通孔槽/大面积接插件背面无活性 IC/稳压器，且背面小无源件距 TH 槽脚 `≥ 1.0 mm`、无高密成群堆砌（[PL-29](../playbook/patterns/布局模式.md)）；
+   - `FIXED_TP_STUB`：固定测试点到最近同网活跃焊盘距离满足高速/差分 `≤ 3.0 mm`、常规信号/电源 `≤ 8.0 mm`（[PL-30](../playbook/patterns/布局模式.md)）；
+   - `BOARD_BALANCE`：无 `≥ 35%` 连续空置条带伴随无谓双面叠压（[PL-31](../playbook/patterns/布局模式.md)）；
+   - `FASTENER_ENVELOPE`：按真实螺纹规格（`M1.2`..`M6` 或显式 `head_dia_mm`）核验同面紧固件头径零互侵、零出板、邻接插件留足净空（[PL-33](../playbook/patterns/布局模式.md)）；
+   - 同口径对照（含 `--ref` 时）：核对 `vs_reference.matched_active` 与 `vs_reference.all_components` 双口径比率，避免 DNP 数量差异扭曲 HPWL/交叉对比。
+2. **并排俯视图与拥塞热力图肉眼红笔审图（`pcbtwin place-render`）**：
+   ```bash
+   pcbtwin place-render <placed_board.json> -o <placement_view.png> [--ref <ref_board.json>] --heatmap <heatmap.png> --px-per-mm 28
+   ```
+   打开生成的暗底分区俯视图与飞线拥塞热力图，人工复核：接插件真实 3D 悬出与插拔方向（[PL-32](../playbook/patterns/布局模式.md)）、紧固件真实头径虚线环、高速直通走廊边缘退避（[PL-34](../playbook/patterns/布局模式.md)）、红色/琥珀色/洋红残桩标记是否完全清零，以及热力图是否均衡无孤立拥塞红斑。
+
 ## 交给用户时说什么
 
 每个模块报告：规则表（含依据）、每条的实测值和结论、仍未通过或待确认的条目、和用户上次手改相比变了什么。图只用来辅助说明，不替代这些数字。

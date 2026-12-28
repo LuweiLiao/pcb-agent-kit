@@ -46,7 +46,7 @@ PCB 在布局、布线过程中不断变化。每一步都从**当前板上的�
 | 恢复工程、明确范围、收集条件 | [项目上下文](references/project-context.md) |
 | 需求、选型、原理图、网表防呆及换料 | [电路与原理图](references/schematic.md) |
 | **原理图标准 A4 红框分区风格、竖直净版地符与零重叠红圈门禁** | [原理图绘图风格与零重叠规范](references/schematic-style.md)（画原理图必读） |
-| 布局、整板重排、真 3D 实体防撞与机电减震 | [布局与空间安排](references/placement.md) |
+| 布局、整板重排、真 3D 实体防撞、空板自由布局门禁（`PL-29..34`）与机电减震 | [布局与空间安排](references/placement.md) · [布局模式](playbook/patterns/布局模式.md)（`PL-01..34`） |
 | 代理摆放/重排一个以上功能组 | [稳定的布局工作流](references/placement-workflow.md)（必读） |
 | 新布线、局部重布、供电、实心铜皮与返回 | [完整网络与布线](references/routing.md) |
 | 布线前分配层和电源区域；布线卡住、判断是否回退；资深复核 | [按资深工程师的方式治理](references/root-cause.md)（必读） |
@@ -116,7 +116,7 @@ PCB 在布局、布线过程中不断变化。每一步都从**当前板上的�
 
 大规模重排可在板外暂放完整模块或使用离线候选，逐组确认后入板；局部修改不强制搬走无关器件。参考图、飞线和预演辅助比较，不能把零碰撞、最短线长或预演全通直接当作布局合格。
 
-由代理摆放时按[稳定的布局工作流](references/placement-workflow.md)：每个模块先写规则表（焊盘级对象、阈值、依据）给用户确认，用 `scripts/check_placement.py` 逐条量化，规则全过再交付；一次一个模块；用户手改后先用 `scripts/measure_edit.py` 量出改了什么并写成规则；写入 EDA 前比对现场设计和基准，有非本会话的改动就停下问。
+由代理摆放时按[稳定的布局工作流](references/placement-workflow.md)：每个模块先写规则表（焊盘级对象、阈值、依据）给用户确认，用 `scripts/check_placement.py` 逐条量化，规则全过再交付；一次一个模块；用户手改后先用 `scripts/measure_edit.py` 量出改了什么并写成规则；写入 EDA 前比对现场设计和基准，有非本会话的改动就停下问。空板自由布局及“自由布局 → 手工布线”端到端闭环进入布线前，须通过 `pcbtwin place-check` 零硬碰撞与五项防呆（接插件背面阴影、固定测试点残桩、板面均衡、紧固件头径包络、3D 靠边包络）及 `pcbtwin place-render` 并排/热力图肉眼审图（[PL-29..34](playbook/patterns/布局模式.md)）。
 
 ## 4. 布线从真实端点追到全部分支
 
