@@ -1179,9 +1179,10 @@ def _audit_placement_core(
     """Run full audit and also return internal geometry context for rendering."""
     pl = placements or {}
     comps_raw = _board_comps(board)
-    outline_poly = _poly_from_spec(board.get("outline"))
+    board_norm = board if isinstance(board.get("comps"), dict) else dict(board, comps=comps_raw)
+    outline_poly = _poly_from_spec(board_norm.get("outline"))
 
-    all_pads = effective_pad_geoms(board, placements=pl)
+    all_pads = effective_pad_geoms(board_norm, placements=pl)
     pads_by_ref: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for p in all_pads:
         pads_by_ref[str(p["ref"])].append(p)
