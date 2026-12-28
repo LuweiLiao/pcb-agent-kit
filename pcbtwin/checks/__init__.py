@@ -15,6 +15,7 @@ Exports:
 - Polarity-merged RS-274X Gerber + Excellon DRL pre-fab auditor (``gerber_audit``)
 - Offline schematic/board-to-firmware interface contract extractor & verifier (``sch_contract``)
 - Multi-agent PCB/CAD Skill & MCP consistency auditor/unifier & portfolio check (``toolchain_sync``)
+- EDA-agnostic zero-trust placement auditor & side-by-side PNG renderer (``placement_audit``)
 """
 from pcbtwin.checks.b2b_mate import check_b2b_mate, classify_b2b_gender
 from pcbtwin.checks.bom_sync import audit_bom_sync, load_bom_rows
@@ -83,6 +84,11 @@ from pcbtwin.checks.stackup import (
     load_stackup,
     parse_altium_stackup,
 )
+from pcbtwin.checks.placement_audit import (
+    audit_placement,
+    classify_component_zone,
+    render_placement_comparison,
+)
 from pcbtwin.checks.toolchain_sync import audit_portfolio, audit_toolchain
 
 __all__ = [
@@ -140,4 +146,7 @@ __all__ = [
     "silk_text_polygon",
     "audit_toolchain",
     "audit_portfolio",
+    "classify_component_zone",
+    "audit_placement",
+    "render_placement_comparison",
 ]

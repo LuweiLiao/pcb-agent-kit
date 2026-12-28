@@ -1353,6 +1353,101 @@ def _cmd_portfolio_check(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 2
 
 
+def _load_placements_override(path: str | Path | None) -> dict[str, Any] | None:
+    if not path:
+        return None
+    data = _load_json(path)
+    if isinstance(data, dict) and isinstance(data.get("placements"), dict) and "route" in data:
+        return data["placements"]
+    if isinstance(data, dict):
+        return data
+    raise SystemExit(f"Expected JSON object in --placements, got {type(data).__name__}")
+
+
+def _cmd_place_check(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import audit_placement
+    from pcbtwin.checks.body_3d import load_body_polygons
+
+    board = _load_json(args.board)
+    placements = _load_placements_override(args.placements)
+    ref_board = _load_json(args.ref) if args.ref else None
+    body_db = load_body_polygons(args.bodies) if args.bodies else None
+    report = audit_placement(
+        board,
+        placements=placements,
+        ref_board=ref_board,
+        body_db=body_db,
+        min_courtyard_gap_mm=args.min_gap,
+        edge_clearance_mm=args.edge_clearance,
+        hole_head_diameter_mm=args.hole_head,
+        decap_max_mm=args.decap_max,
+        xtal_max_mm=args.xtal_max,
+        rf_noise_min_mm=args.rf_noise_min,
+        density_target_pct=args.density_target,
+    )
+    if args.output:
+        _save_json(args.output, report)
+    mech = report["mechanical"]
+    rout = report["routability"]
+    eng = report["engineering"]
+    summary: dict[str, Any] = {
+        "hard_gate_passed": report["hard_gate_passed"],
+        "score_100": report["score_100"],
+        "component_count": report["component_count"],
+        "hard_collision_total": mech["hard_collision_total"],
+        "body_overlaps": len(mech["body_overlaps"]),
+        "body_3d_overlaps": len(mech["body_3d_overlaps"]),
+        "out_of_board": len(mech["out_of_board"]),
+        "mounting_hole_intrusions": len(mech["mounting_hole_intrusions"]),
+        "keepout_intrusions": len(mech["keepout_intrusions"]),
+        "total_hpwl_mm": rout["total_hpwl_mm"],
+        "weighted_hpwl_mm": rout["weighted_hpwl_mm"],
+        "ratsnest_crossings": rout["ratsnest_crossings"],
+        "max_side_density_pct": rout["max_side_density_pct"],
+        "tight_gap_count": rout["tight_gap_count"],
+        "decap_within_limit": eng["decap_within_limit"],
+        "decap_total": eng["decap_total"],
+    }
+    if report["vs_reference"] is not None:
+        summary["vs_reference"] = {
+            k: v for k, v in report["vs_reference"].items() if k != "ref_summary"
+        }
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0 if report["hard_gate_passed"] else 2
+
+
+def _cmd_place_render(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import render_placement_comparison
+    from pcbtwin.checks.body_3d import load_body_polygons
+
+    board = _load_json(args.board)
+    placements = _load_placements_override(args.placements)
+    ref_board = _load_json(args.ref) if args.ref else None
+    body_db = load_body_polygons(args.bodies) if args.bodies else None
+    res = render_placement_comparison(
+        board,
+        args.output,
+        placements=placements,
+        ref_board=ref_board,
+        body_db=body_db,
+        heatmap_path=args.heatmap or None,
+        px_per_mm=args.px_per_mm,
+        show_ratsnest=not args.no_ratsnest,
+    )
+    out = {
+        "output_path": res["output_path"],
+        "width": res["width"],
+        "height": res["height"],
+        "side_by_side": res["side_by_side"],
+        "hard_gate_passed": res["hard_gate_passed"],
+        "score_100": res["score_100"],
+    }
+    if "heatmap" in res:
+        out["heatmap"] = res["heatmap"]
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
 def _cmd_init_orca_bot(args: argparse.Namespace) -> int:
     from pcbtwin.bot_setup import (
         default_kit_dir,
@@ -1933,6 +2028,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_pc.add_argument("--max-depth", type=int, default=3, help="Directory scan depth per project (default: 3)")
     p_pc.add_argument("-o", "--output", default="")
     p_pc.set_defaults(func=_cmd_portfolio_check)
+
+    # place-check
+    p_plc = sub.add_parser(
+        "place-check",
+        help="Read-only zero-trust PCB placement audit (hard collisions, HPWL/crossings/density, engineering partitioning, optional ref delta)",
+    )
+    p_plc.add_argument("board", help="board.json path")
+    p_plc.add_argument("--placements", default="", help="Optional placement override JSON (or scenario.json containing placements)")
+    p_plc.add_argument("--ref", default="", help="Optional human reference board.json for delta ratios")
+    p_plc.add_argument("--bodies", default="", help="Optional directory of footprint 3D body JSON files")
+    p_plc.add_argument("--min-gap", type=float, default=0.25, help="Minimum rework courtyard gap in mm (default: 0.25)")
+    p_plc.add_argument("--edge-clearance", type=float, default=0.25, help="Minimum non-connector edge clearance warning in mm (default: 0.25)")
+    p_plc.add_argument("--hole-head", type=float, default=4.5, help="Minimum mounting-hole screw-head keepout diameter in mm (default: 4.5)")
+    p_plc.add_argument("--decap-max", type=float, default=3.0, help="Maximum decoupling cap to IC power-pad distance in mm (default: 3.0)")
+    p_plc.add_argument("--xtal-max", type=float, default=6.0, help="Maximum crystal/clock to paired IC distance in mm (default: 6.0)")
+    p_plc.add_argument("--rf-noise-min", type=float, default=6.0, help="Minimum RF/analog to switching-power separation in mm (default: 6.0)")
+    p_plc.add_argument("--density-target", type=float, default=60.0, help="Target max per-side occupancy density in %% (default: 60.0)")
+    p_plc.add_argument("-o", "--output", default="", help="Optional full JSON audit report path")
+    p_plc.set_defaults(func=_cmd_place_check)
+
+    # place-render
+    p_plr = sub.add_parser(
+        "place-render",
+        help="Render headless dark-slate placement audit or side-by-side reference comparison PNG (and optional congestion heatmap)",
+    )
+    p_plr.add_argument("board", help="board.json path")
+    p_plr.add_argument("-o", "--output", required=True, help="Output PNG path")
+    p_plr.add_argument("--placements", default="", help="Optional placement override JSON (or scenario.json containing placements)")
+    p_plr.add_argument("--ref", default="", help="Optional human reference board.json for Left|Right side-by-side rendering")
+    p_plr.add_argument("--bodies", default="", help="Optional directory of footprint 3D body JSON files")
+    p_plr.add_argument("--heatmap", default="", help="Optional output PNG path for ratsnest congestion heatmap")
+    p_plr.add_argument("--px-per-mm", type=float, default=24.0, help="Target rendering resolution in px/mm (auto-capped for huge boards; default: 24)")
+    p_plr.add_argument("--no-ratsnest", action="store_true", help="Hide MST ratsnest lines")
+    p_plr.set_defaults(func=_cmd_place_render)
 
     # init-orca-bot
     p_ob = sub.add_parser(
