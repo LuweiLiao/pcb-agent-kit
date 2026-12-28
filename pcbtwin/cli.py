@@ -1231,6 +1231,19 @@ def _cmd_gerber_audit(args: argparse.Namespace) -> int:
         )
         audit_target = args.strip_paste_out
 
+    roi_tuple: tuple[float, float, float, float] | None = None
+    if getattr(args, "roi", ""):
+        parts = [tok.strip() for tok in str(args.roi).split(",") if tok.strip()]
+        if len(parts) != 4:
+            raise SystemExit("--roi requires 4 comma-separated numbers: XMIN,YMIN,XMAX,YMAX")
+        try:
+            rx0, ry0, rx1, ry1 = (float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3]))
+        except ValueError as exc:
+            raise SystemExit(f"Invalid --roi coordinates {args.roi!r}: {exc}") from exc
+        if rx0 > rx1 or ry0 > ry1:
+            raise SystemExit(f"Invalid --roi {args.roi!r}: expected XMIN<=XMAX and YMIN<=YMAX")
+        roi_tuple = (rx0, ry0, rx1, ry1)
+
     report = audit_gerber_dir(
         audit_target,
         copper_oz=args.copper_oz,
@@ -1245,6 +1258,8 @@ def _cmd_gerber_audit(args: argparse.Namespace) -> int:
         board=board,
         paste_free_refs=strip_refs or None,
         paste_free_dnp=strip_dnp,
+        max_findings_per_kind=args.max_per_kind,
+        roi=roi_tuple,
     )
     if strip_rep is not None:
         report["paste_strip"] = strip_rep
@@ -1259,6 +1274,10 @@ def _cmd_gerber_audit(args: argparse.Namespace) -> int:
         "error_count": report["error_count"],
         "warning_count": report["warning_count"],
         "info_count": report.get("info_count", 0),
+        "truncated": report.get("truncated", False),
+        "total_untruncated_findings": report.get("total_untruncated_findings", len(report["findings"])),
+        "untruncated_counts": report.get("untruncated_counts", {}),
+        "roi": report.get("roi"),
         "findings_sample": report["findings"][:20],
     }
     if strip_rep is not None:
@@ -2001,6 +2020,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ga.add_argument("--strip-paste-refs", nargs="*", default=[], help="Designators or ranges (e.g. C13 C14 R31 TP1..TP3) to verify/strip from GTP/GBP paste")
     p_ga.add_argument("--strip-paste-dnp", action="store_true", help="Also verify/strip all DNP components marked in --board-json from GTP/GBP paste")
     p_ga.add_argument("--strip-paste-out", default="", help="Output directory or .zip path for paste-stripped Gerber package (audited after stripping)")
+    p_ga.add_argument("--max-per-kind", type=int, default=50, help="Maximum findings emitted per (code, layer) bucket; set 0 to disable truncation (default: 50)")
+    p_ga.add_argument("--roi", default="", help="Optional Gerber bounding box XMIN,YMIN,XMAX,YMAX (mm) to audit a local ECO region")
     p_ga.add_argument("-o", "--output", default="")
     p_ga.set_defaults(func=_cmd_gerber_audit)
 

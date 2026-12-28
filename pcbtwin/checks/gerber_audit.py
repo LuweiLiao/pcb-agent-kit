@@ -37,7 +37,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import nearest_points, unary_union
 from shapely.strtree import STRtree
 
@@ -228,13 +228,53 @@ def audit_gerber_geometry(
     paste_free_points: list[dict[str, Any]] | None = None,
     min_feature_area_mm2: float = 0.002,
     max_findings_per_kind: int = 50,
+    roi: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
     """Run real-manufacturing morphological & clearance checks on polarity-merged geometries."""
     findings: list[dict[str, Any]] = []
+    untruncated_counts: dict[str, int] = {}
+    untruncated_by_code: dict[str, int] = {}
+    truncated_buckets: dict[str, int] = {}
     drills = drills or []
     mask_layers = mask_layers or {}
     paste_layers = paste_layers or {}
     silk_layers = silk_layers or {}
+
+    roi_bounds: tuple[float, float, float, float] | None = None
+    roi_box: Any = None
+    if roi is not None:
+        rx0, ry0, rx1, ry1 = (float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3]))
+        if rx0 > rx1 or ry0 > ry1:
+            raise ValueError(f"Invalid Gerber ROI (expected xmin<=xmax, ymin<=ymax): {roi}")
+        roi_bounds = (rx0, ry0, rx1, ry1)
+        roi_box = box(rx0, ry0, rx1, ry1)
+
+    def _pt_in_roi(px: float, py: float) -> bool:
+        if roi_bounds is None:
+            return True
+        return (
+            roi_bounds[0] - 1e-6 <= px <= roi_bounds[2] + 1e-6
+            and roi_bounds[1] - 1e-6 <= py <= roi_bounds[3] + 1e-6
+        )
+
+    def _seg_in_roi(x1: float, y1: float, x2: float, y2: float) -> bool:
+        if roi_box is None:
+            return True
+        if _pt_in_roi(x1, y1) or _pt_in_roi(x2, y2):
+            return True
+        return bool(roi_box.intersects(LineString([(x1, y1), (x2, y2)])))
+
+    def _emit_bucket(bucket_key: str, code: str, items: list[dict[str, Any]], *, cap: bool = True) -> None:
+        if not items:
+            return
+        total_n = len(items)
+        untruncated_counts[bucket_key] = untruncated_counts.get(bucket_key, 0) + total_n
+        untruncated_by_code[code] = untruncated_by_code.get(code, 0) + total_n
+        if cap and max_findings_per_kind > 0 and total_n > max_findings_per_kind:
+            truncated_buckets[bucket_key] = total_n - max_findings_per_kind
+            findings.extend(items[:max_findings_per_kind])
+        else:
+            findings.extend(items)
 
     plated_bores = [
         (float(d["x"]), float(d["y"]), float(d["dia"]) * 0.5)
@@ -261,7 +301,7 @@ def audit_gerber_geometry(
             closed = geom.buffer(r_gap, quad_segs=8).buffer(-r_gap, quad_segs=8)
             slits = closed.difference(geom)
             # Exclude tiny corner-rounding artifacts by checking area & inner erosion
-            cnt = 0
+            slit_cands: list[dict[str, Any]] = []
             for poly in _iter_polygons(slits):
                 if poly.area < min_feature_area_mm2:
                     continue
@@ -271,7 +311,9 @@ def audit_gerber_geometry(
                 if span < min_copper_gap_mm * 0.85:
                     continue
                 c = poly.centroid
-                findings.append(
+                if not _pt_in_roi(c.x, c.y):
+                    continue
+                slit_cands.append(
                     {
                         "code": "COPPER_MICRO_SLIT",
                         "severity": "warning",
@@ -287,16 +329,15 @@ def audit_gerber_geometry(
                         ),
                     }
                 )
-                cnt += 1
-                if cnt >= max_findings_per_kind:
-                    break
+            slit_cands.sort(key=lambda item: (-item["area_mm2"], -item["span_mm"], item["x"], item["y"]))
+            _emit_bucket(f"COPPER_MICRO_SLIT:{lname}", "COPPER_MICRO_SLIT", slit_cands)
 
         # Narrow copper necks / slivers:
         # (a) Same-polygon boundary-ring pairwise STRtree check catches short anti-pad-pinched
         #     hairline bridges on ground & split power planes whose opening cusp area is tiny;
         # (b) Morphological opening catches single-ring self-pinched slivers and sub-width stubs.
         if min_copper_neck_mm > 0:
-            cnt = 0
+            neck_cands: list[dict[str, Any]] = []
             recorded_neck_pts: list[tuple[float, float]] = []
             dedup_r = max(min_copper_neck_mm, 0.20)
             clean_g = geom.buffer(0.005, quad_segs=4).buffer(-0.005, quad_segs=4)
@@ -328,12 +369,14 @@ def audit_gerber_geometry(
                             continue
                         ring_hits.append((dist, 0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y)))
 
-            ring_hits.sort(key=lambda item: item[0])
+            ring_hits.sort(key=lambda item: (round(item[0], 5), round(item[1], 4), round(item[2], 4)))
             for dist, mx, my in ring_hits:
                 if any(math.hypot(mx - rx, my - ry) <= dedup_r for rx, ry in recorded_neck_pts):
                     continue
                 recorded_neck_pts.append((mx, my))
-                findings.append(
+                if not _pt_in_roi(mx, my):
+                    continue
+                neck_cands.append(
                     {
                         "code": "COPPER_NARROW_NECK",
                         "severity": "warning",
@@ -351,48 +394,47 @@ def audit_gerber_geometry(
                         ),
                     }
                 )
-                cnt += 1
-                if cnt >= max_findings_per_kind:
-                    break
 
-            if cnt < max_findings_per_kind:
-                r_neck = min_copper_neck_mm * 0.5
-                opened = geom.buffer(-r_neck, quad_segs=8).buffer(r_neck, quad_segs=8)
-                necks = geom.difference(opened)
-                morph_dedup_r = max(min_copper_neck_mm * 1.5, 0.25)
-                for poly in _iter_polygons(necks):
-                    if poly.area < min_feature_area_mm2 * 2.0:
-                        continue
-                    minx, miny, maxx, maxy = poly.bounds
-                    span = max(maxx - minx, maxy - miny)
-                    if span < min_copper_neck_mm * 1.2:
-                        continue
-                    c = poly.centroid
-                    if any(math.hypot(c.x - rx, c.y - ry) <= morph_dedup_r for rx, ry in recorded_neck_pts):
-                        continue
-                    findings.append(
-                        {
-                            "code": "COPPER_NARROW_NECK",
-                            "severity": "warning",
-                            "layer": lname,
-                            "x": round(c.x, 4),
-                            "y": round(c.y, 4),
-                            "area_mm2": round(poly.area, 5),
-                            "span_mm": round(span, 4),
-                            "limit_mm": min_copper_neck_mm,
-                            "message": (
-                                f"{lname}: narrow copper sliver/neck (<{min_copper_neck_mm:.3f} mm) at "
-                                f"({c.x:.2f}, {c.y:.2f}), span={span:.3f} mm."
-                            ),
-                        }
-                    )
-                    cnt += 1
-                    if cnt >= max_findings_per_kind:
-                        break
+            r_neck = min_copper_neck_mm * 0.5
+            opened = geom.buffer(-r_neck, quad_segs=8).buffer(r_neck, quad_segs=8)
+            necks = geom.difference(opened)
+            morph_dedup_r = max(min_copper_neck_mm * 1.5, 0.25)
+            morph_cands: list[dict[str, Any]] = []
+            for poly in _iter_polygons(necks):
+                if poly.area < min_feature_area_mm2 * 2.0:
+                    continue
+                minx, miny, maxx, maxy = poly.bounds
+                span = max(maxx - minx, maxy - miny)
+                if span < min_copper_neck_mm * 1.2:
+                    continue
+                c = poly.centroid
+                if any(math.hypot(c.x - rx, c.y - ry) <= morph_dedup_r for rx, ry in recorded_neck_pts):
+                    continue
+                if not _pt_in_roi(c.x, c.y):
+                    continue
+                morph_cands.append(
+                    {
+                        "code": "COPPER_NARROW_NECK",
+                        "severity": "warning",
+                        "layer": lname,
+                        "x": round(c.x, 4),
+                        "y": round(c.y, 4),
+                        "area_mm2": round(poly.area, 5),
+                        "span_mm": round(span, 4),
+                        "limit_mm": min_copper_neck_mm,
+                        "message": (
+                            f"{lname}: narrow copper sliver/neck (<{min_copper_neck_mm:.3f} mm) at "
+                            f"({c.x:.2f}, {c.y:.2f}), span={span:.3f} mm."
+                        ),
+                    }
+                )
+            morph_cands.sort(key=lambda item: (-item["area_mm2"], -item["span_mm"], item["x"], item["y"]))
+            neck_cands.extend(morph_cands)
+            _emit_bucket(f"COPPER_NARROW_NECK:{lname}", "COPPER_NARROW_NECK", neck_cands)
 
     # 2. Drill-to-drill (and G85 slot-to-drill) wall spacing
     if len(drills) >= 2 and min_drill_gap_mm > 0:
-        d_cnt = 0
+        drill_cands: list[dict[str, Any]] = []
         slot_shapes: dict[int, Any] = {}
         for idx, d in enumerate(drills):
             if d.get("slot"):
@@ -416,6 +458,8 @@ def audit_gerber_geometry(
                     continue
                 if by0 - ay1 > min_drill_gap_mm or ay0 - by1 > min_drill_gap_mm:
                     continue
+                if not _seg_in_roi(float(a["x"]), float(a["y"]), float(b["x"]), float(b["y"])):
+                    continue
                 if i not in slot_shapes and j not in slot_shapes:
                     dist = math.hypot(a["x"] - b["x"], a["y"] - b["y"])
                     gap = dist - (ra + b["dia"] * 0.5)
@@ -427,7 +471,7 @@ def audit_gerber_geometry(
                     else:
                         gap = float(ga.distance(gb))
                 if gap < min_drill_gap_mm - 1e-4:
-                    findings.append(
+                    drill_cands.append(
                         {
                             "code": "DRILL_TO_DRILL_SPACING",
                             "severity": "error",
@@ -446,11 +490,8 @@ def audit_gerber_geometry(
                             ),
                         }
                     )
-                    d_cnt += 1
-                    if d_cnt >= max_findings_per_kind:
-                        break
-            if d_cnt >= max_findings_per_kind:
-                break
+        drill_cands.sort(key=lambda item: (item["gap_mm"], item["x1"], item["y1"], item["x2"], item["y2"]))
+        _emit_bucket("DRILL_TO_DRILL_SPACING", "DRILL_TO_DRILL_SPACING", drill_cands)
 
     # 3. Plated drill annular ring & castellated half-hole tangential ring check
     outer_layers = {k: v for k, v in copper_layers.items() if k.upper() in {"TOP", "BOT", "GTL", "GBL"}}
@@ -461,9 +502,14 @@ def audit_gerber_geometry(
     for lname, cu in sorted(outer_layers.items()):
         if cu is None or cu.is_empty:
             continue
-        r_cnt = 0
+        ring_cands_by_code: dict[str, list[dict[str, Any]]] = {
+            "ANNULAR_RING_VIOLATION": [],
+            "CASTELLATED_RING_VIOLATION": [],
+        }
         for d in drills:
             if not d.get("plated", True):
+                continue
+            if not _pt_in_roi(float(d["x"]), float(d["y"])):
                 continue
             r_hole = d["dia"] * 0.5
             if d.get("slot"):
@@ -489,9 +535,8 @@ def audit_gerber_geometry(
                 continue
             missing = test_zone.difference(cu)
             if missing.area > 0.003:
-                # Estimate minimum actual ring width via distance from hole rim to copper boundary
                 code = "CASTELLATED_RING_VIOLATION" if is_castellated else "ANNULAR_RING_VIOLATION"
-                findings.append(
+                ring_cands_by_code[code].append(
                     {
                         "code": code,
                         "severity": "error",
@@ -507,9 +552,10 @@ def audit_gerber_geometry(
                         ),
                     }
                 )
-                r_cnt += 1
-                if r_cnt >= max_findings_per_kind:
-                    break
+        for code in ("ANNULAR_RING_VIOLATION", "CASTELLATED_RING_VIOLATION"):
+            cands = ring_cands_by_code[code]
+            cands.sort(key=lambda item: (-item["missing_area_mm2"], item["x"], item["y"]))
+            _emit_bucket(f"{code}:{lname}", code, cands)
 
     # 4. Soldermask bridge width check (gap between adjacent mask openings)
     for mname, mgeom in sorted(mask_layers.items()):
@@ -518,7 +564,7 @@ def audit_gerber_geometry(
         r_br = min_mask_bridge_mm * 0.5
         closed = mgeom.buffer(r_br, quad_segs=8).buffer(-r_br, quad_segs=8)
         bridges = closed.difference(mgeom)
-        b_cnt = 0
+        bridge_cands: list[dict[str, Any]] = []
         for poly in _iter_polygons(bridges):
             if poly.area < min_feature_area_mm2:
                 continue
@@ -527,7 +573,9 @@ def audit_gerber_geometry(
             if span < min_mask_bridge_mm * 0.85:
                 continue
             c = poly.centroid
-            findings.append(
+            if not _pt_in_roi(c.x, c.y):
+                continue
+            bridge_cands.append(
                 {
                     "code": "MASK_BRIDGE_VIOLATION",
                     "severity": "warning",
@@ -542,14 +590,16 @@ def audit_gerber_geometry(
                     ),
                 }
             )
-            b_cnt += 1
-            if b_cnt >= max_findings_per_kind:
-                break
+        bridge_cands.sort(key=lambda item: (-item["area_mm2"], item["x"], item["y"]))
+        _emit_bucket(f"MASK_BRIDGE_VIOLATION:{mname}", "MASK_BRIDGE_VIOLATION", bridge_cands)
 
     # 5. Forbidden paste check (spring-pin/testpoint/DNP pads must have 0 paste)
+    paste_cands_by_layer: dict[str, list[dict[str, Any]]] = {}
     for pf in paste_free_points or []:
         side = str(pf.get("side", "TOP")).upper()
         px, py = float(pf["x"]), float(pf["y"])
+        if not _pt_in_roi(px, py):
+            continue
         rad = float(pf.get("radius_mm", 0.45))
         probe = Point(px, py).buffer(rad, quad_segs=16)
         for pname, pgeom in paste_layers.items():
@@ -557,7 +607,7 @@ def audit_gerber_geometry(
                 if pgeom is not None and not pgeom.is_empty:
                     ov = pgeom.intersection(probe)
                     if ov.area > 0.001:
-                        findings.append(
+                        paste_cands_by_layer.setdefault(pname, []).append(
                             {
                                 "code": "PASTE_ON_FORBIDDEN_PAD",
                                 "severity": "error",
@@ -572,6 +622,13 @@ def audit_gerber_geometry(
                                 ),
                             }
                         )
+    for pname in sorted(paste_cands_by_layer):
+        _emit_bucket(
+            f"PASTE_ON_FORBIDDEN_PAD:{pname}",
+            "PASTE_ON_FORBIDDEN_PAD",
+            paste_cands_by_layer[pname],
+            cap=False,
+        )
 
     # 6. Silkscreen overlapping or grazing tented/plugged via drill holes (dimple broken-ink risk)
     if silk_layers and drills and min_plugged_via_silk_gap_mm >= 0:
@@ -594,9 +651,11 @@ def audit_gerber_geometry(
             _mname, mgeom = m_entry
             if sgeom is None or sgeom.is_empty:
                 continue
-            s_cnt = 0
+            silk_cands: list[dict[str, Any]] = []
             for d in drills:
                 if not d.get("plated", True) or d.get("slot"):
+                    continue
+                if not _pt_in_roi(float(d["x"]), float(d["y"])):
                     continue
                 dia = float(d["dia"])
                 if dia <= 0 or dia > 0.65:
@@ -613,7 +672,7 @@ def audit_gerber_geometry(
                     continue
                 gap_mm = 0.0 if sgeom.intersects(hole_poly) else float(sgeom.distance(hole_poly))
                 if gap_mm < min_plugged_via_silk_gap_mm - 1e-5:
-                    findings.append(
+                    silk_cands.append(
                         {
                             "code": "SILK_ON_PLUGGED_VIA_HOLE",
                             "severity": "warning",
@@ -630,9 +689,8 @@ def audit_gerber_geometry(
                             ),
                         }
                     )
-                    s_cnt += 1
-                    if s_cnt >= max_findings_per_kind:
-                        break
+            silk_cands.sort(key=lambda item: (item["gap_mm"], item["x"], item["y"]))
+            _emit_bucket(f"SILK_ON_PLUGGED_VIA_HOLE:{sname}", "SILK_ON_PLUGGED_VIA_HOLE", silk_cands)
 
     # 7. Plated via drills inside solder-paste openings (VIPPO / resin-plug + copper-cap verification)
     via_in_paste_count = 0
@@ -662,6 +720,8 @@ def audit_gerber_geometry(
             for d in drills:
                 if not d.get("plated", True) or d.get("slot"):
                     continue
+                if not _pt_in_roi(float(d["x"]), float(d["y"])):
+                    continue
                 dia = float(d["dia"])
                 if dia <= 0 or dia > max_vippo_via_dia_mm:
                     continue
@@ -679,21 +739,26 @@ def audit_gerber_geometry(
                     sample_coords.append({"x": round(float(d["x"]), 4), "y": round(float(d["y"]), 4), "dia": round(dia, 4)})
             if layer_hits > 0:
                 via_in_paste_count += layer_hits
-                findings.append(
-                    {
-                        "code": "VIA_IN_PASTE_VIPPO_NOTICE",
-                        "severity": "info",
-                        "layer": pname,
-                        "count": layer_hits,
-                        "opposite_tented_count": opp_tented_cnt,
-                        "max_via_dia_mm": max_vippo_via_dia_mm,
-                        "sample_coords": sample_coords,
-                        "message": (
-                            f"{pname}: {layer_hits} plated via drill(s) (D<={max_vippo_via_dia_mm:.2f} mm) "
-                            f"overlap solder-paste openings ({opp_tented_cnt} opposite-side tented); "
-                            f"confirm resin-plug + copper-cap (VIPPO) on the fab order to prevent solder wicking."
-                        ),
-                    }
+                _emit_bucket(
+                    f"VIA_IN_PASTE_VIPPO_NOTICE:{pname}",
+                    "VIA_IN_PASTE_VIPPO_NOTICE",
+                    [
+                        {
+                            "code": "VIA_IN_PASTE_VIPPO_NOTICE",
+                            "severity": "info",
+                            "layer": pname,
+                            "count": layer_hits,
+                            "opposite_tented_count": opp_tented_cnt,
+                            "max_via_dia_mm": max_vippo_via_dia_mm,
+                            "sample_coords": sample_coords,
+                            "message": (
+                                f"{pname}: {layer_hits} plated via drill(s) (D<={max_vippo_via_dia_mm:.2f} mm) "
+                                f"overlap solder-paste openings ({opp_tented_cnt} opposite-side tented); "
+                                f"confirm resin-plug + copper-cap (VIPPO) on the fab order to prevent solder wicking."
+                            ),
+                        }
+                    ],
+                    cap=False,
                 )
 
     err_count = sum(1 for f in findings if f["severity"] == "error")
@@ -710,6 +775,13 @@ def audit_gerber_geometry(
         "error_count": err_count,
         "warning_count": warn_count,
         "info_count": info_count,
+        "max_findings_per_kind": max_findings_per_kind,
+        "roi": [round(v, 4) for v in roi_bounds] if roi_bounds is not None else None,
+        "truncated": bool(truncated_buckets),
+        "total_untruncated_findings": sum(untruncated_by_code.values()),
+        "untruncated_counts": untruncated_counts,
+        "untruncated_by_code": untruncated_by_code,
+        "truncated_omitted_counts": truncated_buckets,
         "findings": findings,
     }
 
@@ -1247,6 +1319,8 @@ def audit_gerber_dir(
     board: dict[str, Any] | None = None,
     paste_free_refs: list[str] | set[str] | tuple[str, ...] | None = None,
     paste_free_dnp: bool = False,
+    max_findings_per_kind: int = 50,
+    roi: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
     """Auto-discover RS-274X & Excellon DRL files in a directory or ``.zip`` and run ``audit_gerber_geometry``."""
     src_path = Path(gerber_dir)
@@ -1306,6 +1380,8 @@ def audit_gerber_dir(
             min_mask_bridge_mm=min_mask_bridge_mm,
             min_plugged_via_silk_gap_mm=min_plugged_via_silk_gap_mm,
             paste_free_points=merged_pf or None,
+            max_findings_per_kind=max_findings_per_kind,
+            roi=roi,
         )
     res["gerber_dir"] = str(src_path)
     res["copper_oz"] = copper_oz
