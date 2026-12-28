@@ -42,7 +42,11 @@ from pcbtwin.checks._geom import (
 _PLUS_MINUS_RE = re.compile(r"^(.*(?:D|TX|RX|CLK|DAT|DATA|MDI\d*|LAN\d*|LVDS\d*|HDMI\d*|ETH\d*|PCIE\d*|USB\d*)[A-Z0-9_]*)\+$", re.IGNORECASE)
 _GEN_PLUS_RE = re.compile(r"^(.*[A-Z0-9_])\+$", re.IGNORECASE)
 _INFIX_PLUS_MINUS_RE = re.compile(
-    r"^((?:[^+]*[_-])?(?:D|I|TX|RX|CLK|CK|DAT|DATA|SDAT|IN|OUT|AIN|DIFF|CAN|LIN|LVDS|HDMI|ETH|MDI|LAN|PCIE|USB|SENSE|SNS|ISNS|VSNS|CH|SIG)\d*)\+([A-Z0-9][A-Z0-9_]*)$",
+    r"^((?:[^+]*[_-])?(?:D|I|TX|RX|CLK|CK|DAT|DATA|SDAT|IN|OUT|AIN|DIFF|CAN|LIN|LVDS|HDMI|ETH|MDI|LAN|PCIE|USB|SENSE|SNS|ISNS|VSNS|CH|SIG)\d*)\+([A-Z0-9_][A-Z0-9_]*)$",
+    re.IGNORECASE,
+)
+_INFIX_PIN_SUFFIX_RE = re.compile(
+    r"^((?:[^+-]*[_-])?(?:D|I|TX|RX|CLK|CK|DAT|DATA|SDAT|IN|OUT|AIN|DIFF|CAN|LIN|LVDS|HDMI|ETH|MDI|LAN|PCIE|USB|SENSE|SNS|ISNS|VSNS|CH|SIG)\d*)([+-])_([A-Z0-9][A-Z0-9_]*)$",
     re.IGNORECASE,
 )
 _INFIX_PWR_SFX_RE = re.compile(
@@ -60,10 +64,15 @@ _SERDES_ROLE_P_RE = re.compile(r"^(.*(?:^|[_-])(?:TX|RX)\d*)P(\d*)$", re.IGNOREC
 _SERDES_PORT_LETTER_P_RE = re.compile(r"^(.*(?:^|[_-])(?:TX|RX)\d*)P([A-D])$", re.IGNORECASE)
 _ROLE_P_RE = re.compile(r"^(.*(?:RX|TX|CK|CLK|IN|OUT|AUX|LANE|SDAT|DATA|DAT|D|CH)\d*)P(\d*)$", re.IGNORECASE)
 _TR_P_RE = re.compile(r"^(.*[_-])([TR])P(\d*)$", re.IGNORECASE)
+_TR_NON_TRANSCEIVER_STEM_RE = re.compile(
+    r"(?:^|[_-])(?:SPK|SPEAKER|HP|HEADPHONE|EAR|BUZ|BEEP|AMP|LOUDSPK)\d*(?:$|[_-])",
+    re.IGNORECASE,
+)
 _NET_ROLE_P_RE = re.compile(
     r"^(.*(?:MDI|ETH|LAN|PHY|SGMII|RGMII|RMII|MII)\d*[_-]?[TR]?)P(\d*)$",
     re.IGNORECASE,
 )
+_LANE_LETTER_P_RE = re.compile(r"^(.+[_-])([A-D])P(\d*)$", re.IGNORECASE)
 _UNDERSCORE_P_RE = re.compile(r"^(.+)_P(\d*)$", re.IGNORECASE)
 _UNDERSCORE_POS_RE = re.compile(r"^(.+)_POS(\d*)$", re.IGNORECASE)
 _CAN_H_RE = re.compile(r"^(.*(?:CAN|RS485|485)[0-9_]*)H(\d*)$", re.IGNORECASE)
@@ -76,6 +85,33 @@ _CLK_AB_RE = re.compile(
     re.IGNORECASE,
 )
 _TYPEC_PKG_RE = re.compile(r"TYPE.?C|USB.?C", re.IGNORECASE)
+_USB_PKG_RE = re.compile(r"USB", re.IGNORECASE)
+_TYPEC_SKIP_NET_RE = re.compile(r"^(?:\$|SHIELD\d*$|SHD\d*$|FG\d*$|PE$)", re.IGNORECASE)
+_TYPEC_SHIELD_NET_RE = re.compile(r"^(?:SHIELD\d*$|SHD\d*$|FG\d*$|PE$)", re.IGNORECASE)
+
+
+def _is_typec_receptacle(pkg: str, pads: list[dict[str, Any]] | None = None) -> bool:
+    """Return True for USB Type-C receptacles by package name or generic 2+2 pin topology.
+
+    Numeric-pin USB-C footprints lacking a literal ``TYPE-C``/``USB-C`` tag are detected
+    structurally when ``pkg`` contains ``USB``, the component has ``>= 10`` pads, and at
+    least two distinct non-power/non-GND/non-shield signal nets each appear on exactly two
+    pins (dual-face ``D+``/``D-`` symmetry). Non-USB IC/BGA packages are excluded.
+    """
+    if _TYPEC_PKG_RE.search(pkg or ""):
+        return True
+    if not pkg or not _USB_PKG_RE.search(pkg) or not pads or len(pads) < 10:
+        return False
+    net_pins: dict[str, set[str]] = collections.defaultdict(set)
+    for pd in pads:
+        net = str(pd.get("net") or "").strip()
+        if not net or _TYPEC_SKIP_NET_RE.match(net) or _NON_SIGNAL_NET_RE.search(net):
+            continue
+        pin = str(pd.get("pin") or "").strip().upper()
+        if pin:
+            net_pins[net].add(pin)
+    dup_sig_count = sum(1 for pins in net_pins.values() if len(pins) == 2)
+    return dup_sig_count >= 2
 
 
 def _pair_candidates(net_name: str) -> list[str]:
@@ -87,17 +123,19 @@ def _pair_candidates(net_name: str) -> list[str]:
             cands.append(cand)
 
     m = _PLUS_MINUS_RE.match(net_name) or _GEN_PLUS_RE.match(net_name)
-    if m:
+    if m and not _NON_SIGNAL_NET_RE.search(net_name):
         _add(m.group(1) + "-")
     elif "+" in net_name and not _NON_SIGNAL_NET_RE.search(net_name):
         mi = _INFIX_PLUS_MINUS_RE.match(net_name)
         if mi:
             pre, sfx = mi.group(1), mi.group(2)
+            sfx_core = sfx.lstrip("_")
             cand = f"{pre}-{sfx}"
             if (
-                not _INFIX_PWR_SFX_RE.match(sfx)
+                sfx_core
+                and not _INFIX_PWR_SFX_RE.match(sfx_core)
                 and not _NON_SIGNAL_NET_RE.search(pre)
-                and (sfx.isdigit() or not _NON_SIGNAL_NET_RE.search(sfx))
+                and (sfx_core.isdigit() or not _NON_SIGNAL_NET_RE.search(sfx_core))
                 and not _NON_SIGNAL_NET_RE.search(cand)
             ):
                 _add(cand)
@@ -144,11 +182,16 @@ def _pair_candidates(net_name: str) -> list[str]:
     m = _TR_P_RE.match(net_name)
     if m:
         pre, role, sfx = m.group(1), m.group(2), m.group(3)
-        _add(f"{pre}{role}N{sfx}")
+        if not _TR_NON_TRANSCEIVER_STEM_RE.search(pre):
+            _add(f"{pre}{role}N{sfx}")
     m = _NET_ROLE_P_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
         _add(f"{pre}N{sfx}")
+    m = _LANE_LETTER_P_RE.match(net_name)
+    if m and not _NON_SIGNAL_NET_RE.search(net_name):
+        pre, lane, sfx = m.group(1), m.group(2), m.group(3)
+        _add(f"{pre}{lane}N{sfx}")
     m = _UNDERSCORE_P_RE.match(net_name)
     if m:
         pre, sfx = m.group(1), m.group(2)
@@ -176,8 +219,8 @@ _XTAL_EXCLUDE_RE = re.compile(r"(?:^|_)(?:XTAL|XOSC|OSC\d*)(?:_|$)", re.IGNORECA
 _PASSIVE_REF_RE = re.compile(r"^([CR])\d+[A-Z]?$", re.IGNORECASE)
 _NON_SIGNAL_NET_RE = re.compile(
     r"^(?:A|D|P|S)?GND\d*$|^CHASSIS$|^EARTH$|^NC$|^DNP$|^OPEN$|"
-    r"^(?:[A-Z]*V(?:DD|CC|SS|BUS|BAT|IN|OUT|SYS|REF|CORE|CAP)[A-Z0-9_]*)$|"
-    r"^\+?\d+(?:[._V]\d+)?V?\d*$|^PWR(?:_|$)|"
+    r"^(?:[A-Z]*V(?:DD|CC|SS|BUS|BAT|IN|OUT|SYS|REF|CORE|CAP)[A-Z0-9_]*[+-]?)$|"
+    r"^\+?\d+(?:[._V]\d+)?V?\d*$|^PWR(?:[+-]|_|$)|"
     r"(?:^|_)(?:GND|AGND|DGND|PGND|VSS|VDD|VCC|AVDD|DVDD|PVDD|VBUS|VBAT|VREF|NC|3V3|5V|1V8|1V2|1V0|0V9|12V|24V)(?:_|$)",
     re.IGNORECASE,
 )
@@ -383,13 +426,19 @@ def auto_detect_diff_pairs(
     used: set[str] = set()
 
     for n in all_nets:
-        if n in used or _XTAL_EXCLUDE_RE.search(n):
+        if n in used or _XTAL_EXCLUDE_RE.search(n) or _NON_SIGNAL_NET_RE.search(n):
             continue
         if active_nets is not None and n not in active_nets:
             continue
         for cand in _pair_candidates(n):
             match = cand if cand in present else by_lower.get(cand.lower())
-            if not match or match == n or match in used or _XTAL_EXCLUDE_RE.search(match):
+            if (
+                not match
+                or match == n
+                or match in used
+                or _XTAL_EXCLUDE_RE.search(match)
+                or _NON_SIGNAL_NET_RE.search(match)
+            ):
                 continue
             if active_nets is not None and match not in active_nets:
                 continue
@@ -397,6 +446,138 @@ def auto_detect_diff_pairs(
             used.add(n)
             used.add(match)
             break
+
+    # Pass 2: pin-suffixed infix +/- pairs (e.g. <STEM>+_<PIN_A> / <STEM>-_<PIN_B>)
+    # Matched only when a unique 1:1 (+, -) stem pair remains unused and passes signal guards.
+    stem_groups: dict[str, dict[str, list[str]]] = collections.defaultdict(lambda: {"+": [], "-": []})
+    for n in all_nets:
+        if n in used or _XTAL_EXCLUDE_RE.search(n) or _NON_SIGNAL_NET_RE.search(n):
+            continue
+        if active_nets is not None and n not in active_nets:
+            continue
+        mi = _INFIX_PIN_SUFFIX_RE.match(n)
+        if not mi:
+            continue
+        stem, sign, sfx = mi.group(1), mi.group(2), mi.group(3)
+        if (
+            _NON_SIGNAL_NET_RE.search(stem)
+            or _INFIX_PWR_SFX_RE.match(sfx)
+            or (not sfx.isdigit() and _NON_SIGNAL_NET_RE.search(sfx))
+        ):
+            continue
+        stem_groups[stem.lower()][sign].append(n)
+    for stem_key in sorted(stem_groups):
+        pos_list = [x for x in stem_groups[stem_key]["+"] if x not in used]
+        neg_list = [x for x in stem_groups[stem_key]["-"] if x not in used]
+        if len(pos_list) == 1 and len(neg_list) == 1:
+            p_net, n_net = pos_list[0], neg_list[0]
+            if p_net != n_net:
+                pairs.append((p_net, n_net))
+                used.add(p_net)
+                used.add(n_net)
+
+    # Pass 3: structural Type-C receptacle A6==B6 & A7==B7 and numeric-pin 2+2 pairs
+    # (guarded against IC/BGA packages, already-paired connectors, and wide-span VBUS pins).
+    if comps:
+        for ref in sorted(comps):
+            comp = comps[ref]
+            if not isinstance(comp, dict):
+                continue
+            pkg = str(comp.get("pkg") or "")
+            comp_pads = comp.get("pads") or []
+            if not _is_typec_receptacle(pkg, comp_pads):
+                continue
+            pin_map = {
+                str(pd.get("pin") or "").strip().upper(): str(pd.get("net") or "").strip()
+                for pd in comp_pads
+            }
+            if {"A6", "B6", "A7", "B7"} <= pin_map.keys():
+                np_cand, nn_cand = pin_map["A6"], pin_map["A7"]
+                if (
+                    not np_cand
+                    or not nn_cand
+                    or np_cand == nn_cand
+                    or pin_map["B6"] != np_cand
+                    or pin_map["B7"] != nn_cand
+                ):
+                    continue
+                if np_cand in used or nn_cand in used:
+                    continue
+                if _XTAL_EXCLUDE_RE.search(np_cand) or _XTAL_EXCLUDE_RE.search(nn_cand):
+                    continue
+                if _NON_SIGNAL_NET_RE.search(np_cand) or _NON_SIGNAL_NET_RE.search(nn_cand):
+                    continue
+                if active_nets is not None and (np_cand not in active_nets or nn_cand not in active_nets):
+                    continue
+                pairs.append((np_cand, nn_cand))
+                used.add(np_cand)
+                used.add(nn_cand)
+                continue
+
+            # Pass 3b: numeric-pin Type-C receptacle (e.g. 16P dual-face connectors with 2+2 D+/D- pins).
+            # Allows anonymous auto-generated nets ($...) while excluding power/GND/shield/xtal nets
+            # and rejecting outer wide-span duplicate pins (e.g. VBUS) by geometric span & pairing cost.
+            if len(comp_pads) < 10:
+                continue
+            net_to_pins: dict[str, dict[str, tuple[float, float]]] = collections.defaultdict(dict)
+            for pd in comp_pads:
+                pnet = str(pd.get("net") or "").strip()
+                ppin = str(pd.get("pin") or "").strip().upper()
+                if not pnet or not ppin:
+                    continue
+                if (
+                    _TYPEC_SHIELD_NET_RE.match(pnet)
+                    or _XTAL_EXCLUDE_RE.search(pnet)
+                    or _NON_SIGNAL_NET_RE.search(pnet)
+                ):
+                    continue
+                px = float(pd.get("ax", pd.get("x", 0.0)))
+                py = float(pd.get("ay", pd.get("y", 0.0)))
+                net_to_pins[pnet][ppin] = (px, py)
+            dup2 = {n: pmap for n, pmap in net_to_pins.items() if len(pmap) == 2}
+            if len(dup2) < 2:
+                continue
+            # If any pair on this connector was already matched (Pass 1/2), do not touch leftover nets.
+            if any(pa in dup2 and pb in dup2 for pa, pb in pairs):
+                continue
+            cand_nets = []
+            for n in sorted(dup2):
+                if n in used:
+                    continue
+                if active_nets is not None and n not in active_nets:
+                    continue
+                pts = list(dup2[n].values())
+                span_mm = math.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1])
+                if span_mm <= 4.0:
+                    cand_nets.append(n)
+            if len(cand_nets) < 2:
+                continue
+            scored: list[tuple[float, str, str]] = []
+            for i in range(len(cand_nets)):
+                n1 = cand_nets[i]
+                p1 = list(dup2[n1].values())
+                for j in range(i + 1, len(cand_nets)):
+                    n2 = cand_nets[j]
+                    p2 = list(dup2[n2].values())
+                    d_dir = math.hypot(p1[0][0] - p2[0][0], p1[0][1] - p2[0][1]) + math.hypot(
+                        p1[1][0] - p2[1][0], p1[1][1] - p2[1][1]
+                    )
+                    d_crs = math.hypot(p1[0][0] - p2[1][0], p1[0][1] - p2[1][1]) + math.hypot(
+                        p1[1][0] - p2[0][0], p1[1][1] - p2[0][1]
+                    )
+                    cost = min(d_dir, d_crs)
+                    if cost <= 3.0:
+                        scored.append((cost, n1, n2))
+            if not scored:
+                continue
+            scored.sort()
+            if len(scored) > 1 and abs(scored[1][0] - scored[0][0]) < 1e-4:
+                continue
+            _, np_cand, nn_cand = scored[0]
+            pairs.append((np_cand, nn_cand))
+            used.add(np_cand)
+            used.add(nn_cand)
+
     if comps:
         _extend_via_series_passives(pairs, used, comps, active_nets=active_nets)
     return pairs
@@ -1194,6 +1375,7 @@ def _find_typec_ab_connector(
     pads_n: list[dict[str, Any]],
     *,
     comp_pkgs: dict[str, str] | None = None,
+    typec_refs: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """Detect a shared dual-face USB Type-C connector (``A6/B6/A7/B7`` or numeric 2+2 pins)."""
     by_ref_p: dict[str, dict[str, dict[str, Any]]] = collections.defaultdict(dict)
@@ -1230,10 +1412,11 @@ def _find_typec_ab_connector(
                 "face2": (mn["B6"], mp["B7"]),
                 "swapped": True,
             }
-    if comp_pkgs:
+    if comp_pkgs or typec_refs is not None:
         for ref in shared_refs:
-            pkg = str(comp_pkgs.get(ref) or "")
-            if not _TYPEC_PKG_RE.search(pkg):
+            pkg = str((comp_pkgs or {}).get(ref) or "")
+            is_typec = (ref in typec_refs) if typec_refs is not None else bool(_TYPEC_PKG_RE.search(pkg))
+            if not is_typec:
                 continue
             mp, mn = by_ref_p[ref], by_ref_n[ref]
             if len(mp) != 2 or len(mn) != 2:
@@ -1318,6 +1501,7 @@ def typec_ab_bridge_stats(
     ordered_layers: list[str],
     *,
     comp_pkgs: dict[str, str] | None = None,
+    typec_refs: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """Return compact dual-face bridge metrics for a single USB Type-C ``D+``/``D-`` net."""
     by_ref: dict[str, dict[str, dict[str, Any]]] = collections.defaultdict(dict)
@@ -1332,10 +1516,11 @@ def typec_ab_bridge_stats(
         if {"A7", "B7"} <= set(pmap.keys()):
             conn_ref, pair_pins = ref, ("A7", "B7")
             break
-    if conn_ref is None and comp_pkgs:
+    if conn_ref is None and (comp_pkgs or typec_refs is not None):
         for ref, pmap in sorted(by_ref.items()):
-            pkg = str(comp_pkgs.get(ref) or "")
-            if _TYPEC_PKG_RE.search(pkg) and len(pmap) == 2:
+            pkg = str((comp_pkgs or {}).get(ref) or "")
+            is_typec = (ref in typec_refs) if typec_refs is not None else bool(_TYPEC_PKG_RE.search(pkg))
+            if is_typec and len(pmap) == 2:
                 k0, k1 = sorted(pmap.keys())
                 conn_ref, pair_pins = ref, (k0, k1)
                 break
@@ -1392,6 +1577,11 @@ def check_diff_pairs(
     comp_pkgs = {
         str(ref): str(comp.get("pkg") or "")
         for ref, comp in board.get("comps", {}).items()
+    }
+    typec_refs = {
+        str(ref)
+        for ref, comp in board.get("comps", {}).items()
+        if isinstance(comp, dict) and _is_typec_receptacle(comp_pkgs.get(str(ref), ""), comp.get("pads") or [])
     }
     pads = effective_pad_geoms(board, placements)
     tracks, vias, arcs, regions = iter_merged_primitives(board, route)
@@ -1482,7 +1672,7 @@ def check_diff_pairs(
         ab = ({"A6", "B6", "A7", "B7"} <= pins.keys()
               and pins["A6"] and pins["A7"] and pins["A6"] != pins["A7"]
               and pins["A6"] == pins["B6"] and pins["A7"] == pins["B7"])
-        if not (ab or _TYPEC_PKG_RE.search(comp_pkgs[str(ref)])):
+        if not (ab or str(ref) in typec_refs):
             continue
         override = (placements or {}).get(ref)
         if override:
@@ -1552,7 +1742,7 @@ def check_diff_pairs(
             "is_typec_dual_face": False,
         }
 
-        typec = _find_typec_ab_connector(pp, pn, comp_pkgs=comp_pkgs)
+        typec = _find_typec_ab_connector(pp, pn, comp_pkgs=comp_pkgs, typec_refs=typec_refs)
         if typec is not None:
             conn_ref = typec["ref"]
             pin_mode = str(typec.get("pin_mode", "ab"))
@@ -1739,6 +1929,44 @@ def check_diff_pairs(
             report["path_length_p_mm"] = round(len_p, 4)
             report["path_length_n_mm"] = round(len_n, 4)
             report["skew_mm"] = round(skew, 4)
+            total_delta = total_p - total_n
+            report["total_length_delta_mm"] = round(total_delta, 4)
+            refs_p = {p["ref"] for p in pp}
+            refs_n = {p["ref"] for p in pn}
+            unshared_p = sorted(refs_p - refs_n)
+            unshared_n = sorted(refs_n - refs_p)
+            if (
+                method == "end_to_end"
+                and (unshared_p or unshared_n)
+                and not _NON_SIGNAL_NET_RE.search(net_p)
+                and not _NON_SIGNAL_NET_RE.search(net_n)
+                and abs(skew) <= skew_med_mm
+                and abs(total_delta) > skew_high_mm
+            ):
+                ub_sev = "HIGH" if abs(total_delta) > max(skew_high_mm * 2.0, 1.0) else "MEDIUM"
+                _add_finding(
+                    pair_label,
+                    net_p,
+                    net_n,
+                    "DIFF_UNMATCHED_BRANCH_SKEW",
+                    ub_sev,
+                    (
+                        f"unmatched branch total-copper skew {total_delta:+.4f}mm exceeds "
+                        f"{skew_high_mm:.2f}mm while {method} ({src_ref}->{dst_ref}) appears matched "
+                        f"({skew:+.4f}mm; total {total_p:.4f} vs {total_n:.4f}mm; "
+                        f"unshared refs +{unshared_p}/-{unshared_n})"
+                    ),
+                    metrics={
+                        "total_length_delta_mm": round(total_delta, 4),
+                        "total_length_p_mm": round(total_p, 4),
+                        "total_length_n_mm": round(total_n, 4),
+                        "e2e_skew_mm": round(skew, 4),
+                        "e2e_src": src_ref,
+                        "e2e_dst": dst_ref,
+                        "unshared_refs_p": unshared_p,
+                        "unshared_refs_n": unshared_n,
+                    },
+                )
             if abs(skew) > skew_high_mm:
                 _add_finding(
                     pair_label,

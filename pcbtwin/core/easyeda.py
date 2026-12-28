@@ -1401,11 +1401,12 @@ def build_from_records(
             "aoutline": [],
         }
 
-    # Copper primitives: LINE, ARC, VIA, FILL (solid regions)
+    # Copper primitives: LINE, ARC, VIA, FILL (solid regions & LAYER_MULTI slots/NPTH)
     tracks = []
     arcs = []
     vias = []
     regions = []
+    multi_cutouts_abs: list[list[tuple[float, float]]] = []
     dropped_zero_len_tracks = 0
     for h, b in pcb_records:
         t = h.get("type")
@@ -1473,14 +1474,16 @@ def build_from_records(
             net = str(b.get("netName") or "").strip()
             if lid == LAYER_MULTI and not net:
                 # Board-level net-less SOLID FILL circles on LAYER_MULTI (12) encode
-                # standalone NPTH mounting/locating holes (center and radius in mil).
+                # standalone NPTH mounting/locating holes (center and radius in mil);
+                # non-circle shapes (R, POLY, POLY+ARC) encode milled slots/cutouts.
                 rec_id = str(h.get("id") or "")
                 for sub in _extract_subpaths(b.get("path")):
-                    if (
-                        isinstance(sub, list)
-                        and len(sub) >= 4
-                        and str(sub[0]).upper() == "CIRCLE"
-                    ):
+                    if not isinstance(sub, list) or not sub:
+                        continue
+                    head_tok = str(sub[0]).upper() if isinstance(sub[0], str) else ""
+                    if head_tok == "CIRCLE":
+                        if len(sub) < 4:
+                            continue
                         try:
                             hx_mil, hy_mil, hr_mil = float(sub[1]), float(sub[2]), float(sub[3])
                         except (TypeError, ValueError):
@@ -1499,6 +1502,12 @@ def build_from_records(
                             hole_mm=2.0 * r_mm,
                             source="board_fill_multi",
                         )
+                    else:
+                        pts_mil = decode_single_polygon(sub)
+                        if len(pts_mil) >= 3:
+                            pts_mm = [(x * MIL, y * MIL) for x, y in pts_mil]
+                            if _poly_area_abs(pts_mm) > 1e-4:
+                                multi_cutouts_abs.append(pts_mm)
                 continue
             if lid not in cu_map:
                 continue
@@ -1507,6 +1516,9 @@ def build_from_records(
                 if len(pts_mil) >= 3:
                     pts_mm = [[_r4(x * MIL - ox), _r4(y * MIL - oy)] for x, y in pts_mil]
                     regions.append([cu_map[lid], net, pts_mm, []])
+
+    if multi_cutouts_abs:
+        cutouts_abs = _dedupe_outline_and_cutouts(outline_abs, cutouts_abs + multi_cutouts_abs)
 
     # Decode POUR / POURED solid copper regions and thermal-relief spoke strokes
     pours_decoded = 0

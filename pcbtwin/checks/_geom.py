@@ -408,6 +408,37 @@ def _ring_abs_area(ring: list[tuple[float, float]]) -> float:
     return abs(acc) * 0.5
 
 
+def _raw_region_polygon(reg: dict[str, Any]) -> Polygon | None:
+    """Build an unrepaired Shapely Polygon from ``reg`` prior to ``.buffer(0)``."""
+    outer = reg.get("pts") or []
+    if len(outer) < 3:
+        return None
+    raw_holes = _normalize_holes(reg.get("holes"))
+    valid_holes = [h for h in raw_holes if _ring_abs_area(h) > 1e-9]
+    if not valid_holes:
+        return Polygon(outer)
+    return Polygon(outer, valid_holes)
+
+
+def check_region_validity(reg: dict[str, Any]) -> tuple[bool, str]:
+    """Return ``(is_valid, reason)`` for a raw copper region BEFORE ``.buffer(0)`` repair."""
+    try:
+        poly = _raw_region_polygon(reg)
+    except Exception as exc:
+        return False, f"PolygonError: {exc}"
+    if poly is None or poly.is_valid:
+        return True, "Valid Geometry"
+    from shapely.validation import explain_validity
+
+    return False, str(explain_validity(poly))
+
+
+def region_is_raw_valid(reg: dict[str, Any]) -> bool:
+    """Return True if ``reg`` is topologically valid before ``.buffer(0)`` repair."""
+    ok, _reason = check_region_validity(reg)
+    return ok
+
+
 def region_polygon(reg: dict[str, Any]) -> Polygon:
     """Build a topologically valid Shapely Polygon honoring optional ``holes`` rings."""
     outer = reg.get("pts") or []

@@ -513,6 +513,32 @@ def _cohn_stripline_cf(t_mm: float, b_mm: float) -> float:
     )
 
 
+def _estimate_width_for_target(
+    calc_fn: Any,
+    target_ohm: float,
+    *,
+    w_min: float = 0.02,
+    w_max: float = 2.0,
+) -> float | None:
+    """Bisect trace width (mm) where decreasing impedance ``calc_fn(w)`` matches ``target_ohm``."""
+    if target_ohm <= 0:
+        return None
+    z_hi = calc_fn(w_min)
+    z_lo = calc_fn(w_max)
+    if target_ohm >= z_hi:
+        return round(w_min, 4)
+    if target_ohm <= z_lo:
+        return round(w_max, 4)
+    lo, hi = w_min, w_max
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if calc_fn(mid) > target_ohm:
+            lo = mid
+        else:
+            hi = mid
+    return round(0.5 * (lo + hi), 4)
+
+
 def _estimate_microstrip_width_for_z0(
     target_ohm: float,
     h_mm: float,
@@ -525,20 +551,60 @@ def _estimate_microstrip_width_for_z0(
     """Bisect outer-layer microstrip trace width (mm) achieving ``target_ohm``."""
     if h_mm <= 0 or er <= 1.0 or target_ohm <= 0:
         return None
-    z_hi = calc_microstrip_z0(w_min, h_mm, t_mm, er)
-    z_lo = calc_microstrip_z0(w_max, h_mm, t_mm, er)
-    if target_ohm >= z_hi:
-        return round(w_min, 4)
-    if target_ohm <= z_lo:
-        return round(w_max, 4)
-    lo, hi = w_min, w_max
-    for _ in range(40):
-        mid = 0.5 * (lo + hi)
-        if calc_microstrip_z0(mid, h_mm, t_mm, er) > target_ohm:
-            lo = mid
+    return _estimate_width_for_target(
+        lambda w: calc_microstrip_z0(w, h_mm, t_mm, er),
+        target_ohm,
+        w_min=w_min,
+        w_max=w_max,
+    )
+
+
+def _build_diff_90_guidance(
+    zdiff_fn: Any,
+    target_ohm: float = 90.0,
+    spacings_mm: tuple[float, ...] = (0.127, 0.15, 0.20, 0.254),
+) -> dict[str, Any]:
+    """Compute differential width-for-spacing guidance and standard (W, S) Zdiff samples."""
+    spacing_to_w: dict[str, float | None] = {}
+    recommended: dict[str, Any] | None = None
+    for s_mm in spacings_mm:
+        z_hi = zdiff_fn(0.05, s_mm)
+        z_lo = zdiff_fn(2.0, s_mm)
+        if z_lo <= target_ohm <= z_hi:
+            w_sol = _estimate_width_for_target(
+                lambda w, _s=s_mm: zdiff_fn(w, _s),
+                target_ohm,
+                w_min=0.05,
+                w_max=2.0,
+            )
         else:
-            hi = mid
-    return round(0.5 * (lo + hi), 4)
+            w_sol = None
+        spacing_to_w[f"{s_mm:g}mm"] = w_sol
+        if w_sol is not None and 0.10 <= w_sol <= 0.60:
+            if recommended is None or abs(s_mm - 0.15) < abs(recommended["spacing_mm"] - 0.15):
+                recommended = {
+                    "width_mm": w_sol,
+                    "spacing_mm": s_mm,
+                    "zdiff_ohm": zdiff_fn(w_sol, s_mm),
+                }
+    if recommended is None:
+        for s_mm in spacings_mm:
+            w_sol = spacing_to_w.get(f"{s_mm:g}mm")
+            if w_sol is not None:
+                recommended = {
+                    "width_mm": w_sol,
+                    "spacing_mm": s_mm,
+                    "zdiff_ohm": zdiff_fn(w_sol, s_mm),
+                }
+                break
+    sample_pairs = ((0.15, 0.15), (0.20, 0.15), (0.20, 0.20), (0.254, 0.127))
+    zdiff_samples = {f"{w:g}/{s:g}mm": zdiff_fn(w, s) for w, s in sample_pairs}
+    return {
+        "target_ohm": target_ohm,
+        "spacing_mm_to_width_mm": spacing_to_w,
+        "recommended_pair_mm": recommended,
+        "zdiff_at_ws_ohm": zdiff_samples,
+    }
 
 
 def calc_stripline_z0(w_mm: float, h1_mm: float, h2_mm: float, t_mm: float = 0.018, er: float = 4.2) -> float:
@@ -877,6 +943,63 @@ def audit_stackup(
                 for w in std_widths
             }
             w50 = _estimate_microstrip_width_for_z0(50.0, h_out, t_out, dk_out)
+            outer_diff90 = _build_diff_90_guidance(
+                lambda w, s: calc_diff_microstrip_zdiff(w, s, h_out, t_out, dk_out)
+            )
+            inner_guidance: list[dict[str, Any]] = []
+            asym_inners: list[dict[str, Any]] = []
+            for in_pos in cu_positions[1:-1]:
+                up = _adjacent_dielectric(layers, in_pos, -1)
+                dn = _adjacent_dielectric(layers, in_pos, 1)
+                if not up or not dn:
+                    continue
+                h1, dk1 = up
+                h2, dk2 = dn
+                t_in = layers[in_pos]["copper_mm"] or 0.0175
+                dk_in = (dk1 / h1 + dk2 / h2) / (1.0 / h1 + 1.0 / h2)
+                near_h = min(h1, h2)
+                far_h = max(h1, h2)
+                ratio = far_h / max(near_h, 1e-6)
+                is_asym = ratio > 2.5
+                w50_in = _estimate_width_for_target(
+                    lambda w, _h1=h1, _h2=h2, _t=t_in, _dk=dk_in: calc_stripline_z0(w, _h1, _h2, _t, _dk),
+                    50.0,
+                    w_min=0.02,
+                    w_max=2.0,
+                )
+                z0_in_by_w = {
+                    f"{w:g}mm": calc_stripline_z0(w, h1, h2, t_in, dk_in)
+                    for w in std_widths
+                }
+                diff90_in = _build_diff_90_guidance(
+                    lambda w, s, _h1=h1, _h2=h2, _t=t_in, _dk=dk_in: calc_diff_stripline_zdiff(
+                        w, s, _h1, _h2, _t, _dk
+                    )
+                )
+                item: dict[str, Any] = {
+                    "layer": str(layers[in_pos].get("name") or f"L{cu_positions.index(in_pos) + 1}"),
+                    "h1_mm": round(h1, 5),
+                    "h2_mm": round(h2, 5),
+                    "copper_mm": round(t_in, 5),
+                    "dk": round(dk_in, 3),
+                    "asymmetry_ratio": round(ratio, 3),
+                    "is_asymmetric": is_asym,
+                    "estimated_50ohm_width_mm": w50_in,
+                    "z0_at_widths_ohm": z0_in_by_w,
+                    "diff_90ohm_stripline": diff90_in,
+                }
+                if is_asym:
+                    rec_in = diff90_in.get("recommended_pair_mm")
+                    if rec_in:
+                        item["zdiff_without_near_plane_est_ohm"] = calc_diff_microstrip_zdiff(
+                            rec_in["width_mm"], rec_in["spacing_mm"], far_h, t_in, dk_in
+                        )
+                    else:
+                        item["zdiff_without_near_plane_est_ohm"] = calc_diff_microstrip_zdiff(
+                            0.20, 0.20, far_h, t_in, dk_in
+                        )
+                    asym_inners.append(item)
+                inner_guidance.append(item)
             ref_guidance = {
                 "reference_layer": ref_layer,
                 "outer_prepreg_mm": round(h_out, 5),
@@ -884,7 +1007,42 @@ def audit_stackup(
                 "outer_dk": round(dk_out, 3),
                 "estimated_50ohm_width_mm": w50,
                 "z0_at_widths_ohm": z0_by_w,
+                "outer_diff_90ohm_microstrip": outer_diff90,
+                "inner_layers": inner_guidance,
+                "is_asymmetric_inner_stackup": bool(asym_inners),
             }
+            if asym_inners:
+                sample_in = asym_inners[0]
+                rec_s = sample_in["diff_90ohm_stripline"].get("recommended_pair_mm")
+                if rec_s:
+                    pair_desc = f"W={rec_s['width_mm']:.3f}mm/S={rec_s['spacing_mm']:.3f}mm"
+                    z_ref = rec_s["zdiff_ohm"]
+                else:
+                    pair_desc = "W=0.200mm/S=0.200mm"
+                    z_ref = sample_in["diff_90ohm_stripline"]["zdiff_at_ws_ohm"]["0.2/0.2mm"]
+                z_jump = sample_in["zdiff_without_near_plane_est_ohm"]
+                asym_names = [a["layer"] for a in asym_inners]
+                findings.append(
+                    {
+                        "code": "ASYMMETRIC_INNER_REFERENCE_NOTICE",
+                        "severity": "info",
+                        "layers": asym_names,
+                        "max_asymmetry_ratio": max(a["asymmetry_ratio"] for a in asym_inners),
+                        "prepreg_mm": round(min(sample_in["h1_mm"], sample_in["h2_mm"]), 5),
+                        "core_mm": round(max(sample_in["h1_mm"], sample_in["h2_mm"]), 5),
+                        "estimated_zdiff_dual_plane_ohm": z_ref,
+                        "estimated_zdiff_missing_near_plane_ohm": z_jump,
+                        "message": (
+                            f"Asymmetric inner-layer stackup detected ({', '.join(asym_names)}: "
+                            f"core {max(sample_in['h1_mm'], sample_in['h2_mm']):.4f} mm / "
+                            f"prepreg {min(sample_in['h1_mm'], sample_in['h2_mm']):.4f} mm = "
+                            f"{sample_in['asymmetry_ratio']:.2f}x > 2.5x): inner differential pairs "
+                            f"(e.g. {pair_desc}) MUST maintain continuous coverage on BOTH adjacent "
+                            f"reference planes; omitting the closer outer GND plane causes a large "
+                            f"Zdiff jump (est. {z_ref:.1f}Ω -> {z_jump:.1f}Ω)."
+                        ),
+                    }
+                )
             is_ultra_thin = nominal_thickness_mm is None and total_mm < 1.2
             is_thin_prepreg = h_out < 0.10
             if is_ultra_thin or is_thin_prepreg:

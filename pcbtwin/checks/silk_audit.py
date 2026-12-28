@@ -515,21 +515,40 @@ def audit_silkscreen(
                         }
                     )
 
+    silk_checked = (visible_designators > 0) or (visible_free_count > 0)
+    if not silk_checked:
+        findings.append(
+            {
+                "rule": "NO_SILKSCREEN_DATA",
+                "severity": "info",
+                "detail": (
+                    "No visible component designators or free silkscreen strings present "
+                    "(silkscreen check is N/A)."
+                ),
+            }
+        )
+
     by_rule: dict[str, int] = {}
     errors = 0
     warnings = 0
+    infos = 0
     for f in findings:
         r = str(f["rule"])
         by_rule[r] = by_rule.get(r, 0) + 1
-        if f.get("severity") == "error":
+        sev = f.get("severity")
+        if sev == "error":
             errors += 1
+        elif sev == "info":
+            infos += 1
         else:
             warnings += 1
 
     return {
         "ok": errors == 0,
+        "silk_checked": silk_checked,
         "error_count": errors,
         "warning_count": warnings,
+        "info_count": infos,
         "finding_count": len(findings),
         "designators_total": total_designators,
         "designators_visible": visible_designators,

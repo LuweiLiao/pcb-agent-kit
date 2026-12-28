@@ -428,12 +428,13 @@ def _cmd_diff_check(args: argparse.Namespace) -> int:
 def _cmd_detour_audit(args: argparse.Namespace) -> int:
     from pcbtwin.checks import scan_detour_audit
     from pcbtwin.checks._geom import apply_drop_ad
+    from pcbtwin.core.route_check import is_gnd_plane_net
 
     board = _load_json(args.board)
     scen = _load_json(args.scenario) if args.scenario else {}
     route, placements, _ = _unwrap_scenario(scen) if args.scenario else (None, None, False)
     board, route = apply_drop_ad(board, route)
-    skip = set(args.skip_nets) if args.skip_nets else None
+    skip = set(args.skip_nets) if args.skip_nets is not None else None
     report = scan_detour_audit(
         board,
         route,
@@ -450,7 +451,7 @@ def _cmd_detour_audit(args: argparse.Namespace) -> int:
     if args.output:
         _save_json(args.output, report)
     gnd_vias_excluded = bool(
-        report.get("gnd_vias_excluded", skip is None or any(s.upper() == "GND" for s in skip))
+        report.get("gnd_vias_excluded", skip is None or any(is_gnd_plane_net(s) for s in skip))
     )
     out_det: dict[str, Any] = {
         "ok": report["ok"],
@@ -566,10 +567,17 @@ def _cmd_hv_check(args: argparse.Namespace) -> int:
         hv_nets = cfg["hv_nets"]
         lv_nets = set(cfg["lv_nets"]) if cfg.get("lv_nets") else None
         slots = cfg.get("slots")
+        fg_list: list[Any] = []
+        if isinstance(cfg.get("floating_groups"), list):
+            fg_list.extend(cfg["floating_groups"])
+        if isinstance(cfg.get("same_domain_pairs"), list):
+            fg_list.extend(cfg["same_domain_pairs"])
+        floating_groups = fg_list or None
     else:
         hv_nets = cfg
         lv_nets = None
         slots = None
+        floating_groups = None
     res = check_hv_isolation(
         board,
         route,
@@ -580,6 +588,9 @@ def _cmd_hv_check(args: argparse.Namespace) -> int:
         placements=placements,
         pollution_degree=args.pollution_degree,
         material_group=args.material_group,
+        floating_groups=floating_groups,
+        dedupe_pairs=True if args.dedupe_pairs else None,
+        verbose=bool(args.verbose),
     )
     if args.output:
         _save_json(args.output, res)
@@ -596,6 +607,10 @@ def _cmd_hv_check(args: argparse.Namespace) -> int:
                 "min_clearance_mm": res.get("min_clearance_mm"),
                 "min_layout_clearance_mm": res.get("min_layout_clearance_mm"),
                 "violations": len(res.get("violations", [])),
+                "raw_violation_count": res.get("raw_violation_count", len(res.get("violations", []))),
+                "grouped_violation_count": res.get("grouped_violation_count", len(res.get("violations", []))),
+                "violations_deduped": res.get("violations_deduped", False),
+                "suppressed_floating_pair_count": res.get("suppressed_floating_pair_count", 0),
                 "layout_introduced_count": res.get("layout_introduced_count", 0),
                 "fixed_same_component_count": res.get("fixed_same_component_count", 0),
                 "architecture_warnings": len(res.get("architecture_findings", [])),
@@ -621,6 +636,7 @@ def _cmd_fab_check(args: argparse.Namespace) -> int:
         min_trace_width_mm=args.min_trace_width,
         min_via_drill=args.min_via_drill,
         min_annular_ring=args.min_annular_ring,
+        max_drill_aspect_ratio=args.max_drill_aspect_ratio,
         skip_castellated=args.skip_castellated,
         include_power_loops=args.include_power_loops,
         strict_keepout=bool(args.strict_keepout),
@@ -645,6 +661,9 @@ def _cmd_fab_check(args: argparse.Namespace) -> int:
                 "min_via_drill_measured_mm": res["min_via_drill_measured_mm"],
                 "min_annular_ring_mm": res["min_annular_ring_mm"],
                 "min_annular_ring_measured_mm": res["min_annular_ring_measured_mm"],
+                "board_thickness_mm": res["board_thickness_mm"],
+                "max_drill_aspect_ratio": res["max_drill_aspect_ratio"],
+                "max_drill_aspect_ratio_measured": res["max_drill_aspect_ratio_measured"],
                 "checked_keepouts": res["checked_keepouts"],
                 "counts": res["counts"],
                 "violations": len(res["violations"]),
@@ -1110,8 +1129,10 @@ def _cmd_silk_audit(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "ok": report["ok"],
+                "silk_checked": report["silk_checked"],
                 "error_count": report["error_count"],
                 "warning_count": report["warning_count"],
+                "info_count": report.get("info_count", 0),
                 "finding_count": report["finding_count"],
                 "designators_total": report["designators_total"],
                 "designators_visible": report["designators_visible"],
@@ -1591,7 +1612,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_det.add_argument("board", help="board.json path")
     p_det.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
-    p_det.add_argument("--skip-nets", nargs="*", default=["GND"])
+    p_det.add_argument(
+        "--skip-nets",
+        nargs="*",
+        default=None,
+        help="Net names to omit (default: auto-skip all ground-plane nets via is_gnd_plane_net; pass explicit names or empty --skip-nets to override)",
+    )
     p_det.add_argument("--skip-power", action="store_true", help="Skip power-rail nets during detour-ratio auditing")
     p_det.add_argument("--min-ratio", type=float, default=1.65, help="Flag detour ratio >= threshold (default: 1.65)")
     p_det.add_argument("--min-extra", type=float, default=6.0, help="Flag extra length >= mm (default: 6.0)")
@@ -1655,6 +1681,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fab.add_argument("--min-trace-width", type=float, default=0.125, help="Minimum allowed track/arc width in mm (default: 0.125; 0 to disable)")
     p_fab.add_argument("--min-via-drill", type=float, default=0.15, help="Minimum allowed through-via drill diameter in mm (default: 0.15; 0 to disable)")
     p_fab.add_argument("--min-annular-ring", type=float, default=0.075, help="Minimum allowed through-via annular ring (dia - drill) / 2 in mm (default: 0.075; 0 to disable)")
+    p_fab.add_argument("--max-drill-aspect-ratio", type=float, default=8.0, help="Maximum allowed through-via drill aspect ratio board_thickness / drill (default: 8.0; 0 to disable)")
     p_fab.add_argument("--skip-castellated", action="store_true", help="Skip outer-outline pad clearance check for edge-straddling castellated pads")
     p_fab.add_argument("--include-power-loops", action="store_true", help="Also report single-layer trace cycles on power/ground nets")
     p_fab.add_argument("--strict-keepout", action="store_true", help="Check all copper primitives (tracks/arcs/vias/regions) against COPPER keepouts instead of regions-only default")
@@ -1684,10 +1711,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_hv = sub.add_parser("hv-check", help="Check IEC 60664-1 high-voltage creepage (around milled slots) and clearance")
     p_hv.add_argument("board", help="board.json path")
     p_hv.add_argument("scenario", nargs="?", default="", help="Optional scenario.json / route.json")
-    p_hv.add_argument("--hv-config", required=True, help="JSON mapping HV net names to voltages (or {hv_nets, lv_nets, slots})")
+    p_hv.add_argument("--hv-config", required=True, help="JSON mapping HV net names to voltages (or {hv_nets, lv_nets, slots, floating_groups})")
     p_hv.add_argument("--grade", choices=["basic", "reinforced"], default="basic")
     p_hv.add_argument("--pollution-degree", type=int, default=2)
     p_hv.add_argument("--material-group", default="IIIa")
+    p_hv.add_argument("--dedupe-pairs", action="store_true", help="Keep only worst violation per (net_a, net_b, layer, kind) pair")
+    p_hv.add_argument("--verbose", action="store_true", help="Emit all raw primitive-pair violations without pair deduplication")
     p_hv.add_argument("-o", "--output", default="")
     p_hv.set_defaults(func=_cmd_hv_check)
 

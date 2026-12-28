@@ -15,6 +15,7 @@ legacy or permissive board DRC setups (e.g., ``HoleToHole = 0.10 mm``, ``Minimum
 from __future__ import annotations
 
 import collections
+import heapq
 import math
 import re
 from typing import Any
@@ -52,6 +53,36 @@ def _poly_from_spec(spec: Any) -> Polygon | None:
     if poly.is_empty or poly.area <= 1e-6:
         return None
     return poly
+
+
+def _board_thickness_mm(board: dict[str, Any]) -> float | None:
+    """Resolve finished board thickness (mm) from ``board['stackup']`` or ``board['stackup_layers']``."""
+    from pcbtwin.checks.stackup import _to_mm
+
+    def _sum_layers(rows: Any) -> float | None:
+        if not isinstance(rows, list) or not rows:
+            return None
+        total = 0.0
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            tc = _to_mm(row.get("copper_mm", row.get("cop_mm", row.get("copper", 0))))
+            td = _to_mm(row.get("dielectric_mm", row.get("diel_mm", row.get("dielectric", 0))))
+            total += max(tc, 0.0) + max(td, 0.0)
+        return total if total > 1e-6 else None
+
+    st = board.get("stackup")
+    if isinstance(st, dict):
+        raw_total = st.get("total_thickness_mm")
+        if raw_total is not None:
+            th = _to_mm(raw_total)
+            if th > 1e-6:
+                return th
+        layer_sum = _sum_layers(st.get("layers"))
+        if layer_sum is not None:
+            return layer_sum
+
+    return _sum_layers(board.get("stackup_layers"))
 
 
 def _is_power_or_gnd(net: str, extra_power_nets: set[str]) -> bool:
@@ -356,6 +387,7 @@ def check_fab_dfm(
     min_trace_width_mm: float = 0.125,
     min_via_drill: float = 0.15,
     min_annular_ring: float = 0.075,
+    max_drill_aspect_ratio: float = 8.0,
     skip_castellated: bool = False,
     include_power_loops: bool = False,
     strict_keepout: bool = False,
@@ -394,6 +426,10 @@ def check_fab_dfm(
     min_annular_ring:
         Minimum allowed through-via annular ring ``(dia - drill) / 2`` in mm
         (default ``0.075``). Pass ``0.0`` to disable annular-ring gating.
+    max_drill_aspect_ratio:
+        Maximum allowed through-via drill aspect ratio ``board_thickness_mm / drill``
+        (default ``8.0``). Skipped gracefully when board stackup thickness is unavailable
+        or ``<= 0``. Pass ``0.0`` to disable aspect-ratio gating.
     skip_castellated:
         When ``True``, skips ``PAD_EDGE_CLEARANCE`` against the outer board outline
         for pads intentionally straddling or outside ``board["outline"]``.
@@ -582,9 +618,11 @@ def check_fab_dfm(
                         item["same_component"] = True
                     violations.append(item)
 
-    # 1b. Independent through-via drill & annular-ring DFM gates
+    # 1b. Independent through-via drill, annular-ring, and aspect-ratio DFM gates
+    board_thickness_mm = _board_thickness_mm(board_eff)
     min_via_drill_measured: float | None = None
     min_annular_ring_measured: float | None = None
+    max_drill_aspect_ratio_measured: float | None = None
     checked_through_vias = 0
     for v in vias:
         net = str(v.get("net") or "")
@@ -609,6 +647,26 @@ def check_fab_dfm(
             min_via_drill_measured = drill
         if dia > 1e-6 and (min_annular_ring_measured is None or annular_ring < min_annular_ring_measured):
             min_annular_ring_measured = annular_ring
+        if board_thickness_mm is not None and board_thickness_mm > 1e-6:
+            aspect_ratio = board_thickness_mm / drill
+            if max_drill_aspect_ratio_measured is None or aspect_ratio > max_drill_aspect_ratio_measured:
+                max_drill_aspect_ratio_measured = aspect_ratio
+            if max_drill_aspect_ratio > 0.0 and aspect_ratio > max_drill_aspect_ratio + 1e-6:
+                violations.append(
+                    {
+                        "type": "DRILL_ASPECT_RATIO",
+                        "severity": "error",
+                        "id": f"via:{v['id']}",
+                        "net": net,
+                        "dia_mm": round(dia, 4),
+                        "drill_mm": round(drill, 4),
+                        "board_thickness_mm": round(board_thickness_mm, 4),
+                        "aspect_ratio": round(aspect_ratio, 3),
+                        "max_aspect_ratio": round(max_drill_aspect_ratio, 3),
+                        "x": round(float(v["x"]), 4),
+                        "y": round(float(v["y"]), 4),
+                    }
+                )
         if min_via_drill > 0.0 and drill < min_via_drill - 1e-6:
             violations.append(
                 {
@@ -1008,144 +1066,347 @@ def check_fab_dfm(
                     return 0.0
                 return float(ko_poly.intersection(geom).area)
 
+            def _starter_pad_exit_match(
+                ls_prim: LineString,
+                ep_pair: tuple[Any, Any],
+                cand_pads: list[dict[str, Any]],
+                in_len_val: float,
+                base_budget_mm: float = 2.0,
+            ) -> tuple[list[str], float, float | None]:
+                """Check whether copper touching an in-keepout starter pad fits its exit budget.
+
+                Retains the 2.0 mm floor for short pad-local exits and bridges.
+                When ``in_len_val`` exceeds ``base_budget_mm``, allows a geometry-aware
+                minimal exit up to ``max(base_budget_mm, 2.0 * d_pad_to_boundary)`` only
+                when the starter pad center lies strictly inside the keepout, the opposite
+                endpoint lies outside the keepout, and the primitive does not re-enter.
+                """
+                ep_pts = [Point(float(ep_pair[0][0]), float(ep_pair[0][1])), Point(float(ep_pair[1][0]), float(ep_pair[1][1]))]
+                if in_len_val <= base_budget_mm + 1e-6:
+                    matched_short: list[str] = []
+                    for ep in ep_pts:
+                        for pd in cand_pads:
+                            if pd["g"].buffer(0.05).contains(ep):
+                                label = f"{pd.get('ref', '')}.{pd.get('pin', '')}"
+                                if label not in matched_short:
+                                    matched_short.append(label)
+                    return matched_short, base_budget_mm, None
+
+                inter_geom = ko_poly.intersection(ls_prim)
+                if getattr(inter_geom, "geom_type", "") == "LineString":
+                    linear_parts = 1 if float(inter_geom.length) > 1e-3 else 0
+                elif hasattr(inter_geom, "geoms"):
+                    linear_parts = sum(1 for g in inter_geom.geoms if float(g.length) > 1e-3)
+                else:
+                    linear_parts = 0
+                if linear_parts > 1:
+                    return [], base_budget_mm, None
+
+                matched_deep: list[str] = []
+                best_d: float | None = None
+                for idx_ep, ep in enumerate(ep_pts):
+                    other_ep = ep_pts[1 - idx_ep]
+                    if ko_poly.contains(other_ep):
+                        continue
+                    for pd in cand_pads:
+                        if not pd["g"].buffer(0.05).contains(ep):
+                            continue
+                        pc = Point(float(pd["c"][0]), float(pd["c"][1]))
+                        if not ko_poly.contains(pc):
+                            continue
+                        d_bnd = float(ko_poly.boundary.distance(pc))
+                        budget_mm = max(base_budget_mm, d_bnd * 2.0)
+                        if in_len_val <= budget_mm + 1e-6:
+                            label = f"{pd.get('ref', '')}.{pd.get('pin', '')}"
+                            if label not in matched_deep:
+                                matched_deep.append(label)
+                            if best_d is None or d_bnd > best_d:
+                                best_d = d_bnd
+                if matched_deep and best_d is not None:
+                    return matched_deep, max(base_budget_mm, best_d * 2.0), best_d
+                return [], base_budget_mm, None
+
             if forbid_track:
+                chain_budget_mm = 2.5
+                ko_items_by_ln: dict[tuple[str, str], list[dict[str, Any]]] = collections.defaultdict(list)
                 direct_exit_pts: dict[tuple[str, str], list[tuple[float, float]]] = collections.defaultdict(list)
+                track_entries: list[dict[str, Any]] = []
+                arc_entries: list[dict[str, Any]] = []
+
+                def _linear_parts(ls_prim: LineString) -> int:
+                    inter_geom = ko_poly.intersection(ls_prim)
+                    if getattr(inter_geom, "geom_type", "") == "LineString":
+                        return 1 if float(inter_geom.length) > 1e-3 else 0
+                    if hasattr(inter_geom, "geoms"):
+                        return sum(1 for g in inter_geom.geoms if float(g.length) > 1e-3)
+                    return 0
+
                 for tr, tg in track_geoms_ko:
                     tlay = str(tr.get("layer") or "")
                     if tlay not in target_layers:
                         continue
                     area = _hit_area(tg)
-                    if area > 1e-4:
-                        tnet = str(tr.get("net") or "")
-                        ip = ko_poly.intersection(tg).representative_point()
-                        pts_t = tr.get("pts") or []
-                        matched_pads: list[str] = []
-                        in_len = 0.0
-                        if copper_promoted_strict and len(pts_t) >= 2:
-                            cand_pads = in_ko_pads_by_ln.get((tlay, tnet), ())
-                            if cand_pads:
-                                ls_t = LineString([(float(p[0]), float(p[1])) for p in pts_t])
-                                in_len = float(ko_poly.intersection(ls_t).length)
-                                if in_len <= 2.0:
-                                    for ep_xy in (pts_t[0], pts_t[-1]):
-                                        ep = Point(float(ep_xy[0]), float(ep_xy[1]))
-                                        for pd in cand_pads:
-                                            if pd["g"].buffer(0.05).contains(ep):
-                                                label = f"{pd.get('ref', '')}.{pd.get('pin', '')}"
-                                                if label not in matched_pads:
-                                                    matched_pads.append(label)
-                        if matched_pads:
-                            for ep_xy in (pts_t[0], pts_t[-1]):
-                                direct_exit_pts[(tlay, tnet)].append((float(ep_xy[0]), float(ep_xy[1])))
-                            violations.append(
-                                {
-                                    "type": "STARTER_PAD_KEEPOUT_EXIT",
-                                    "severity": "info",
-                                    "kind": "track",
-                                    "id": str(tr.get("id") or ""),
-                                    "keepout_id": ko_id,
-                                    "layer": tlay,
-                                    "net": tnet,
-                                    "starter_pads": sorted(matched_pads),
-                                    "in_keepout_length_mm": round(in_len, 4),
-                                    "overlap_area_mm2": round(area, 4),
-                                    "x": round(float(ip.x), 4),
-                                    "y": round(float(ip.y), 4),
-                                }
-                            )
-                        else:
-                            violations.append(
-                                {
-                                    "type": "COPPER_IN_KEEPOUT",
-                                    "severity": "error",
-                                    "kind": "track",
-                                    "id": str(tr.get("id") or ""),
-                                    "keepout_id": ko_id,
-                                    "layer": tlay,
-                                    "net": tnet,
-                                    "overlap_area_mm2": round(area, 4),
-                                    "x": round(float(ip.x), 4),
-                                    "y": round(float(ip.y), 4),
-                                }
-                            )
+                    if area <= 1e-4:
+                        continue
+                    tnet = str(tr.get("net") or "")
+                    ip = ko_poly.intersection(tg).representative_point()
+                    pts_t = tr.get("pts") or []
+                    entry: dict[str, Any] = {
+                        "kind": "track",
+                        "id": str(tr.get("id") or ""),
+                        "layer": tlay,
+                        "net": tnet,
+                        "area": area,
+                        "ip": ip,
+                        "ls": None,
+                        "eps": None,
+                        "ep_in": None,
+                        "prim_len": 0.0,
+                        "in_len": 0.0,
+                        "linear_parts": None,
+                        "matched_pads": [],
+                        "exit_budget": 2.0,
+                        "pad_bnd_mm": None,
+                        "chain_used_mm": None,
+                        "chain_hop": 0,
+                        "is_bridge_arc": False,
+                    }
+                    if copper_promoted_strict and len(pts_t) >= 2:
+                        ep0 = (float(pts_t[0][0]), float(pts_t[0][1]))
+                        ep1 = (float(pts_t[-1][0]), float(pts_t[-1][1]))
+                        ls_t = LineString([(float(p[0]), float(p[1])) for p in pts_t])
+                        in_len = float(ko_poly.intersection(ls_t).length)
+                        entry["ls"] = ls_t
+                        entry["eps"] = (ep0, ep1)
+                        entry["ep_in"] = (bool(ko_poly.contains(Point(ep0))), bool(ko_poly.contains(Point(ep1))))
+                        entry["prim_len"] = float(ls_t.length)
+                        entry["in_len"] = in_len
+                        cand_pads = in_ko_pads_by_ln.get((tlay, tnet), ())
+                        if cand_pads:
+                            m_pads, e_budget, p_bnd = _starter_pad_exit_match(ls_t, (ep0, ep1), cand_pads, in_len)
+                            if m_pads:
+                                entry["matched_pads"] = m_pads
+                                entry["exit_budget"] = e_budget
+                                entry["pad_bnd_mm"] = p_bnd
+                                entry["chain_used_mm"] = in_len
+                                entry["chain_hop"] = 1
+                                direct_exit_pts[(tlay, tnet)].append(ep0)
+                                direct_exit_pts[(tlay, tnet)].append(ep1)
+                            ko_items_by_ln[(tlay, tnet)].append(entry)
+                    track_entries.append(entry)
+
                 for ar, ag in arc_geoms_ko:
                     alay = str(ar.get("layer") or "")
                     if alay not in target_layers:
                         continue
                     area = _hit_area(ag)
-                    if area > 1e-4:
-                        anet = str(ar.get("net") or "")
-                        ip = ko_poly.intersection(ag).representative_point()
-                        matched_pads_a: list[str] = []
-                        is_bridge_arc = False
-                        in_len_a = 0.0
-                        if copper_promoted_strict:
-                            apts = arc_polyline(
-                                float(ar["cx"]),
-                                float(ar["cy"]),
-                                float(ar["r"]),
-                                float(ar["sa"]),
-                                float(ar["ea"]),
-                            )
-                            if len(apts) >= 2:
-                                ls_a = LineString(apts)
-                                arc_len = float(ls_a.length)
-                                in_len_a = float(ko_poly.intersection(ls_a).length)
-                                cand_pads = in_ko_pads_by_ln.get((alay, anet), ())
-                                if cand_pads and in_len_a <= 2.0:
-                                    for ep_xy in (apts[0], apts[-1]):
-                                        ep = Point(float(ep_xy[0]), float(ep_xy[1]))
-                                        for pd in cand_pads:
-                                            if pd["g"].buffer(0.05).contains(ep):
-                                                label = f"{pd.get('ref', '')}.{pd.get('pin', '')}"
-                                                if label not in matched_pads_a:
-                                                    matched_pads_a.append(label)
-                                if not matched_pads_a and arc_len <= 1.0 and in_len_a <= 1.0:
-                                    adj_pts = direct_exit_pts.get((alay, anet), ())
-                                    if adj_pts:
-                                        end_hits = [
-                                            any(
-                                                math.hypot(float(ep_xy[0]) - qx, float(ep_xy[1]) - qy) <= 0.05
-                                                for qx, qy in adj_pts
-                                            )
-                                            for ep_xy in (apts[0], apts[-1])
-                                        ]
-                                        if all(end_hits):
-                                            is_bridge_arc = True
-                        if matched_pads_a or is_bridge_arc:
-                            rec_info: dict[str, Any] = {
-                                "type": "STARTER_PAD_KEEPOUT_EXIT",
-                                "severity": "info",
-                                "kind": "arc",
-                                "id": str(ar.get("id") or ""),
+                    if area <= 1e-4:
+                        continue
+                    anet = str(ar.get("net") or "")
+                    ip = ko_poly.intersection(ag).representative_point()
+                    entry = {
+                        "kind": "arc",
+                        "id": str(ar.get("id") or ""),
+                        "layer": alay,
+                        "net": anet,
+                        "area": area,
+                        "ip": ip,
+                        "ls": None,
+                        "eps": None,
+                        "ep_in": None,
+                        "prim_len": 0.0,
+                        "in_len": 0.0,
+                        "linear_parts": None,
+                        "matched_pads": [],
+                        "exit_budget": 2.0,
+                        "pad_bnd_mm": None,
+                        "chain_used_mm": None,
+                        "chain_hop": 0,
+                        "is_bridge_arc": False,
+                    }
+                    if copper_promoted_strict:
+                        apts = arc_polyline(
+                            float(ar["cx"]),
+                            float(ar["cy"]),
+                            float(ar["r"]),
+                            float(ar["sa"]),
+                            float(ar["ea"]),
+                        )
+                        if len(apts) >= 2:
+                            ep0 = (float(apts[0][0]), float(apts[0][1]))
+                            ep1 = (float(apts[-1][0]), float(apts[-1][1]))
+                            ls_a = LineString(apts)
+                            in_len_a = float(ko_poly.intersection(ls_a).length)
+                            entry["ls"] = ls_a
+                            entry["eps"] = (ep0, ep1)
+                            entry["ep_in"] = (bool(ko_poly.contains(Point(ep0))), bool(ko_poly.contains(Point(ep1))))
+                            entry["prim_len"] = float(ls_a.length)
+                            entry["in_len"] = in_len_a
+                            cand_pads = in_ko_pads_by_ln.get((alay, anet), ())
+                            if cand_pads:
+                                m_pads_a, e_budget_a, p_bnd_a = _starter_pad_exit_match(
+                                    ls_a, (ep0, ep1), cand_pads, in_len_a
+                                )
+                                if m_pads_a:
+                                    entry["matched_pads"] = m_pads_a
+                                    entry["exit_budget"] = e_budget_a
+                                    entry["pad_bnd_mm"] = p_bnd_a
+                                    entry["chain_used_mm"] = in_len_a
+                                    entry["chain_hop"] = 1
+                                ko_items_by_ln[(alay, anet)].append(entry)
+                    arc_entries.append(entry)
+
+                # Bounded multi-hop exit-chain Dijkstra (same net, same layer, cumulative <= 2.5 mm).
+                # Propagates only from endpoints strictly inside the keepout to block exit-then-reenter chains.
+                if copper_promoted_strict:
+                    cell_sz = 0.1
+                    for ln_key, items_ln in ko_items_by_ln.items():
+                        unmatched = [it for it in items_ln if not it["matched_pads"] and it["eps"] is not None]
+                        if not unmatched:
+                            continue
+                        buckets: dict[tuple[int, int], list[tuple[dict[str, Any], int, tuple[float, float]]]] = (
+                            collections.defaultdict(list)
+                        )
+                        for it in unmatched:
+                            for ep_slot, ep_xy in enumerate(it["eps"]):
+                                bx = int(math.floor(ep_xy[0] / cell_sz))
+                                by = int(math.floor(ep_xy[1] / cell_sz))
+                                buckets[(bx, by)].append((it, ep_slot, ep_xy))
+                        heap: list[tuple[float, int, tuple[str, ...], float, float]] = []
+                        best_cost: dict[int, float] = {}
+                        for it in items_ln:
+                            if not it["matched_pads"] or it["eps"] is None:
+                                continue
+                            used0 = float(it["in_len"])
+                            if used0 > chain_budget_mm + 1e-6:
+                                continue
+                            origin_t = tuple(sorted(it["matched_pads"]))
+                            for ep_xy, is_in in zip(it["eps"], it["ep_in"]):
+                                if is_in:
+                                    heapq.heappush(heap, (used0, 1, origin_t, ep_xy[0], ep_xy[1]))
+                        while heap:
+                            used_mm, hop_cnt, origin_t, qx, qy = heapq.heappop(heap)
+                            bx0 = int(math.floor(qx / cell_sz))
+                            by0 = int(math.floor(qy / cell_sz))
+                            for dx in (-1, 0, 1):
+                                for dy in (-1, 0, 1):
+                                    for cand, c_slot, c_xy in buckets.get((bx0 + dx, by0 + dy), ()):
+                                        if math.hypot(c_xy[0] - qx, c_xy[1] - qy) > 0.05:
+                                            continue
+                                        new_used = used_mm + float(cand["in_len"])
+                                        if new_used > chain_budget_mm + 1e-6:
+                                            continue
+                                        cid = id(cand)
+                                        if cid in best_cost and best_cost[cid] <= new_used + 1e-9:
+                                            continue
+                                        if cand["linear_parts"] is None:
+                                            cand["linear_parts"] = _linear_parts(cand["ls"])
+                                        if cand["linear_parts"] > 1:
+                                            continue
+                                        best_cost[cid] = new_used
+                                        cand["matched_pads"] = list(origin_t)
+                                        cand["exit_budget"] = chain_budget_mm
+                                        cand["chain_used_mm"] = new_used
+                                        cand["chain_hop"] = hop_cnt + 1
+                                        other_slot = 1 - c_slot
+                                        if cand["ep_in"][other_slot]:
+                                            ox, oy = cand["eps"][other_slot]
+                                            heapq.heappush(heap, (new_used, hop_cnt + 1, origin_t, ox, oy))
+
+                    # Preserve legacy two-ended bridge-arc fallback for deep-pad exit pairs.
+                    for entry in arc_entries:
+                        if entry["matched_pads"] or entry["eps"] is None:
+                            continue
+                        if entry["prim_len"] <= 1.0 and entry["in_len"] <= 1.0:
+                            adj_pts = direct_exit_pts.get((entry["layer"], entry["net"]), ())
+                            if adj_pts and all(
+                                any(math.hypot(ep_xy[0] - qx, ep_xy[1] - qy) <= 0.05 for qx, qy in adj_pts)
+                                for ep_xy in entry["eps"]
+                            ):
+                                entry["is_bridge_arc"] = True
+
+                for entry in track_entries:
+                    if entry["matched_pads"]:
+                        rec_tr: dict[str, Any] = {
+                            "type": "STARTER_PAD_KEEPOUT_EXIT",
+                            "severity": "info",
+                            "kind": "track",
+                            "id": entry["id"],
+                            "keepout_id": ko_id,
+                            "layer": entry["layer"],
+                            "net": entry["net"],
+                            "starter_pads": sorted(entry["matched_pads"]),
+                            "in_keepout_length_mm": round(entry["in_len"], 4),
+                            "exit_budget_mm": round(entry["exit_budget"], 4),
+                            "overlap_area_mm2": round(entry["area"], 4),
+                            "x": round(float(entry["ip"].x), 4),
+                            "y": round(float(entry["ip"].y), 4),
+                        }
+                        if entry["pad_bnd_mm"] is not None:
+                            rec_tr["pad_to_boundary_mm"] = round(entry["pad_bnd_mm"], 4)
+                        if entry["chain_hop"] >= 2 and entry["chain_used_mm"] is not None:
+                            rec_tr["chain_used_mm"] = round(entry["chain_used_mm"], 4)
+                            rec_tr["chain_hop"] = entry["chain_hop"]
+                            rec_tr["exits_ko"] = bool(entry["ep_in"] and not all(entry["ep_in"]))
+                        violations.append(rec_tr)
+                    else:
+                        violations.append(
+                            {
+                                "type": "COPPER_IN_KEEPOUT",
+                                "severity": "error",
+                                "kind": "track",
+                                "id": entry["id"],
                                 "keepout_id": ko_id,
-                                "layer": alay,
-                                "net": anet,
-                                "in_keepout_length_mm": round(in_len_a, 4),
-                                "overlap_area_mm2": round(area, 4),
-                                "x": round(float(ip.x), 4),
-                                "y": round(float(ip.y), 4),
+                                "layer": entry["layer"],
+                                "net": entry["net"],
+                                "overlap_area_mm2": round(entry["area"], 4),
+                                "x": round(float(entry["ip"].x), 4),
+                                "y": round(float(entry["ip"].y), 4),
                             }
-                            if matched_pads_a:
-                                rec_info["starter_pads"] = sorted(matched_pads_a)
-                            else:
-                                rec_info["connects_starter_exits"] = True
-                            violations.append(rec_info)
+                        )
+
+                for entry in arc_entries:
+                    if entry["matched_pads"] or entry["is_bridge_arc"]:
+                        rec_info: dict[str, Any] = {
+                            "type": "STARTER_PAD_KEEPOUT_EXIT",
+                            "severity": "info",
+                            "kind": "arc",
+                            "id": entry["id"],
+                            "keepout_id": ko_id,
+                            "layer": entry["layer"],
+                            "net": entry["net"],
+                            "in_keepout_length_mm": round(entry["in_len"], 4),
+                            "overlap_area_mm2": round(entry["area"], 4),
+                            "x": round(float(entry["ip"].x), 4),
+                            "y": round(float(entry["ip"].y), 4),
+                        }
+                        if entry["matched_pads"]:
+                            rec_info["starter_pads"] = sorted(entry["matched_pads"])
+                            rec_info["exit_budget_mm"] = round(entry["exit_budget"], 4)
+                            if entry["pad_bnd_mm"] is not None:
+                                rec_info["pad_to_boundary_mm"] = round(entry["pad_bnd_mm"], 4)
+                            if entry["chain_hop"] >= 2 and entry["chain_used_mm"] is not None:
+                                rec_info["chain_used_mm"] = round(entry["chain_used_mm"], 4)
+                                rec_info["chain_hop"] = entry["chain_hop"]
+                                rec_info["exits_ko"] = bool(entry["ep_in"] and not all(entry["ep_in"]))
                         else:
-                            violations.append(
-                                {
-                                    "type": "COPPER_IN_KEEPOUT",
-                                    "severity": "error",
-                                    "kind": "arc",
-                                    "id": str(ar.get("id") or ""),
-                                    "keepout_id": ko_id,
-                                    "layer": alay,
-                                    "net": anet,
-                                    "overlap_area_mm2": round(area, 4),
-                                    "x": round(float(ip.x), 4),
-                                    "y": round(float(ip.y), 4),
-                                }
-                            )
+                            rec_info["connects_starter_exits"] = True
+                        violations.append(rec_info)
+                    else:
+                        violations.append(
+                            {
+                                "type": "COPPER_IN_KEEPOUT",
+                                "severity": "error",
+                                "kind": "arc",
+                                "id": entry["id"],
+                                "keepout_id": ko_id,
+                                "layer": entry["layer"],
+                                "net": entry["net"],
+                                "overlap_area_mm2": round(entry["area"], 4),
+                                "x": round(float(entry["ip"].x), 4),
+                                "y": round(float(entry["ip"].y), 4),
+                            }
+                        )
             if forbid_via:
                 for v, vspan, vg in via_geoms_ko:
                     if not (vspan & target_layers):
@@ -1229,6 +1490,9 @@ def check_fab_dfm(
         "min_via_drill_measured_mm": round(min_via_drill_measured, 4) if min_via_drill_measured is not None else None,
         "min_annular_ring_mm": round(min_annular_ring, 4),
         "min_annular_ring_measured_mm": round(min_annular_ring_measured, 4) if min_annular_ring_measured is not None else None,
+        "board_thickness_mm": round(board_thickness_mm, 4) if board_thickness_mm is not None else None,
+        "max_drill_aspect_ratio": round(max_drill_aspect_ratio, 3),
+        "max_drill_aspect_ratio_measured": round(max_drill_aspect_ratio_measured, 3) if max_drill_aspect_ratio_measured is not None else None,
         "counts": dict(sorted(counts.items())),
         "violations": violations,
     }

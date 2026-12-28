@@ -35,6 +35,7 @@ from pcbtwin.checks._geom import (
     POWER_OR_GND_NET_RE,
     arc_polyline,
     board_layers,
+    check_region_validity,
     straight_chains,
     via_span,
     effective_pad_geoms,
@@ -231,7 +232,9 @@ _THERMAL_IC_RE = re.compile(
     re.IGNORECASE,
 )
 _IC_PIN_COUNT_RE = re.compile(
-    r"(?:(?:QFN|DFN|SON|WSON|HVSON|PDFN|LGA|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)|(?:^|[^A-Z])(?:USIP|SIP|SIL))[-_]?(\d+)",
+    r"(?:(?:QFN|DFN|SON|WSON|HVSON|PDFN|LGA|LQFP|TQFP|QFP|SSOP|TSSOP|MSOP|HSOP|ESOP|SOIC|LFCSP|MLF|UQFN|VQFN|WQFN)|(?:^|[^A-Z])(?:USIP|SIP|SIL))"
+    r"(?:[-_]?\d{3,4}(?=[-_]\d+(?:[^0-9xX*]|$)))?"
+    r"[-_]?(\d+)",
     re.IGNORECASE,
 )
 _GND_PLANE_NET_RE = GND_PLANE_NET_RE
@@ -334,6 +337,7 @@ def scan_craft_defects(
     pofv_pads: set[str] | None = None,
     strict_45: bool = False,
     angle_tol_deg: float = 1.0,
+    eccentric_via_min_mm: float | None = None,
 ) -> dict[str, Any]:
     """Scan all routed nets for geometric craftsmanship defects.
 
@@ -397,9 +401,13 @@ def scan_craft_defects(
     for p in pads:
         if p["net"] and p["net"] not in skip:
             net_pads[p["net"]].append(p)
+    raw_invalid_regions: list[tuple[dict[str, Any], Polygon, str]] = []
     for reg in regions:
         if reg["net"] and reg["net"] not in skip:
+            is_raw_ok, invalid_reason = check_region_validity(reg)
             poly = region_polygon(reg)
+            if not is_raw_ok:
+                raw_invalid_regions.append((reg, poly, invalid_reason))
             if not poly.is_empty:
                 net_regions[reg["net"]].append(
                     {"id": reg["id"], "layer": reg["layer"], "g": poly}
@@ -525,6 +533,24 @@ def scan_craft_defects(
                 "detail": detail,
             }
         )
+
+    # Emit pre-repair topological validity diagnostics for raw copper regions
+    for reg, repaired_poly, inv_reason in raw_invalid_regions:
+        if not repaired_poly.is_empty:
+            rp = repaired_poly.representative_point()
+            inv_xy = (float(rp.x), float(rp.y))
+        else:
+            inv_xy = (float(reg["pts"][0][0]), float(reg["pts"][0][1]))
+        add_finding(
+            reg["net"],
+            reg["layer"],
+            "INVALID_REGION_POLYGON",
+            "LOW",
+            inv_xy,
+            [reg["id"]],
+            f"invalid raw copper region polygon {reg['id']} prior to .buffer(0) repair: {inv_reason}",
+        )
+        findings[-1]["validity_reason"] = inv_reason
 
     def _on_via_or_pad(net: str, layer: str, xy: tuple[float, float]) -> tuple[str, str] | None:
         pt = Point(xy)
@@ -1439,7 +1465,51 @@ def scan_craft_defects(
                 )
                 if not partial_flagged and not power_array_tap and not in_shared_continuous_plane and len(cl) == 2:
                     p0, p1 = v_pts[0], v_pts[1]
-                    reported_asym = False
+                    # Only treat two close vias as a redundant parallel dual-via transition
+                    # when they share the same layer span and remain in the same same-layer
+                    # connected copper component on every active layer (so distinct bridge vs
+                    # launch vias sharing only one stub layer are not falsely clustered).
+                    span0 = tuple(via_span(vlist[cl[0]], layers_all))
+                    span1 = tuple(via_span(vlist[cl[1]], layers_all))
+                    is_parallel_cluster = span0 == span1
+                    if is_parallel_cluster:
+                        pt0, pt1 = Point(p0), Point(p1)
+                        net_pds = net_pads[net]
+                        for lay in active_layers:
+                            c_geoms = [s["ls"].buffer(0.02, quad_segs=4) for s in by_layer.get(lay, [])]
+                            c_geoms.extend(rg["g"].buffer(0.01) for rg in reg_by_layer.get(lay, []))
+                            c_geoms.extend(pd["g"].buffer(0.01) for pd in net_pds if lay in pd["layers"])
+                            if not c_geoms:
+                                is_parallel_cluster = False
+                                break
+                            c_tree = STRtree(c_geoms)
+                            start = [int(i) for i in c_tree.query(pt0) if c_geoms[int(i)].contains(pt0)]
+                            goal = {int(i) for i in c_tree.query(pt1) if c_geoms[int(i)].contains(pt1)}
+                            if not start or not goal:
+                                is_parallel_cluster = False
+                                break
+                            if set(start) & goal:
+                                continue
+                            seen_g = set(start)
+                            bfs = list(start)
+                            reached = False
+                            while bfs and not reached:
+                                cur = bfs.pop()
+                                gc = c_geoms[cur]
+                                for nb in c_tree.query(gc):
+                                    nbi = int(nb)
+                                    if nbi in seen_g:
+                                        continue
+                                    if gc.intersects(c_geoms[nbi]):
+                                        if nbi in goal:
+                                            reached = True
+                                            break
+                                        seen_g.add(nbi)
+                                        bfs.append(nbi)
+                            if not reached:
+                                is_parallel_cluster = False
+                                break
+                    reported_asym = not is_parallel_cluster
                     for lay in active_layers:
                         if reported_asym:
                             break
@@ -1504,6 +1574,100 @@ def scan_craft_defects(
                                         f"(center dists {d0:.3f}mm, {d1:.3f}mm)",
                                     )
                                     break
+
+        # ---- 4c. ECCENTRIC_VIA_LANDING advisory check ----
+        # Flag a via landed on a layer exclusively by off-center track/arc geometry
+        # (no covering same-net pad/region, and no touching track/arc covering the
+        # via center or passing within the drill radius — or explicit threshold).
+        if net_vias[net] and (eccentric_via_min_mm is None or eccentric_via_min_mm > 0.0):
+            ecc_prims_by_lay: dict[str, list[tuple[str, str, float, LineString, tuple[float, float, float, float]]]] = (
+                collections.defaultdict(list)
+            )
+            for t in net_tracks[net]:
+                if str(t.get("kind") or "") == "thermal_spoke":
+                    continue
+                tlay = t["layer"]
+                tw = float(t.get("w", 0.0))
+                tid = t["id"]
+                segs_spec = t.get("segs")
+                if segs_spec:
+                    for sg in segs_spec:
+                        if sg and sg[0] == "L" and len(sg) >= 5:
+                            ls_e = LineString([(float(sg[1]), float(sg[2])), (float(sg[3]), float(sg[4]))])
+                            ecc_prims_by_lay[tlay].append(("track", tid, tw, ls_e, ls_e.bounds))
+                else:
+                    pts_e = t.get("pts") or []
+                    if len(pts_e) >= 2:
+                        ls_e = LineString(pts_e)
+                        ecc_prims_by_lay[tlay].append(("track", tid, tw, ls_e, ls_e.bounds))
+            for arc in net_arcs[net]:
+                alay = str(arc.get("layer") or "")
+                if not alay or "cx" not in arc:
+                    continue
+                ap_e = arc_polyline(
+                    float(arc["cx"]), float(arc["cy"]), float(arc["r"]), float(arc["sa"]), float(arc["ea"]), steps_per_90=16
+                )
+                if len(ap_e) >= 2:
+                    ls_e = LineString(ap_e)
+                    ecc_prims_by_lay[alay].append(("arc", str(arc.get("id") or "arc"), float(arc.get("w", 0.0)), ls_e, ls_e.bounds))
+
+            for v in net_vias[net]:
+                vx, vy = float(v["x"]), float(v["y"])
+                pad_r = max(float(v.get("d", 0.30)), 0.0) * 0.5
+                drill_r = max(float(v.get("h", 0.15)), 0.0) * 0.5
+                vpt = Point(vx, vy)
+                for lay in via_span(v, layers_all):
+                    cands_e = ecc_prims_by_lay.get(lay)
+                    if not cands_e:
+                        continue
+                    if any(lay in p["layers"] and p["g"].buffer(0.01).contains(vpt) for p in net_pads[net]):
+                        continue
+                    if any(rg["g"].buffer(0.01).contains(vpt) for rg in reg_by_layer.get(lay, ())):
+                        continue
+                    best_touch: tuple[float, float, str, str] | None = None
+                    valid_landed = False
+                    for skind, sid, tw, ls_e, eb in cands_e:
+                        tol_e = pad_r + tw * 0.5 + 0.02
+                        if vx < eb[0] - tol_e or vx > eb[2] + tol_e or vy < eb[1] - tol_e or vy > eb[3] + tol_e:
+                            continue
+                        d_cl = float(ls_e.distance(vpt))
+                        if d_cl > pad_r + tw * 0.5 + 1e-4:
+                            continue
+                        if eccentric_via_min_mm is None:
+                            if d_cl <= max(drill_r, tw * 0.5) + 1e-4:
+                                valid_landed = True
+                                break
+                        else:
+                            if d_cl <= eccentric_via_min_mm + 1e-4 or (
+                                tw >= max(2.0 * pad_r, 0.50) and d_cl <= tw * 0.5 + 1e-4
+                            ):
+                                valid_landed = True
+                                break
+                        if best_touch is None or d_cl < best_touch[0]:
+                            best_touch = (d_cl, tw, sid, skind)
+                    if not valid_landed and best_touch is not None:
+                        d_cl, tw, sid, skind = best_touch
+                        drill_margin = drill_r - d_cl
+                        add_finding(
+                            net,
+                            lay,
+                            "ECCENTRIC_VIA_LANDING",
+                            "INFO",
+                            (vx, vy),
+                            [v["id"], sid],
+                            (
+                                f"eccentric {skind} {sid} (w={tw:.3f}mm) touches via {v['id']} pad edge "
+                                f"at {d_cl:.4f}mm offset (drill_r={drill_r:.4f}mm, drill_margin={drill_margin:+.4f}mm)"
+                            ),
+                        )
+                        findings[-1].update(
+                            offset_mm=round(d_cl, 4),
+                            drill_r_mm=round(drill_r, 4),
+                            pad_r_mm=round(pad_r, 4),
+                            drill_edge_margin_mm=round(drill_margin, 4),
+                            trace_width_mm=round(tw, 4),
+                            source_kind=skind,
+                        )
 
         # ---- 5. DEAD_COPPER_ISLAND & inner POWER_PLANE_FRAGMENTED ----
         inner_layers = set(layers_all[1:-1]) if len(layers_all) > 2 else set()

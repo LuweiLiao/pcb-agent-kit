@@ -31,6 +31,7 @@ from pcbtwin.checks._geom import (
     region_polygon,
     unwrap_route,
 )
+from pcbtwin.core.route_check import is_gnd_plane_net
 
 _GND_TOKEN_RE = re.compile(
     r"^(?:[A-Z0-9]+[_-])*(?:GND|PGND|AGND|DGND|HGND|SGND|CGND|VSS|AVSS|DVSS|PVSS)(?:[_-]?[A-Z0-9]*)?$",
@@ -1411,6 +1412,9 @@ def check_hv_isolation(
     placements: dict[str, Any] | None = None,
     pollution_degree: int = 2,
     material_group: str = "IIIa",
+    floating_groups: Sequence[Sequence[str]] | None = None,
+    dedupe_pairs: bool | None = None,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """Audit high-voltage isolation across outer layers (creepage + clearance) and inner layers.
 
@@ -1436,6 +1440,18 @@ def check_hv_isolation(
         IEC 60664-1 pollution degree (1, 2, or 3; default 2).
     material_group:
         IEC 60664-1 CTI material group (default ``"IIIa"`` for standard FR-4).
+    floating_groups:
+        Optional groups of nets sharing a local floating reference (e.g. a switching
+        node with its own bootstrap and high-side gate-drive rails). Pairs whose nets
+        both belong to the same group are exempt from inter-domain checks while all
+        other cross-domain pairs remain fully audited.
+    dedupe_pairs:
+        When ``True``, collapse ``violations`` to the worst deficit per
+        ``(sorted(net_a, net_b), layer, kind)`` pair (preserving ``raw_violation_count``).
+        When ``None`` (default), auto-deduplicates on unconfigured multi-ground / HV
+        fallback runs or when raw violations exceed 250.
+    verbose:
+        When ``True``, always emit all raw primitive-pair violations without deduplication.
 
     Returns
     -------
@@ -1452,13 +1468,31 @@ def check_hv_isolation(
         outer_layers = {layers[0], layers[-1]}
     inner_layers = [lay for lay in layers if lay not in outer_layers]
 
+    fg_sets: list[frozenset[str]] = []
+    for grp in floating_groups or ():
+        cleaned = frozenset(str(n).strip() for n in grp if str(n).strip())
+        if len(cleaned) >= 2:
+            fg_sets.append(cleaned)
+    suppressed_floating_pairs = 0
+
+    def _same_floating_domain(na: str, nb: str) -> bool:
+        if not fg_sets or na == nb:
+            return False
+        return any(na in g and nb in g for g in fg_sets)
+
     hv_set = set(hv_nets.keys())
     hv_objs = [o for o in objs if o["net"] in hv_set]
+    unconfigured_lv_fallback = lv_nets is None
     if lv_nets is not None:
         lv_set = set(lv_nets) - hv_set
         lv_objs = [o for o in objs if o["net"] in lv_set]
     else:
         lv_objs = [o for o in objs if o["net"] not in hv_set]
+
+    all_named_nets = sorted({o["net"] for o in objs if o["net"]})
+    gnd_plane_nets = [n for n in all_named_nets if is_gnd_plane_net(n)]
+    lv_gnd_nets = [n for n in gnd_plane_nets if n not in hv_set]
+    implicit_lv_nets = [n for n in all_named_nets if n not in hv_set]
 
     max_hv = max((abs(float(v)) for v in hv_nets.values()), default=0.0)
     ref_lim = iec60664_limits_mm(
@@ -1539,8 +1573,16 @@ def check_hv_isolation(
             cand_idxs = l_tree.query(h["g"], predicate="dwithin", distance=search_d)
             if len(cand_idxs) == 0:
                 continue
+            filtered_idxs = []
+            for raw_idx in cand_idxs:
+                if _same_floating_domain(h["net"], l_lay[int(raw_idx)]["net"]):
+                    suppressed_floating_pairs += 1
+                    continue
+                filtered_idxs.append(int(raw_idx))
+            if not filtered_idxs:
+                continue
             matched_any = True
-            cand_geoms = [l_geoms[int(idx)] for idx in cand_idxs]
+            cand_geoms = [l_geoms[idx] for idx in filtered_idxs]
             dists = _shp_distance(h["g"], cand_geoms)
             h_key = ("h", lay, id(h))
 
@@ -1551,8 +1593,8 @@ def check_hv_isolation(
                 cpg_lines = _shp_shortest_line(h["g"], cand_geoms)
                 cpg_vis_mask = _shp_covers(vg.surface_tol, cpg_lines).tolist()
 
-            for k, raw_idx in enumerate(cand_idxs):
-                l_obj = l_lay[int(raw_idx)]
+            for k, raw_idx in enumerate(filtered_idxs):
+                l_obj = l_lay[raw_idx]
                 clr_d = float(dists[k])
                 same_comp = _is_same_component_pair(h, l_obj)
                 _upd_clr(clr_d, same_component=same_comp)
@@ -1612,8 +1654,14 @@ def check_hv_isolation(
         # If no pair fell within search_d, still report exact global minimum clearance/creepage.
         if not matched_any:
             for h in h_lay:
-                nearest_idx = int(l_tree.nearest(h["g"]))
-                l_obj = l_lay[nearest_idx]
+                if fg_sets:
+                    eff_l = [lo for lo in l_lay if not _same_floating_domain(h["net"], lo["net"])]
+                    if not eff_l:
+                        continue
+                    l_obj = min(eff_l, key=lambda lo: float(h["g"].distance(lo["g"])))
+                else:
+                    nearest_idx = int(l_tree.nearest(h["g"]))
+                    l_obj = l_lay[nearest_idx]
                 clr_d = float(h["g"].distance(l_obj["g"]))
                 same_comp = _is_same_component_pair(h, l_obj)
                 _upd_clr(clr_d, same_component=same_comp)
@@ -1624,12 +1672,12 @@ def check_hv_isolation(
             for h in h_lay:
                 n_idx = int(l_tree.nearest(h["g"]))
                 l_obj = l_lay[n_idx]
-                if not _is_same_component_pair(h, l_obj):
+                if not _same_floating_domain(h["net"], l_obj["net"]) and not _is_same_component_pair(h, l_obj):
                     _upd_clr(float(h["g"].distance(l_obj["g"])), same_component=False)
             if min_layout_clearance is None:
                 for h in h_lay:
                     for l_obj in l_lay:
-                        if not _is_same_component_pair(h, l_obj):
+                        if not _same_floating_domain(h["net"], l_obj["net"]) and not _is_same_component_pair(h, l_obj):
                             _upd_clr(float(h["g"].distance(l_obj["g"])), same_component=False)
 
     # ---- 2. Outer layers: HV <-> different-potential HV (IPC-2221B functional) ----
@@ -1654,6 +1702,9 @@ def check_hv_isolation(
             k1 = ("h", lay, id(h1))
             for k, j in enumerate(cand_j):
                 h2 = h_lay[j]
+                if _same_floating_domain(h1["net"], h2["net"]):
+                    suppressed_floating_pairs += 1
+                    continue
                 dv = abs(v1 - abs(float(hv_nets[h2["net"]])))
                 if dv <= 0.0:
                     continue
@@ -1705,10 +1756,18 @@ def check_hv_isolation(
                 cand_idxs = l_tree.query(h["g"], predicate="dwithin", distance=req_int + 1.0)
                 if len(cand_idxs) == 0:
                     continue
+                filtered_in = []
+                for raw_idx in cand_idxs:
+                    if _same_floating_domain(h["net"], l_lay[int(raw_idx)]["net"]):
+                        suppressed_floating_pairs += 1
+                        continue
+                    filtered_in.append(int(raw_idx))
+                if not filtered_in:
+                    continue
                 matched_inner = True
-                dists = _shp_distance(h["g"], [l_geoms[int(idx)] for idx in cand_idxs])
-                for k, raw_idx in enumerate(cand_idxs):
-                    l_obj = l_lay[int(raw_idx)]
+                dists = _shp_distance(h["g"], [l_geoms[idx] for idx in filtered_in])
+                for k, raw_idx in enumerate(filtered_in):
+                    l_obj = l_lay[raw_idx]
                     same_comp = _is_same_component_pair(h, l_obj)
                     d = float(dists[k])
                     _upd_clr(d, same_component=same_comp)
@@ -1729,7 +1788,13 @@ def check_hv_isolation(
                         )
             if not matched_inner:
                 for h in h_lay:
-                    l_obj = l_lay[int(l_tree.nearest(h["g"]))]
+                    if fg_sets:
+                        eff_l = [lo for lo in l_lay if not _same_floating_domain(h["net"], lo["net"])]
+                        if not eff_l:
+                            continue
+                        l_obj = min(eff_l, key=lambda lo: float(h["g"].distance(lo["g"])))
+                    else:
+                        l_obj = l_lay[int(l_tree.nearest(h["g"]))]
                     _upd_clr(
                         float(h["g"].distance(l_obj["g"])),
                         same_component=_is_same_component_pair(h, l_obj),
@@ -1750,6 +1815,9 @@ def check_hv_isolation(
                 dists = _shp_distance(h1["g"], [h_geoms[j] for j in cand_j])
                 for k, j in enumerate(cand_j):
                     h2 = h_lay[j]
+                    if _same_floating_domain(h1["net"], h2["net"]):
+                        suppressed_floating_pairs += 1
+                        continue
                     dv = abs(v1 - abs(float(hv_nets[h2["net"]])))
                     if dv <= 0.0:
                         continue
@@ -1786,8 +1854,9 @@ def check_hv_isolation(
         min_raw_creepage = min_creepage
 
     violations.sort(key=lambda v: (v["measured_mm"] - v["required_mm"], v["layer"], v["net_a"]))
+    raw_violation_count = len(violations)
     fixed_same_comp_cnt = sum(1 for v in violations if v.get("same_component"))
-    layout_intro_cnt = len(violations) - fixed_same_comp_cnt
+    layout_intro_cnt = raw_violation_count - fixed_same_comp_cnt
 
     hv_arch, arch_findings = _audit_hv_architecture(
         board,
@@ -1798,6 +1867,27 @@ def check_hv_isolation(
         outline=outline,
         placements=placements,
     )
+
+    emit_lv_warning = unconfigured_lv_fallback and (
+        len(gnd_plane_nets) >= 2
+        or (bool(hv_set) and bool(lv_gnd_nets) and max_hv >= 150.0)
+    )
+    if emit_lv_warning:
+        arch_findings.append(
+            {
+                "code": "UNCONFIGURED_LV_NETS_FALLBACK",
+                "severity": "warning",
+                "detail": (
+                    f"lv_nets was not specified; {len(implicit_lv_nets)} non-HV net(s) "
+                    f"(including ground/reference net(s) {lv_gnd_nets or gnd_plane_nets}) were "
+                    "implicitly treated as SELV LV. Provide explicit --hv-config hv_nets/lv_nets "
+                    "(and optional floating_groups for local bootstrap/high-side gate-drive rails) "
+                    "for accurate multi-domain isolation checking."
+                ),
+                "ground_nets": gnd_plane_nets,
+                "implicit_lv_net_count": len(implicit_lv_nets),
+            }
+        )
 
     if sub_min_slots:
         widths = sorted({s["width_mm"] for s in sub_min_slots})
@@ -1814,8 +1904,36 @@ def check_hv_isolation(
             }
         )
 
+    best_by_pair: dict[tuple[tuple[str, str], str, str], dict[str, Any]] = {}
+    count_by_pair: dict[tuple[tuple[str, str], str, str], int] = {}
+    for v in violations:
+        pk = (tuple(sorted((v["net_a"], v["net_b"]))), v["layer"], v["kind"])
+        count_by_pair[pk] = count_by_pair.get(pk, 0) + 1
+        if pk not in best_by_pair or (v["measured_mm"] - v["required_mm"]) < (
+            best_by_pair[pk]["measured_mm"] - best_by_pair[pk]["required_mm"]
+        ):
+            best_by_pair[pk] = v
+    grouped_violation_count = len(best_by_pair)
+    do_dedupe = (not verbose) and (
+        dedupe_pairs is True
+        or (dedupe_pairs is None and (emit_lv_warning or raw_violation_count > 250))
+    )
+    if do_dedupe:
+        violations_out = [
+            {
+                **v,
+                "pair_violation_count": count_by_pair[
+                    (tuple(sorted((v["net_a"], v["net_b"]))), v["layer"], v["kind"])
+                ],
+            }
+            for v in best_by_pair.values()
+        ]
+        violations_out.sort(key=lambda v: (v["measured_mm"] - v["required_mm"], v["layer"], v["net_a"]))
+    else:
+        violations_out = violations
+
     return {
-        "ok": len(violations) == 0,
+        "ok": raw_violation_count == 0,
         "grade": ref_lim["grade"],
         "pollution_degree": pollution_degree,
         "material_group": material_group,
@@ -1842,7 +1960,12 @@ def check_hv_isolation(
         ),
         "layout_introduced_count": layout_intro_cnt,
         "fixed_same_component_count": fixed_same_comp_cnt,
-        "violations": violations,
+        "raw_violation_count": raw_violation_count,
+        "grouped_violation_count": grouped_violation_count,
+        "violations_deduped": do_dedupe,
+        "floating_groups_applied": len(fg_sets),
+        "suppressed_floating_pair_count": suppressed_floating_pairs,
+        "violations": violations_out,
         "hv_architecture": hv_arch,
         "architecture_findings": arch_findings,
     }
