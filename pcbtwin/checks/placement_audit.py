@@ -41,7 +41,12 @@ from pcbtwin.checks._geom import (
     resolve_comp_pose,
     transform_local_points,
 )
-from pcbtwin.checks.body_3d import check_body_collisions, is_component_dnp
+from pcbtwin.checks.body_3d import (
+    _normalize_body_entry,
+    check_body_collisions,
+    is_component_dnp,
+    transform_body_to_board,
+)
 from pcbtwin.checks.diff_pair import auto_detect_diff_pairs
 from pcbtwin.core.route_check import is_gnd_plane_net
 
@@ -124,7 +129,7 @@ _CTRL_SUFFIX_RE = re.compile(
 )
 
 _POWER_SW_NET_RE = re.compile(
-    r"(?:^|[_-])(?:SW|LX|PHASE|PH|BST|BOOT|VSW|GATE|DRV|PWMH|PWML|HDRV|LDRV)(?:$|[-_\d])",
+    r"(?:^|[_-])(?:SW|LX|PHASE|PH|BST|BOOT|VSW|GATE|DRV|PWMH|PWML|HDRV|LDRV|BUCK|BOOST)(?:$|[-_\d])",
     re.IGNORECASE,
 )
 _POWER_RAIL_INPUT_NET_RE = re.compile(
@@ -137,10 +142,47 @@ _POWER_IC_META_RE = re.compile(
     r"GATE.?DRV|HALF.?BRIDGE|H.?BRIDGE|RECTIF)",
     re.IGNORECASE,
 )
+_SMALL_SIGNAL_FET_PKG_RE = re.compile(
+    r"(?:SOT-?23|SOT-?323|SOT-?363|SOT-?523|SOT-?563|SOT-?666|SC-?70|SC-?89|"
+    r"DFN1006|DFN1010|DFN1212|DFN1616|WDFN-?6)",
+    re.IGNORECASE,
+)
+_POWER_FET_META_RE = re.compile(
+    r"(?:IRF\d|AO34|SI23|BSC\d|NVMFS|TO-?220|TO-?252|TO-?263|DPAK|D2PAK|"
+    r"DFN5X6|PDFN|SO-?8|SOP-?8|POWER.?MOS|HALF.?BRIDGE|H.?BRIDGE|SMPS|BUCK|BOOST)",
+    re.IGNORECASE,
+)
 _LDO_META_RE = re.compile(
     r"(?:\bLDO\b|AMS1117|LM1117|NCP1117|ME6211|ME6206|RT9013|AP2112|TPS7\d|MIC52|XC62|SPX3819)",
     re.IGNORECASE,
 )
+_REGULATOR_REF_RE = re.compile(r"^(?:LDO|REG|VR|VREG|PMIC)(?:\d|_|$)", re.IGNORECASE)
+_RECESSED_CONN_META_RE = re.compile(
+    r"(?:沉板|RECESSED|MID.?MOUNT|SHIELD|METAL.?SHELL|TYPE.?C|USB|HDMI|RJ45|RJ11|SD.?CARD|SIM.?CARD|FPC)",
+    re.IGNORECASE,
+)
+_FASTENER_METRIC_RE = re.compile(
+    r"(?<![A-Za-z0-9])M(1\.2|1\.4|1\.6|2(?:\.0)?|2\.5|3(?:\.0)?|3\.5|4(?:\.0)?|5(?:\.0)?|6(?:\.0)?)(?![0-9.])",
+    re.IGNORECASE,
+)
+_FASTENER_HEAD_MM: dict[str, float] = {
+    "1.2": 2.4,
+    "1.4": 2.7,
+    "1.6": 3.0,
+    "2": 3.8,
+    "2.0": 3.8,
+    "2.5": 4.7,
+    "3": 5.5,
+    "3.0": 5.5,
+    "3.5": 6.2,
+    "4": 7.0,
+    "4.0": 7.0,
+    "5": 8.5,
+    "5.0": 8.5,
+    "6": 10.0,
+    "6.0": 10.0,
+}
+_TP_PIN_RE = re.compile(r"^(?:TP|TEST)(?:\d|_|$)", re.IGNORECASE)
 _POWER_DIODE_META_RE = re.compile(
     r"(?:SCHOTTKY|SS14|SS24|SS34|SS54|B340|B540|MBR|1N58\d\d|SR[1235]\d\d|SMBJ|SMAJ|RECTIF)",
     re.IGNORECASE,
@@ -367,7 +409,18 @@ def classify_component_zone(
         if has_sw_net or any(is_power_or_gnd_net(n) for n in net_set):
             return "POWER_SW"
     if _MOSFET_REF_RE.match(sref):
-        return "POWER_SW"
+        # Tiny small-signal/CC-switch MOSFETs (SOT-23/SOT-363/SOT-563/SC-70) without
+        # switching-node or power-input nets should NOT be misclassified as noisy SMPS switchers.
+        is_small_pkg = bool(_SMALL_SIGNAL_FET_PKG_RE.search(pkg))
+        if has_sw_net or has_pwr_in_net:
+            return "POWER_SW"
+        if not is_small_pkg and (_POWER_FET_META_RE.search(meta) or not pkg):
+            return "POWER_SW"
+        if not is_small_pkg and n_pads >= 4 and not any(
+            tok in pkg.upper() for tok in ("SOT", "SC70", "SC-70", "DFN1", "DFN2")
+        ):
+            return "POWER_SW"
+        return "PASSIVE"
     if _IC_REF_RE.match(sref):
         if _POWER_IC_META_RE.search(meta):
             return "POWER_SW"
@@ -494,17 +547,61 @@ def _iter_geom_coords(geom: Any) -> list[tuple[float, float]]:
     return coords
 
 
+def _parse_fastener_head_spec(
+    ref: str,
+    comp: dict[str, Any] | None,
+    default_head_mm: float,
+    drill_mm: float,
+) -> tuple[float, str, str | None]:
+    """Resolve realistic fastener head diameter (mm) from explicit metadata or metric size."""
+    if isinstance(comp, dict):
+        for key in ("head_dia_mm", "fastener_head_dia_mm"):
+            raw = comp.get(key)
+            if raw is not None:
+                try:
+                    val = float(raw)
+                    if math.isfinite(val) and val > 0.1:
+                        return max(val, float(drill_mm) + 0.3), "explicit", None
+                except (TypeError, ValueError):
+                    pass
+        meta = f"{_comp_meta_text(comp)} {ref}".strip()
+    else:
+        meta = str(ref or "").strip()
+
+    m = _FASTENER_METRIC_RE.search(meta)
+    if m:
+        spec_key = m.group(1)
+        head_mm = _FASTENER_HEAD_MM.get(spec_key)
+        if head_mm is not None:
+            norm_spec = f"M{spec_key[:-2] if spec_key.endswith('.0') else spec_key}"
+            return max(head_mm, float(drill_mm) + 0.5), "parsed_metric", norm_spec
+
+    return max(float(default_head_mm), float(drill_mm) + 2.0), "default", None
+
+
 def _collect_mounting_holes(
     board: dict[str, Any],
     comps_info: dict[str, dict[str, Any]],
     pads_by_ref: dict[str, list[dict[str, Any]]],
     hole_head_diameter_mm: float,
 ) -> list[dict[str, Any]]:
-    """Extract and deduplicate mounting/NPTH screw-head keepout zones."""
+    """Extract and deduplicate mounting/NPTH screw-head keepout zones with realistic fastener heads."""
     raw_holes: list[dict[str, Any]] = []
 
-    def _add_round(href: str, hx: float, hy: float, drill_mm: float, source: str) -> None:
-        ko_d = max(float(hole_head_diameter_mm), float(drill_mm) + 2.0)
+    def _add_round(
+        href: str,
+        hx: float,
+        hy: float,
+        drill_mm: float,
+        source: str,
+        *,
+        comp: dict[str, Any] | None = None,
+        side: str = "BOTH",
+        is_th_keepout: bool = True,
+    ) -> None:
+        ko_d, head_source, fastener_spec = _parse_fastener_head_spec(
+            href, comp, hole_head_diameter_mm, drill_mm
+        )
         ko_r = ko_d / 2.0
         poly = Point(hx, hy).buffer(ko_r, quad_segs=24)
         raw_holes.append(
@@ -515,6 +612,10 @@ def _collect_mounting_holes(
                 "drill_mm": drill_mm,
                 "keepout_d": ko_d,
                 "keepout_r": ko_r,
+                "head_source": head_source,
+                "fastener_spec": fastener_spec,
+                "side": side,
+                "is_th_keepout": is_th_keepout,
                 "poly": poly,
                 "source": source,
             }
@@ -530,6 +631,7 @@ def _collect_mounting_holes(
         except (KeyError, TypeError, ValueError):
             continue
         href = str(nh.get("ref") or f"NPTH{idx + 1}")
+        comp_obj = comps_info[href]["comp"] if href in comps_info else None
         if (
             str(nh.get("hole_shape") or "").lower() == "slot"
             and nh.get("slot_length") is not None
@@ -545,7 +647,9 @@ def _collect_mounting_holes(
                     ) or bool(_MOUNTING_REF_RE.match(href))
                     if swid < 2.0 and not is_mh_ref:
                         continue
-                    ko_d = max(float(hole_head_diameter_mm), swid + 2.0)
+                    ko_d, head_source, fastener_spec = _parse_fastener_head_spec(
+                        href, comp_obj, hole_head_diameter_mm, swid
+                    )
                     half_seg = max(0.0, (slen - swid) / 2.0)
                     if half_seg > 1e-6:
                         dx, dy = half_seg * math.cos(srot), half_seg * math.sin(srot)
@@ -562,6 +666,10 @@ def _collect_mounting_holes(
                             "drill_mm": swid,
                             "keepout_d": ko_d,
                             "keepout_r": ko_d / 2.0,
+                            "head_source": head_source,
+                            "fastener_spec": fastener_spec,
+                            "side": "BOTH",
+                            "is_th_keepout": True,
                             "poly": poly,
                             "source": "npth_slot",
                         }
@@ -577,41 +685,94 @@ def _collect_mounting_holes(
             href in comps_info and comps_info[href]["zone"] == "MOUNTING"
         ) or bool(_MOUNTING_REF_RE.match(href))
         if dia >= 2.0 or (dia > 1e-6 and is_mh_ref):
-            _add_round(href, hx, hy, dia, "npth_hole")
+            _add_round(href, hx, hy, dia, "npth_hole", comp=comp_obj, side="BOTH", is_th_keepout=True)
 
     # 2. MOUNTING-classified components
-    for ref, info in comps_info.items():
+    for ref in sorted(comps_info.keys()):
+        info = comps_info[ref]
         if info["zone"] != "MOUNTING":
             continue
         cpads = pads_by_ref.get(ref, [])
         big_pads = [p for p in cpads if float(p.get("hole", 0.0) or 0.0) >= 2.0]
         if big_pads:
             for p in big_pads:
-                _add_round(ref, float(p["c"][0]), float(p["c"][1]), float(p["hole"]), "mounting_comp")
+                _add_round(
+                    ref,
+                    float(p["c"][0]),
+                    float(p["c"][1]),
+                    float(p["hole"]),
+                    "mounting_comp",
+                    comp=info["comp"],
+                    side="BOTH",
+                    is_th_keepout=True,
+                )
         else:
-            drill_est = max(float(hole_head_diameter_mm) - 2.0, 2.5)
-            _add_round(ref, float(info["cx"]), float(info["cy"]), drill_est, "mounting_comp")
+            actual_drill = _max_pad_drill(info["comp"])
+            if actual_drill > 1e-6:
+                drill_est = actual_drill
+            else:
+                _, hsrc, _ = _parse_fastener_head_spec(ref, info["comp"], hole_head_diameter_mm, 0.0)
+                drill_est = 1.2 if hsrc != "default" else max(float(hole_head_diameter_mm) - 2.0, 2.5)
+            # Single-side SMD nut/standoff (drill < 2.0 mm): preserve component side
+            _add_round(
+                ref,
+                float(info["cx"]),
+                float(info["cy"]),
+                drill_est,
+                "mounting_comp",
+                comp=info["comp"],
+                side=info["side"],
+                is_th_keepout=(actual_drill >= 2.0),
+            )
 
     # 3. Large TH/NPTH pads (>= 2.0 mm drill) on synthetic _FREE* or mounting-named components
-    for ref, cpads in pads_by_ref.items():
+    for ref in sorted(pads_by_ref.keys()):
+        cpads = pads_by_ref[ref]
         is_free_or_mh = ref.startswith("_") or bool(_MOUNTING_REF_RE.match(ref)) or bool(_H_MOUNTING_REF_RE.match(ref))
         if not is_free_or_mh:
             continue
+        comp_obj = comps_info[ref]["comp"] if ref in comps_info else None
         for p in cpads:
             drill = float(p.get("hole", 0.0) or 0.0)
             if drill >= 2.0 and (p.get("th") or p.get("plated") is False):
-                _add_round(ref, float(p["c"][0]), float(p["c"][1]), drill, "large_th_pad")
+                _add_round(
+                    ref,
+                    float(p["c"][0]),
+                    float(p["c"][1]),
+                    drill,
+                    "large_th_pad",
+                    comp=comp_obj,
+                    side="BOTH",
+                    is_th_keepout=True,
+                )
 
-    # Deduplicate holes within 0.15 mm center tolerance, keeping largest keepout
+    # Deduplicate holes within 0.15 mm center tolerance on compatible sides,
+    # preferring explicit/parsed specs and TH keepouts.
+    spec_rank = {"explicit": 2, "parsed_metric": 1, "default": 0}
     deduped: list[dict[str, Any]] = []
-    for h in sorted(raw_holes, key=lambda r: (-r["keepout_r"], r["ref"])):
+    for h in sorted(
+        raw_holes,
+        key=lambda r: (
+            -spec_rank.get(r["head_source"], 0),
+            -int(bool(r["is_th_keepout"])),
+            -r["keepout_r"],
+            r["ref"],
+        ),
+    ):
         matched = False
         for ex in deduped:
-            if math.hypot(h["x"] - ex["x"], h["y"] - ex["y"]) <= 0.15:
+            same_or_both = (
+                ex["side"] == h["side"] or ex["side"] == "BOTH" or h["side"] == "BOTH"
+            )
+            if same_or_both and math.hypot(h["x"] - ex["x"], h["y"] - ex["y"]) <= 0.15:
+                if h["is_th_keepout"] and not ex["is_th_keepout"]:
+                    ex["is_th_keepout"] = True
+                    ex["side"] = "BOTH"
                 matched = True
                 break
         if not matched:
             deduped.append(h)
+    deduped.sort(key=lambda r: (r["ref"], round(r["x"], 4), round(r["y"], 4), r["side"]))
     return deduped
 
 
@@ -630,16 +791,18 @@ def _classify_net_bucket(net: str, diff_nets: set[str]) -> str:
 
 
 def _prim_mst_edges(points: list[tuple[float, float]], *, max_pts: int = 250) -> list[tuple[tuple[float, float], tuple[float, float]]]:
-    """Compute Euclidean Prim MST edges over ``points`` (uniformly subsampled if > ``max_pts``)."""
+    """Compute deterministic Euclidean Prim MST edges over ``points`` (uniformly subsampled if > ``max_pts``)."""
     n = len(points)
     if n < 2:
         return []
+    # Canonical lexicographic sort ensures 100% deterministic MST regardless of dict/pad order
+    sorted_pts = sorted(points, key=lambda p: (round(float(p[0]), 4), round(float(p[1]), 4)))
     if n > max_pts:
         step = (n - 1) / float(max_pts - 1)
-        pts = [points[int(round(i * step))] for i in range(max_pts)]
+        pts = [sorted_pts[int(round(i * step))] for i in range(max_pts)]
         n = len(pts)
     else:
-        pts = points
+        pts = sorted_pts
     if n == 2:
         return [(pts[0], pts[1])]
 
@@ -652,55 +815,46 @@ def _prim_mst_edges(points: list[tuple[float, float]], *, max_pts: int = 250) ->
     for j in range(1, n):
         dx = pts[j][0] - px
         dy = pts[j][1] - py
-        best_dist[j] = dx * dx + dy * dy
+        best_dist[j] = round(dx * dx + dy * dy, 8)
         parent[j] = 0
 
     for _ in range(n - 1):
         u = -1
-        best = float("inf")
+        best_key: tuple[float, int, int] = (float("inf"), 10**9, 10**9)
         for j in range(n):
-            if not in_tree[j] and best_dist[j] < best:
-                best = best_dist[j]
-                u = j
+            if not in_tree[j]:
+                cand_key = (best_dist[j], parent[j], j)
+                if cand_key < best_key:
+                    best_key = cand_key
+                    u = j
         if u == -1:
             break
         in_tree[u] = True
         p = parent[u]
         if p >= 0:
-            edges.append((pts[p], pts[u]))
+            a, b = pts[p], pts[u]
+            if (round(a[0], 4), round(a[1], 4)) > (round(b[0], 4), round(b[1], 4)):
+                a, b = b, a
+            edges.append((a, b))
         ux, uy = pts[u]
         for j in range(n):
             if not in_tree[j]:
                 dx = pts[j][0] - ux
                 dy = pts[j][1] - uy
-                d2 = dx * dx + dy * dy
-                if d2 < best_dist[j]:
+                d2 = round(dx * dx + dy * dy, 8)
+                if d2 < best_dist[j] or (d2 == best_dist[j] and u < parent[j]):
                     best_dist[j] = d2
                     parent[j] = u
+    edges.sort(key=lambda e: (round(e[0][0], 4), round(e[0][1], 4), round(e[1][0], 4), round(e[1][1], 4)))
     return edges
 
 
-def _compute_routability(
-    board: dict[str, Any],
+def _compute_net_hpwl_and_crossings(
     all_pads: list[dict[str, Any]],
     active_refs: set[str],
-    comps_info: dict[str, dict[str, Any]],
-    outline_poly: Polygon | None,
-    min_courtyard_gap_mm: float,
-    density_target_pct: float,
-    overlapping_pairs: set[tuple[str, str]],
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Compute weighted HPWL, MST ratsnest crossings, density, and tight rework gaps."""
-    try:
-        detected_pairs = auto_detect_diff_pairs(board)
-    except Exception:
-        detected_pairs = []
-    diff_nets: set[str] = set()
-    for np_name, nn_name in detected_pairs:
-        diff_nets.add(str(np_name))
-        diff_nets.add(str(nn_name))
-
-    # Gather unique pad positions per net across active (non-DNP, non-synthetic) components
+    diff_nets: set[str],
+) -> tuple[dict[str, float], float, int, int, list[dict[str, Any]]]:
+    """Deterministic HPWL, weighted HPWL, multipin count, and MST ratsnest crossings for ``active_refs``."""
     net_pts_seen: dict[str, dict[tuple[int, int], tuple[float, float]]] = collections.defaultdict(dict)
     for pad in all_pads:
         ref = str(pad["ref"])
@@ -711,7 +865,10 @@ def _compute_routability(
             continue
         ax, ay = float(pad["c"][0]), float(pad["c"][1])
         key = (int(round(ax * 1000.0)), int(round(ay * 1000.0)))
-        net_pts_seen[net][key] = (ax, ay)
+        prev = net_pts_seen[net].get(key)
+        cand = (round(ax, 5), round(ay, 5))
+        if prev is None or cand < prev:
+            net_pts_seen[net][key] = cand
 
     hpwl_buckets: dict[str, float] = {
         "diff_pair": 0.0,
@@ -725,8 +882,9 @@ def _compute_routability(
     multipin_net_count = 0
     mst_edges: list[dict[str, Any]] = []
 
-    for net, pt_map in net_pts_seen.items():
-        pts = list(pt_map.values())
+    for net in sorted(net_pts_seen.keys()):
+        pt_map = net_pts_seen[net]
+        pts = sorted(pt_map.values(), key=lambda p: (round(p[0], 4), round(p[1], 4)))
         if len(pts) < 2:
             continue
         xs = [p[0] for p in pts]
@@ -742,15 +900,16 @@ def _compute_routability(
             if math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-4:
                 mst_edges.append({"net": net, "bucket": bucket, "a": a, "b": b})
 
-    total_hpwl = (
-        hpwl_buckets["diff_pair"]
-        + hpwl_buckets["clock"]
-        + hpwl_buckets["analog"]
-        + hpwl_buckets["power"]
-        + hpwl_buckets["signal"]
+    mst_edges.sort(
+        key=lambda e: (
+            e["net"],
+            round(e["a"][0], 4),
+            round(e["a"][1], 4),
+            round(e["b"][0], 4),
+            round(e["b"][1], 4),
+        )
     )
 
-    # Ratsnest proper interior crossings across different non-GND nets using STRtree
     crossings = 0
     if len(mst_edges) >= 2:
         lines = [LineString([e["a"], e["b"]]) for e in mst_edges]
@@ -768,6 +927,41 @@ def _compute_routability(
                     jj = int(j)
                     if jj > i and mst_edges[i]["net"] != mst_edges[jj]["net"]:
                         crossings += 1
+
+    return hpwl_buckets, weighted_hpwl, multipin_net_count, crossings, mst_edges
+
+
+def _compute_routability(
+    board: dict[str, Any],
+    all_pads: list[dict[str, Any]],
+    active_refs: set[str],
+    comps_info: dict[str, dict[str, Any]],
+    outline_poly: Polygon | None,
+    min_courtyard_gap_mm: float,
+    density_target_pct: float,
+    overlapping_pairs: set[tuple[str, str]],
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], set[str]]:
+    """Compute weighted HPWL, MST ratsnest crossings, density, and tight rework gaps."""
+    try:
+        detected_pairs = auto_detect_diff_pairs(board)
+    except Exception:
+        detected_pairs = []
+    diff_nets: set[str] = set()
+    for np_name, nn_name in detected_pairs:
+        diff_nets.add(str(np_name))
+        diff_nets.add(str(nn_name))
+
+    hpwl_buckets, weighted_hpwl, multipin_net_count, crossings, mst_edges = (
+        _compute_net_hpwl_and_crossings(all_pads, active_refs, diff_nets)
+    )
+
+    total_hpwl = (
+        hpwl_buckets["diff_pair"]
+        + hpwl_buckets["clock"]
+        + hpwl_buckets["analog"]
+        + hpwl_buckets["power"]
+        + hpwl_buckets["signal"]
+    )
 
     # Board area & per-side occupancy density
     outline_present = outline_poly is not None and float(outline_poly.area) > 1e-6
@@ -892,49 +1086,822 @@ def _compute_routability(
         "tight_gap_count": len(tight_gap_pairs),
         "tight_gap_pairs": tight_gap_pairs,
     }
-    return routability, mst_edges, tight_gap_pairs
+    return routability, mst_edges, tight_gap_pairs, diff_nets
+
+
+def _is_active_ic_or_regulator(info: dict[str, Any], comp_pads: list[dict[str, Any]]) -> bool:
+    """Return True if a component is an active IC, power regulator, or connector."""
+    ref = info["ref"]
+    zone = info["zone"]
+    # Small 2-pin discrete protection/ESD/Schottky diodes are allowed behind connectors if clear of TH slots
+    if _DIODE_REF_RE.match(ref) and len(comp_pads) <= 2 and float(info["poly"].area) <= 4.0:
+        return False
+    if zone in ("MCU_DIG", "POWER_SW", "ANALOG_SENS", "RF", "CLOCK", "CONNECTOR"):
+        return True
+    if _IC_REF_RE.match(ref) or _REGULATOR_REF_RE.match(ref):
+        return True
+    meta = _comp_meta_text(info["comp"])
+    if _LDO_META_RE.search(meta) or _POWER_IC_META_RE.search(meta):
+        return True
+    # Catch 4+ pin active packages (SON/QFN/SOIC/SOT-23-5/6) that aren't passives/arrays/diodes/LEDs
+    if len(comp_pads) >= 4 and not (
+        _PASSIVE_REF_RE.match(ref)
+        or _DIODE_REF_RE.match(ref)
+        or _LED_REF_RE.match(ref)
+        or _MOUNTING_REF_RE.match(ref)
+        or _H_MOUNTING_REF_RE.match(ref)
+    ):
+        return True
+    return False
+
+
+def _connector_effective_edge_dist(
+    conn: dict[str, Any],
+    outline_poly: Polygon,
+    body_db: dict[str, list[Any]] | None,
+    placements: dict[str, Any],
+) -> tuple[float, float, str]:
+    """Compute raw 2D and 3D-envelope-aware edge distance (mm) for a connector."""
+    ext = outline_poly.exterior
+    body = conn["poly"]
+    raw_dist = float(body.distance(ext))
+    eff_dist = raw_dist
+    source = "2d_body"
+    comp = conn["comp"]
+    ref = conn["ref"]
+    ov = placements.get(ref)
+
+    # 1. Explicit 3D body_db entry for this footprint
+    pkg = str(comp.get("pkg") or "")
+    if body_db and pkg and pkg in body_db:
+        polys_3d: list[Polygon] = [body]
+        for raw_entry in body_db.get(pkg) or []:
+            norm = _normalize_body_entry(raw_entry)
+            if norm is None:
+                continue
+            pts = transform_body_to_board(comp, norm["pts"], placement=ov)
+            try:
+                p3 = Polygon(pts)
+                if not p3.is_valid:
+                    p3 = p3.buffer(0)
+                if not p3.is_empty and float(p3.area) > 1e-6:
+                    polys_3d.append(p3)
+            except Exception:
+                continue
+        if len(polys_3d) > 1:
+            env = unary_union(polys_3d)
+            d3 = float(env.distance(ext))
+            if d3 < eff_dist - 1e-6:
+                eff_dist = d3
+                source = "body_3d_poly"
+            return raw_dist, eff_dist, source
+
+    # 2. Explicit per-component 3D / shell outline polygon
+    for key, is_local in (
+        ("shell_outline", False),
+        ("body_3d_outline", False),
+        ("envelope_3d_outline", False),
+        ("local_shell_outline", True),
+    ):
+        spec = comp.get(key)
+        if isinstance(spec, (list, tuple)) and len(spec) >= 3:
+            try:
+                if is_local:
+                    raw_loc = [(float(p[0]), float(p[1])) for p in spec]
+                    pts = transform_local_points(comp, raw_loc, placement=ov)
+                    p3 = Polygon(pts)
+                else:
+                    p3 = _poly_from_spec(spec)
+                if p3 is not None and not p3.is_empty and float(p3.area) > 1e-6:
+                    d3 = float(unary_union([body, p3]).distance(ext))
+                    if d3 < eff_dist - 1e-6:
+                        eff_dist = d3
+                        source = "body_3d_poly"
+                    return raw_dist, eff_dist, source
+            except Exception:
+                pass
+
+    # 3. Model bounding dimensions (explicit model_size_mm / envelope_3d_mm or EasyEDA 3D Model Transform)
+    dims_mm: list[float] = []
+    for key in ("model_size_mm", "envelope_3d_mm", "body_3d_size_mm"):
+        raw_sz = comp.get(key)
+        if isinstance(raw_sz, dict):
+            for dk in ("w", "width", "depth", "depth_mm", "l", "length", "h", "height"):
+                if raw_sz.get(dk) is not None:
+                    try:
+                        v = float(raw_sz[dk])
+                        if math.isfinite(v) and v > 0.1:
+                            dims_mm.append(v)
+                    except (TypeError, ValueError):
+                        pass
+            if len(dims_mm) >= 2:
+                break
+        elif isinstance(raw_sz, (list, tuple)) and len(raw_sz) >= 2:
+            try:
+                cand_d = [float(v) for v in raw_sz[:3] if float(v) > 0.1]
+                if len(cand_d) >= 2:
+                    dims_mm = cand_d
+                    break
+            except (TypeError, ValueError):
+                pass
+
+    if not dims_mm:
+        params = comp.get("params")
+        if isinstance(params, dict):
+            tf = params.get("3D Model Transform") or params.get("3d_model_transform")
+            if isinstance(tf, str) and "," in tf:
+                toks = [t.strip() for t in tf.split(",")]
+                if len(toks) >= 3:
+                    try:
+                        cand_d = [abs(float(toks[i])) * 0.0254 for i in range(3)]
+                        cand_d = [v for v in cand_d if math.isfinite(v) and v > 0.1]
+                        if len(cand_d) >= 2:
+                            dims_mm = cand_d
+                    except (TypeError, ValueError):
+                        pass
+
+    if len(dims_mm) >= 2:
+        dims_sorted = sorted(dims_mm, reverse=True)
+        # Two largest dimensions are the horizontal shell footprint (width x mating depth)
+        model_depth = dims_sorted[1]
+        bminx, bminy, bmaxx, bmaxy = body.bounds
+        bw_b = max(0.0, bmaxx - bminx)
+        bh_b = max(0.0, bmaxy - bminy)
+        body_short = min(bw_b, bh_b)
+        if model_depth > body_short + 0.5:
+            c_pt = body.centroid
+            edge_pt = ext.interpolate(ext.project(c_pt))
+            vx = abs(edge_pt.x - c_pt.x)
+            vy = abs(edge_pt.y - c_pt.y)
+            facing_edge = (bw_b <= bh_b and vx >= vy) or (bh_b <= bw_b and vy >= vx)
+            if facing_edge:
+                extra_depth = max(0.0, model_depth - body_short)
+                d3 = max(0.0, raw_dist - extra_depth)
+                if d3 < eff_dist - 1e-6:
+                    eff_dist = d3
+                    source = "3d_model_envelope"
+
+    return raw_dist, eff_dist, source
+
+
+def _largest_empty_band_fraction(
+    intervals: list[tuple[float, float]],
+    lo: float,
+    hi: float,
+) -> tuple[float, tuple[float, float] | None]:
+    """Return (largest_uncovered_fraction, (gap_lo, gap_hi)) of [lo, hi]."""
+    span = hi - lo
+    if span <= 1e-6 or not intervals:
+        return 0.0, None
+    clipped: list[tuple[float, float]] = []
+    for a, b in intervals:
+        ca = max(lo, min(hi, float(a)))
+        cb = max(lo, min(hi, float(b)))
+        if cb > ca + 1e-6:
+            clipped.append((ca, cb))
+    if not clipped:
+        return 1.0, (lo, hi)
+    clipped.sort()
+    merged: list[tuple[float, float]] = [clipped[0]]
+    for a, b in clipped[1:]:
+        pa, pb = merged[-1]
+        if a <= pb + 1e-6:
+            merged[-1] = (pa, max(pb, b))
+        else:
+            merged.append((a, b))
+
+    best_gap = 0.0
+    best_range: tuple[float, float] | None = None
+    cursor = lo
+    for a, b in merged:
+        if a - cursor > best_gap:
+            best_gap = a - cursor
+            best_range = (cursor, a)
+        cursor = max(cursor, b)
+    if hi - cursor > best_gap:
+        best_gap = hi - cursor
+        best_range = (cursor, hi)
+    return min(1.0, max(0.0, best_gap / span)), best_range
+
+
+def _compute_connector_backside_shadow(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    th_slot_min_clearance_mm: float = 1.0,
+) -> dict[str, Any]:
+    """Detect opposite-side components placed in the XY shadow of large/TH/recessed connectors."""
+    flagged_connectors: list[dict[str, Any]] = []
+    active_violations: list[dict[str, Any]] = []
+    th_clearance_violations: list[dict[str, Any]] = []
+    dense_shadow_violations: list[dict[str, Any]] = []
+    connectors_checked = 0
+
+    for ref in sorted(comps_info.keys()):
+        conn = comps_info[ref]
+        if conn["zone"] != "CONNECTOR":
+            continue
+        cpoly = conn["poly"]
+        carea = float(cpoly.area)
+        cpads = pads_by_ref.get(ref, [])
+        th_pad_geoms = [
+            p["g"]
+            for p in cpads
+            if (p.get("th") or float(p.get("hole", 0.0) or 0.0) > 1e-6)
+            and p.get("g") is not None
+            and not p["g"].is_empty
+        ]
+        has_th = len(th_pad_geoms) > 0
+        meta = _comp_meta_text(conn["comp"])
+        is_shadow_connector = has_th or carea >= 25.0 or (
+            carea >= 12.0 and bool(_RECESSED_CONN_META_RE.search(meta))
+        )
+        if not is_shadow_connector:
+            continue
+
+        connectors_checked += 1
+        shadow_comps: list[dict[str, Any]] = []
+        overlap_polys: list[Polygon] = []
+        active_refs: list[str] = []
+        th_close_refs: list[str] = []
+
+        for oref in sorted(comps_info.keys()):
+            other = comps_info[oref]
+            if oref == ref or other["zone"] == "MOUNTING" or other["side"] == conn["side"]:
+                continue
+            if not cpoly.intersects(other["poly"]):
+                continue
+            inter = cpoly.intersection(other["poly"])
+            iarea = float(inter.area) if not inter.is_empty else 0.0
+            if iarea <= 0.01:
+                continue
+            overlap_polys.append(inter)
+            oarea = max(float(other["poly"].area), 1e-6)
+            ov_ratio = min(1.0, iarea / oarea)
+            min_th_d = (
+                min(float(other["poly"].distance(tg)) for tg in th_pad_geoms)
+                if th_pad_geoms
+                else None
+            )
+            opads = pads_by_ref.get(oref, [])
+            is_active = _is_active_ic_or_regulator(other, opads)
+            ic = inter.centroid
+            rec = {
+                "ref": oref,
+                "zone": other["zone"],
+                "side": other["side"],
+                "is_active": is_active,
+                "overlap_mm2": _r4(iarea),
+                "overlap_ratio": _r4(ov_ratio),
+                "min_th_dist_mm": _r4(min_th_d) if min_th_d is not None else None,
+                "x": _r4(ic.x),
+                "y": _r4(ic.y),
+            }
+            shadow_comps.append(rec)
+
+            if is_active and (ov_ratio >= 0.15 or iarea >= 0.5):
+                active_refs.append(oref)
+                active_violations.append(
+                    {
+                        "connector_ref": ref,
+                        "connector_side": conn["side"],
+                        "ref": oref,
+                        "zone": other["zone"],
+                        "side": other["side"],
+                        "overlap_mm2": _r4(iarea),
+                        "overlap_ratio": _r4(ov_ratio),
+                        "min_th_dist_mm": _r4(min_th_d) if min_th_d is not None else None,
+                        "x": _r4(ic.x),
+                        "y": _r4(ic.y),
+                    }
+                )
+            elif (
+                not is_active
+                and min_th_d is not None
+                and min_th_d < float(th_slot_min_clearance_mm) - 1e-6
+            ):
+                th_close_refs.append(oref)
+                th_clearance_violations.append(
+                    {
+                        "connector_ref": ref,
+                        "connector_side": conn["side"],
+                        "ref": oref,
+                        "zone": other["zone"],
+                        "side": other["side"],
+                        "min_th_dist_mm": _r4(min_th_d),
+                        "min_required_mm": _r4(th_slot_min_clearance_mm),
+                        "x": _r4(ic.x),
+                        "y": _r4(ic.y),
+                    }
+                )
+
+        if shadow_comps:
+            try:
+                shadow_area = float(unary_union(overlap_polys).area)
+            except Exception:
+                shadow_area = sum(float(p.area) for p in overlap_polys)
+            shadow_ratio = min(1.0, shadow_area / max(carea, 1e-6))
+            is_dense = shadow_ratio >= 0.25 and len(shadow_comps) >= 4
+            if is_dense:
+                cc = cpoly.centroid
+                dense_shadow_violations.append(
+                    {
+                        "connector_ref": ref,
+                        "connector_side": conn["side"],
+                        "shadow_comp_count": len(shadow_comps),
+                        "shadow_area_mm2": _r4(shadow_area),
+                        "shadow_area_ratio": _r4(shadow_ratio),
+                        "x": _r4(cc.x),
+                        "y": _r4(cc.y),
+                    }
+                )
+            if active_refs or th_close_refs or is_dense:
+                flagged_connectors.append(
+                    {
+                        "connector_ref": ref,
+                        "connector_side": conn["side"],
+                        "connector_area_mm2": _r4(carea),
+                        "has_th_slots": has_th,
+                        "shadow_comp_count": len(shadow_comps),
+                        "shadow_area_mm2": _r4(shadow_area),
+                        "shadow_area_ratio": _r4(shadow_ratio),
+                        "active_shadow_refs": sorted(active_refs),
+                        "th_close_refs": sorted(th_close_refs),
+                        "shadow_comps": shadow_comps,
+                    }
+                )
+
+    active_violations.sort(key=lambda r: (-r["overlap_mm2"], r["connector_ref"], r["ref"]))
+    th_clearance_violations.sort(key=lambda r: (r["min_th_dist_mm"], r["connector_ref"], r["ref"]))
+    dense_shadow_violations.sort(key=lambda r: (-r["shadow_area_ratio"], r["connector_ref"]))
+    return {
+        "connectors_checked": connectors_checked,
+        "th_slot_min_clearance_mm": _r4(th_slot_min_clearance_mm),
+        "flagged_connectors": flagged_connectors,
+        "active_violations": active_violations,
+        "th_clearance_violations": th_clearance_violations,
+        "dense_shadow_violations": dense_shadow_violations,
+        "violation_count": len(active_violations) + len(th_clearance_violations) + len(dense_shadow_violations),
+    }
+
+
+def _compute_fixed_tp_stubs(
+    all_pads: list[dict[str, Any]],
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    diff_nets: set[str],
+    *,
+    hs_limit_mm: float = 3.0,
+    general_limit_mm: float = 8.0,
+) -> dict[str, Any]:
+    """Measure stub distances from fixed test points (_FREE* TP pads and TP* comps) to nearest active pad."""
+    tp_refs: set[str] = set()
+    for ref, info in comps_info.items():
+        if re.match(r"^TP(?:\d|_|$)", ref, re.IGNORECASE) or re.search(
+            r"TEST.?POINT", str(info["comp"].get("pkg") or ""), re.IGNORECASE
+        ):
+            if len(pads_by_ref.get(ref, [])) <= 2:
+                tp_refs.add(ref)
+
+    # Index all active real-component pads (excluding synthetic _FREE* and TP* itself) by net
+    active_pads_by_net: dict[str, list[tuple[str, str, float, float]]] = collections.defaultdict(list)
+    for p in all_pads:
+        ref = str(p["ref"])
+        if ref.startswith("_") or ref not in comps_info or ref in tp_refs:
+            continue
+        net = str(p.get("net") or "").strip()
+        if not net or _NC_NET_RE.match(net) or is_gnd_plane_net(net):
+            continue
+        active_pads_by_net[net].append(
+            (ref, str(p.get("pin") or ""), float(p["c"][0]), float(p["c"][1]))
+        )
+
+    tp_entries: list[dict[str, Any]] = []
+    # 1. Fixed _FREE* testpoint pads (non-GND, non-NC, TP-named or non-TH SMD pad)
+    for p in all_pads:
+        ref = str(p["ref"])
+        if not ref.startswith("_"):
+            continue
+        net = str(p.get("net") or "").strip()
+        if not net or _NC_NET_RE.match(net) or is_gnd_plane_net(net):
+            continue
+        pin = str(p.get("pin") or "").strip()
+        is_th = bool(p.get("th")) or float(p.get("hole", 0.0) or 0.0) > 1e-6
+        if not (_TP_PIN_RE.match(pin) or not is_th):
+            continue
+        layers = p.get("layers") or []
+        side = "BOT" if ("BOT" in layers and "TOP" not in layers) else "TOP"
+        tp_id = pin if _TP_PIN_RE.match(pin) else f"{ref}:{pin or net}"
+        tp_entries.append(
+            {
+                "tp_id": tp_id,
+                "source": "free_pad",
+                "owner_ref": ref,
+                "net": net,
+                "side": side,
+                "x": float(p["c"][0]),
+                "y": float(p["c"][1]),
+            }
+        )
+
+    # 2. Real TP* component pads
+    for ref in sorted(tp_refs):
+        info = comps_info[ref]
+        for p in pads_by_ref.get(ref, []):
+            net = str(p.get("net") or "").strip()
+            if not net or _NC_NET_RE.match(net) or is_gnd_plane_net(net):
+                continue
+            tp_entries.append(
+                {
+                    "tp_id": ref,
+                    "source": "tp_comp",
+                    "owner_ref": ref,
+                    "net": net,
+                    "side": info["side"],
+                    "x": float(p["c"][0]),
+                    "y": float(p["c"][1]),
+                }
+            )
+
+    details: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = []
+    within_count = 0
+
+    for tp in sorted(tp_entries, key=lambda r: (r["tp_id"], r["net"], round(r["x"], 4), round(r["y"], 4))):
+        cands = active_pads_by_net.get(tp["net"], [])
+        if not cands:
+            continue
+        best_dist: float | None = None
+        best_ref = ""
+        best_pin = ""
+        best_tx, best_ty = tp["x"], tp["y"]
+        for cref, cpin, cx, cy in cands:
+            d = math.hypot(tp["x"] - cx, tp["y"] - cy)
+            if best_dist is None or d < best_dist - 1e-9 or (abs(d - best_dist) <= 1e-9 and (cref, cpin) < (best_ref, best_pin)):
+                best_dist = d
+                best_ref = cref
+                best_pin = cpin
+                best_tx, best_ty = cx, cy
+        if best_dist is None:
+            continue
+        bucket = _classify_net_bucket(tp["net"], diff_nets)
+        is_hs = bucket in ("diff_pair", "clock")
+        limit = float(hs_limit_mm) if is_hs else float(general_limit_mm)
+        ok = best_dist <= limit + 1e-6
+        if ok:
+            within_count += 1
+        rec = {
+            "tp_id": tp["tp_id"],
+            "source": tp["source"],
+            "net": tp["net"],
+            "net_bucket": bucket,
+            "is_high_speed": is_hs,
+            "side": tp["side"],
+            "x": _r4(tp["x"]),
+            "y": _r4(tp["y"]),
+            "target_x": _r4(best_tx),
+            "target_y": _r4(best_ty),
+            "nearest_ref": best_ref,
+            "nearest_pin": best_pin,
+            "stub_mm": _r4(best_dist),
+            "limit_mm": _r4(limit),
+            "within_limit": ok,
+        }
+        details.append(rec)
+        if not ok:
+            violations.append(rec)
+
+    violations.sort(key=lambda r: (not r["is_high_speed"], -r["stub_mm"], r["tp_id"]))
+    return {
+        "tp_total": len(details),
+        "tp_within_limit": within_count,
+        "hs_limit_mm": _r4(hs_limit_mm),
+        "general_limit_mm": _r4(general_limit_mm),
+        "details": details,
+        "violations": violations,
+    }
+
+
+def _compute_board_balance(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    outline_poly: Polygon | None,
+    edge_aligned_conn_refs: set[str],
+    *,
+    empty_band_warn_frac: float = 0.35,
+) -> dict[str, Any]:
+    """Compute area-weighted centroid offset, contiguous empty board bands, and opposite-side stacking."""
+    if outline_poly is not None and not outline_poly.is_empty:
+        bminx, bminy, bmaxx, bmaxy = outline_poly.bounds
+        bc = outline_poly.centroid
+        bx_c, by_c = float(bc.x), float(bc.y)
+    else:
+        non_mtg = [i["poly"] for i in comps_info.values() if i["zone"] != "MOUNTING"]
+        if non_mtg:
+            u = unary_union(non_mtg)
+            bminx, bminy, bmaxx, bmaxy = u.bounds
+            bx_c, by_c = 0.5 * (bminx + bmaxx), 0.5 * (bminy + bmaxy)
+        else:
+            bminx, bminy, bmaxx, bmaxy = -1.0, -1.0, 1.0, 1.0
+            bx_c, by_c = 0.0, 0.0
+
+    bw = max(bmaxx - bminx, 1e-6)
+    bh = max(bmaxy - bminy, 1e-6)
+
+    # Interior components exclude MOUNTING and edge-aligned connectors
+    interior: list[dict[str, Any]] = [
+        comps_info[ref]
+        for ref in sorted(comps_info.keys())
+        if comps_info[ref]["zone"] != "MOUNTING" and ref not in edge_aligned_conn_refs
+    ]
+
+    weighted_centroid: list[float] | None = None
+    centroid_offset_mm: float | None = None
+    centroid_offset_x_mm: float | None = None
+    centroid_offset_y_mm: float | None = None
+    centroid_offset_ratio: float | None = None
+    empty_x_frac = 0.0
+    empty_y_frac = 0.0
+    empty_x_range: tuple[float, float] | None = None
+    empty_y_range: tuple[float, float] | None = None
+
+    if interior:
+        total_w = 0.0
+        sum_x = 0.0
+        sum_y = 0.0
+        x_intervals: list[tuple[float, float]] = []
+        y_intervals: list[tuple[float, float]] = []
+        for info in interior:
+            p = info["poly"]
+            area = max(float(p.area), 0.05)
+            c = p.centroid
+            total_w += area
+            sum_x += area * float(c.x)
+            sum_y += area * float(c.y)
+            ix0, iy0, ix1, iy1 = p.bounds
+            x_intervals.append((ix0, ix1))
+            y_intervals.append((iy0, iy1))
+        cx_w = sum_x / total_w
+        cy_w = sum_y / total_w
+        dx = cx_w - bx_c
+        dy = cy_w - by_c
+        weighted_centroid = [_r4(cx_w), _r4(cy_w)]
+        centroid_offset_x_mm = _r4(dx)
+        centroid_offset_y_mm = _r4(dy)
+        centroid_offset_mm = _r4(math.hypot(dx, dy))
+        centroid_offset_ratio = _r4(max(abs(dx) / (0.5 * bw), abs(dy) / (0.5 * bh)))
+        empty_x_frac, empty_x_range = _largest_empty_band_fraction(x_intervals, bminx, bmaxx)
+        empty_y_frac, empty_y_range = _largest_empty_band_fraction(y_intervals, bminy, bmaxy)
+
+    # Opposite-side body-to-body overlaps (TOP vs BOT, excluding MOUNTING)
+    top_items = [comps_info[r] for r in sorted(comps_info.keys()) if comps_info[r]["side"] == "TOP" and comps_info[r]["zone"] != "MOUNTING"]
+    bot_items = [comps_info[r] for r in sorted(comps_info.keys()) if comps_info[r]["side"] == "BOT" and comps_info[r]["zone"] != "MOUNTING"]
+    opp_overlaps: list[dict[str, Any]] = []
+    active_opp_count = 0
+    if top_items and bot_items:
+        bot_tree = STRtree([it["poly"] for it in bot_items])
+        for t in top_items:
+            t_active = _is_active_ic_or_regulator(t, pads_by_ref.get(t["ref"], [])) or bool(_LED_REF_RE.match(t["ref"])) or t["ref"].upper().startswith("RGB")
+            for j_raw in bot_tree.query(t["poly"]):
+                b = bot_items[int(j_raw)]
+                if not t["poly"].intersects(b["poly"]):
+                    continue
+                inter = t["poly"].intersection(b["poly"])
+                iarea = float(inter.area) if not inter.is_empty else 0.0
+                if iarea <= 0.05:
+                    continue
+                b_active = _is_active_ic_or_regulator(b, pads_by_ref.get(b["ref"], [])) or bool(_LED_REF_RE.match(b["ref"])) or b["ref"].upper().startswith("RGB")
+                involves_active = t_active or b_active
+                if involves_active:
+                    active_opp_count += 1
+                ic = inter.centroid
+                opp_overlaps.append(
+                    {
+                        "top_ref": t["ref"],
+                        "bot_ref": b["ref"],
+                        "top_zone": t["zone"],
+                        "bot_zone": b["zone"],
+                        "overlap_mm2": _r4(iarea),
+                        "involves_active_or_led": involves_active,
+                        "x": _r4(ic.x),
+                        "y": _r4(ic.y),
+                    }
+                )
+    opp_overlaps.sort(key=lambda r: (-r["overlap_mm2"], r["top_ref"], r["bot_ref"]))
+
+    max_empty_frac = max(empty_x_frac, empty_y_frac)
+    empty_axis: str | None = None
+    empty_range_out: list[float] | None = None
+    if max_empty_frac > 1e-6:
+        if empty_y_frac >= empty_x_frac:
+            empty_axis = "y"
+            empty_range_out = [_r4(empty_y_range[0]), _r4(empty_y_range[1])] if empty_y_range else None
+        else:
+            empty_axis = "x"
+            empty_range_out = [_r4(empty_x_range[0]), _r4(empty_x_range[1])] if empty_x_range else None
+
+    imbalanced = (
+        len(interior) >= 4
+        and max_empty_frac >= float(empty_band_warn_frac) - 1e-6
+        and (len(opp_overlaps) >= 2 or active_opp_count >= 1)
+    )
+
+    return {
+        "interior_comp_count": len(interior),
+        "top_comp_count": len(top_items),
+        "bot_comp_count": len(bot_items),
+        "board_center_mm": [_r4(bx_c), _r4(by_c)],
+        "weighted_centroid_mm": weighted_centroid,
+        "centroid_offset_mm": centroid_offset_mm,
+        "centroid_offset_x_mm": centroid_offset_x_mm,
+        "centroid_offset_y_mm": centroid_offset_y_mm,
+        "centroid_offset_ratio": centroid_offset_ratio,
+        "empty_x_band_frac": _r4(empty_x_frac),
+        "empty_y_band_frac": _r4(empty_y_frac),
+        "max_empty_band_frac": _r4(max_empty_frac),
+        "empty_band_axis": empty_axis,
+        "empty_band_range_mm": empty_range_out,
+        "opposite_side_overlap_count": len(opp_overlaps),
+        "active_opposite_overlap_count": active_opp_count,
+        "opposite_side_overlaps": opp_overlaps,
+        "imbalanced": imbalanced,
+    }
+
+
+def _compute_fastener_envelope(
+    mounting_holes: list[dict[str, Any]],
+    comps_info: dict[str, dict[str, Any]],
+    outline_poly: Polygon | None,
+    *,
+    connector_clearance_min_mm: float = 0.5,
+) -> dict[str, Any]:
+    """Audit fastener head overlap, board-edge protrusion, and adjacent connector clearance."""
+    head_overlaps: list[dict[str, Any]] = []
+    head_protrusions: list[dict[str, Any]] = []
+    connector_clearances: list[dict[str, Any]] = []
+    fasteners_out: list[dict[str, Any]] = []
+
+    connectors = [
+        comps_info[r]
+        for r in sorted(comps_info.keys())
+        if comps_info[r]["zone"] == "CONNECTOR"
+    ]
+
+    # Pairwise same-side fastener-to-fastener head overlap
+    min_ff_gap: dict[int, float] = {}
+    for i in range(len(mounting_holes)):
+        a = mounting_holes[i]
+        for j in range(i + 1, len(mounting_holes)):
+            b = mounting_holes[j]
+            same_side = (a["side"] == b["side"]) or a["side"] == "BOTH" or b["side"] == "BOTH"
+            if not same_side:
+                continue
+            cdist = math.hypot(a["x"] - b["x"], a["y"] - b["y"])
+            sum_r = float(a["keepout_r"]) + float(b["keepout_r"])
+            gap = cdist - sum_r
+            if i not in min_ff_gap or gap < min_ff_gap[i]:
+                min_ff_gap[i] = gap
+            if j not in min_ff_gap or gap < min_ff_gap[j]:
+                min_ff_gap[j] = gap
+            if gap < -0.02:
+                ra, rb = sorted((a["ref"], b["ref"]))
+                side_lbl = a["side"] if a["side"] == b["side"] else "BOTH"
+                head_overlaps.append(
+                    {
+                        "ref_a": ra,
+                        "ref_b": rb,
+                        "side": side_lbl,
+                        "center_dist_mm": _r4(cdist),
+                        "sum_radii_mm": _r4(sum_r),
+                        "overlap_mm": _r4(-gap),
+                        "x": _r4(0.5 * (a["x"] + b["x"])),
+                        "y": _r4(0.5 * (a["y"] + b["y"])),
+                    }
+                )
+
+    for idx, mh in enumerate(mounting_holes):
+        hpoly = mh["poly"]
+        edge_margin: float | None = None
+        if outline_poly is not None:
+            if outline_poly.contains(hpoly):
+                edge_margin = float(hpoly.distance(outline_poly.exterior))
+            else:
+                outside = hpoly.difference(outline_poly)
+                if not outside.is_empty and float(outside.area) > 1e-4:
+                    out_pts = _iter_geom_coords(outside)
+                    prot = max((float(outline_poly.distance(Point(px, py))) for px, py in out_pts), default=0.0)
+                    edge_margin = -prot
+                    if prot > 0.15:
+                        oc = outside.centroid
+                        head_protrusions.append(
+                            {
+                                "ref": mh["ref"],
+                                "side": mh["side"],
+                                "fastener_spec": mh["fastener_spec"],
+                                "head_dia_mm": _r4(mh["keepout_d"]),
+                                "protrusion_mm": _r4(prot),
+                                "x": _r4(oc.x),
+                                "y": _r4(oc.y),
+                            }
+                        )
+                else:
+                    edge_margin = 0.0
+
+        min_conn_gap: float | None = None
+        for conn in connectors:
+            if mh["side"] != "BOTH" and conn["side"] != mh["side"]:
+                continue
+            d = float(hpoly.distance(conn["poly"]))
+            if min_conn_gap is None or d < min_conn_gap:
+                min_conn_gap = d
+            if 1e-6 < d < float(connector_clearance_min_mm) - 1e-6:
+                cc = conn["poly"].centroid
+                connector_clearances.append(
+                    {
+                        "fastener_ref": mh["ref"],
+                        "connector_ref": conn["ref"],
+                        "side": conn["side"],
+                        "gap_mm": _r4(d),
+                        "min_required_mm": _r4(connector_clearance_min_mm),
+                        "x": _r4(0.5 * (mh["x"] + cc.x)),
+                        "y": _r4(0.5 * (mh["y"] + cc.y)),
+                    }
+                )
+
+        fasteners_out.append(
+            {
+                "ref": mh["ref"],
+                "side": mh["side"],
+                "fastener_spec": mh["fastener_spec"],
+                "head_dia_mm": _r4(mh["keepout_d"]),
+                "head_source": mh["head_source"],
+                "drill_mm": _r4(mh["drill_mm"]),
+                "edge_margin_mm": _r4(edge_margin) if edge_margin is not None else None,
+                "min_fastener_gap_mm": _r4(min_ff_gap[idx]) if idx in min_ff_gap else None,
+                "min_connector_gap_mm": _r4(min_conn_gap) if min_conn_gap is not None else None,
+            }
+        )
+
+    head_overlaps.sort(key=lambda r: (-r["overlap_mm"], r["ref_a"], r["ref_b"]))
+    head_protrusions.sort(key=lambda r: (-r["protrusion_mm"], r["ref"]))
+    connector_clearances.sort(key=lambda r: (r["gap_mm"], r["fastener_ref"], r["connector_ref"]))
+    return {
+        "fasteners": fasteners_out,
+        "head_overlaps": head_overlaps,
+        "head_protrusions": head_protrusions,
+        "connector_clearances": connector_clearances,
+        "violation_count": len(head_overlaps) + len(head_protrusions) + len(connector_clearances),
+    }
 
 
 def _compute_engineering(
     comps_info: dict[str, dict[str, Any]],
     pads_by_ref: dict[str, list[dict[str, Any]]],
+    all_pads: list[dict[str, Any]],
+    diff_nets: set[str],
     outline_poly: Polygon | None,
+    body_db: dict[str, list[Any]] | None,
+    placements: dict[str, Any],
     decap_max_mm: float,
     xtal_max_mm: float,
     rf_noise_min_mm: float,
 ) -> dict[str, Any]:
-    """Evaluate connector ergonomics, decap/clock proximity, domain isolation, and power flow."""
+    """Evaluate connector ergonomics, decap/clock proximity, domain isolation, power flow, backside shadow, TP stubs, and board balance."""
     # IC pad lookup by net (for decap and crystal pairing)
     ic_pads_by_net: dict[str, list[tuple[str, tuple[float, float]]]] = collections.defaultdict(list)
     ic_refs: set[str] = set()
-    for ref, info in comps_info.items():
+    for ref in sorted(comps_info.keys()):
         cpads = pads_by_ref.get(ref, [])
-        if _IC_REF_RE.match(ref) and len(cpads) >= 4:
+        if (_IC_REF_RE.match(ref) or _REGULATOR_REF_RE.match(ref)) and len(cpads) >= 4:
             ic_refs.add(ref)
             for p in cpads:
                 net = str(p.get("net") or "").strip()
                 if net and not _NC_NET_RE.match(net):
                     ic_pads_by_net[net].append((ref, (float(p["c"][0]), float(p["c"][1]))))
 
-    # 1. Connectors & edge alignment / exit corridor blocking
-    connectors = [info for info in comps_info.values() if info["zone"] == "CONNECTOR"]
+    # 1. Connectors & edge alignment / exit corridor blocking (with optional 3D envelope support)
+    connectors = [comps_info[r] for r in sorted(comps_info.keys()) if comps_info[r]["zone"] == "CONNECTOR"]
     edge_aligned = 0
     corridor_blocked = 0
+    edge_aligned_conn_refs: set[str] = set()
     connector_details: list[dict[str, Any]] = []
     if outline_poly is not None:
         ext = outline_poly.exterior
         blockers_by_side: dict[str, list[dict[str, Any]]] = {"TOP": [], "BOT": []}
-        for info in comps_info.values():
+        for ref in sorted(comps_info.keys()):
+            info = comps_info[ref]
             if info["zone"] in ("CONNECTOR", "MOUNTING", "PASSIVE", "DECAP"):
                 continue
             blockers_by_side.setdefault(info["side"], []).append(info)
 
         for conn in connectors:
             body = conn["poly"]
-            dist_edge = float(body.distance(ext))
+            raw_dist_edge, dist_edge, align_src = _connector_effective_edge_dist(
+                conn, outline_poly, body_db, placements
+            )
             aligned = dist_edge <= 3.0
             if aligned:
                 edge_aligned += 1
+                edge_aligned_conn_refs.add(conn["ref"])
 
             blocked_by: list[str] = []
             if 0.25 < dist_edge <= 20.0:
@@ -958,6 +1925,8 @@ def _compute_engineering(
                     "ref": conn["ref"],
                     "side": conn["side"],
                     "edge_dist_mm": _r4(dist_edge),
+                    "raw_edge_dist_mm": _r4(raw_dist_edge),
+                    "edge_aligned_source": align_src,
                     "edge_aligned": aligned,
                     "corridor_blockers": sorted(blocked_by),
                 }
@@ -1109,7 +2078,9 @@ def _compute_engineering(
     stage_pts = [(sw["cx"], sw["cy"]) for sw in power_sw_comps]
     if not stage_pts:
         for info in comps_info.values():
-            if _IC_REF_RE.match(info["ref"]) and _LDO_META_RE.search(_comp_meta_text(info["comp"])):
+            if (_IC_REF_RE.match(info["ref"]) or _REGULATOR_REF_RE.match(info["ref"])) and (
+                _REGULATOR_REF_RE.match(info["ref"]) or _LDO_META_RE.search(_comp_meta_text(info["comp"]))
+            ):
                 stage_pts.append((info["cx"], info["cy"]))
 
     load_pts = [(info["cx"], info["cy"]) for info in comps_info.values() if info["zone"] == "MCU_DIG"]
@@ -1136,6 +2107,15 @@ def _compute_engineering(
                 "load": [_r4(p_ld[0]), _r4(p_ld[1])],
             }
 
+    # 6. Connector backside shadow (opposite-side components under large/TH/recessed connectors)
+    connector_backside_shadow = _compute_connector_backside_shadow(comps_info, pads_by_ref)
+
+    # 7. Fixed test-point stub lengths
+    fixed_tp_stubs = _compute_fixed_tp_stubs(all_pads, comps_info, pads_by_ref, diff_nets)
+
+    # 8. Board spatial balance & unnecessary double-sided stacking
+    board_balance = _compute_board_balance(comps_info, pads_by_ref, outline_poly, edge_aligned_conn_refs)
+
     return {
         "edge_connectors_total": len(connectors),
         "edge_aligned_count": edge_aligned,
@@ -1159,6 +2139,9 @@ def _compute_engineering(
         "isolation_violations": isolation_violations,
         "power_flow_score": power_flow_score,
         "power_flow_chain": power_flow_chain,
+        "connector_backside_shadow": connector_backside_shadow,
+        "fixed_tp_stubs": fixed_tp_stubs,
+        "board_balance": board_balance,
     }
 
 
@@ -1414,13 +2397,16 @@ def _audit_placement_core(
                     )
     out_of_board_errors.sort(key=lambda r: (-r["protrusion_mm"], r["ref"]))
 
-    # Mounting hole screw-head keepout intrusions (both sides)
-    mounting_holes = _collect_mounting_holes(board, comps_info, pads_by_ref, hole_head_diameter_mm)
+    # Mounting hole screw-head keepout intrusions (both sides for TH/NPTH, same-side for SMD nuts)
+    mounting_holes = _collect_mounting_holes(board_norm, comps_info, pads_by_ref, hole_head_diameter_mm)
     mounting_hole_intrusions: list[dict[str, Any]] = []
     for hole in mounting_holes:
         hpoly = hole["poly"]
-        for info in comps_info.values():
+        for ref_i in sorted(comps_info.keys()):
+            info = comps_info[ref_i]
             if info["zone"] == "MOUNTING" or info["ref"] == hole["ref"]:
+                continue
+            if not hole.get("is_th_keepout", True) and hole.get("side") in ("TOP", "BOT") and info["side"] != hole["side"]:
                 continue
             if not info["poly"].intersects(hpoly):
                 continue
@@ -1452,6 +2438,42 @@ def _audit_placement_core(
                 ref=info["ref"],
             )
     mounting_hole_intrusions.sort(key=lambda r: (-r["overlap_mm2"], r["hole_ref"], r["ref"]))
+
+    # Fastener envelope audit (head-to-head overlap, board-edge protrusion, connector clearance)
+    fastener_envelope = _compute_fastener_envelope(mounting_holes, comps_info, outline_poly)
+    for ov in fastener_envelope["head_overlaps"]:
+        _add_finding(
+            "warning",
+            "FASTENER_ENVELOPE",
+            f"Fastener head overlap: {ov['ref_a']} & {ov['ref_b']}",
+            f"Same-side ({ov['side']}) fastener heads overlap by {ov['overlap_mm']:.2f} mm (center dist {ov['center_dist_mm']:.2f} mm < sum radii {ov['sum_radii_mm']:.2f} mm)",
+            ov["x"],
+            ov["y"],
+            ov["side"],
+            ref=f"{ov['ref_a']},{ov['ref_b']}",
+        )
+    for pr in fastener_envelope["head_protrusions"]:
+        _add_finding(
+            "warning",
+            "FASTENER_ENVELOPE",
+            f"Fastener head overhangs board: {pr['ref']}",
+            f"Ø{pr['head_dia_mm']:.1f} mm fastener head protrudes {pr['protrusion_mm']:.2f} mm past board outline",
+            pr["x"],
+            pr["y"],
+            pr["side"],
+            ref=pr["ref"],
+        )
+    for cc in fastener_envelope["connector_clearances"]:
+        _add_finding(
+            "warning",
+            "FASTENER_ENVELOPE",
+            f"Fastener close to connector: {cc['fastener_ref']} vs {cc['connector_ref']}",
+            f"Fastener head clearance to {cc['connector_ref']} is {cc['gap_mm']:.2f} mm (< {cc['min_required_mm']:.2f} mm)",
+            cc["x"],
+            cc["y"],
+            cc["side"],
+            ref=f"{cc['fastener_ref']},{cc['connector_ref']}",
+        )
 
     # Component keepout & internal board cutout intrusions
     keepout_polys_render: list[dict[str, Any]] = []
@@ -1573,6 +2595,7 @@ def _audit_placement_core(
         "edge_connector_overhangs": edge_connector_overhangs,
         "edge_clearance_warnings": edge_clearance_warnings,
         "mounting_hole_intrusions": mounting_hole_intrusions,
+        "fastener_envelope": fastener_envelope,
         "keepout_intrusions": keepout_intrusions,
         "skipped_dnp_refs": skipped_dnp_refs,
         "hard_collision_total": hard_collision_total,
@@ -1582,8 +2605,8 @@ def _audit_placement_core(
     # ------------------------------------------------------------------
     # Dimension 2: Routability Metrics
     # ------------------------------------------------------------------
-    routability, mst_edges, tight_gap_pairs = _compute_routability(
-        board,
+    routability, mst_edges, tight_gap_pairs, diff_nets = _compute_routability(
+        board_norm,
         all_pads,
         active_refs,
         comps_info,
@@ -1610,7 +2633,11 @@ def _audit_placement_core(
     engineering = _compute_engineering(
         comps_info,
         pads_by_ref,
+        all_pads,
+        diff_nets,
         outline_poly,
+        body_db,
+        pl,
         decap_max_mm,
         xtal_max_mm,
         rf_noise_min_mm,
@@ -1655,6 +2682,74 @@ def _audit_placement_core(
             ref=f"{iv['sens_ref']},{iv['power_ref']}",
         )
 
+    shadow = engineering["connector_backside_shadow"]
+    for sv in shadow["active_violations"]:
+        th_note = (
+            f", min dist to TH slot {sv['min_th_dist_mm']:.2f} mm"
+            if sv["min_th_dist_mm"] is not None
+            else ""
+        )
+        _add_finding(
+            "warning",
+            "CONNECTOR_BACKSIDE_SHADOW",
+            f"Active part under connector shadow: {sv['ref']} under {sv['connector_ref']}",
+            f"{sv['side']} active part ({sv['zone']}) overlaps {sv['overlap_ratio'] * 100:.1f}% ({sv['overlap_mm2']:.2f} mm^2) beneath {sv['connector_side']} connector {sv['connector_ref']}{th_note}",
+            sv["x"],
+            sv["y"],
+            sv["side"],
+            ref=f"{sv['ref']},{sv['connector_ref']}",
+        )
+    for tv in shadow["th_clearance_violations"]:
+        _add_finding(
+            "warning",
+            "CONNECTOR_BACKSIDE_SHADOW",
+            f"Backside part too close to connector TH slot: {tv['ref']} under {tv['connector_ref']}",
+            f"{tv['side']} part {tv['ref']} is {tv['min_th_dist_mm']:.2f} mm from {tv['connector_ref']} TH mounting slot (< {tv['min_required_mm']:.2f} mm)",
+            tv["x"],
+            tv["y"],
+            tv["side"],
+            ref=f"{tv['ref']},{tv['connector_ref']}",
+        )
+    for ds in shadow["dense_shadow_violations"]:
+        _add_finding(
+            "warning",
+            "CONNECTOR_BACKSIDE_SHADOW",
+            f"Dense component cluster under connector: {ds['connector_ref']}",
+            f"{ds['shadow_comp_count']} opposite-side parts cover {ds['shadow_area_ratio'] * 100:.1f}% ({ds['shadow_area_mm2']:.2f} mm^2) of {ds['connector_ref']} backside projection",
+            ds["x"],
+            ds["y"],
+            "BOT" if ds["connector_side"] == "TOP" else "TOP",
+            ref=ds["connector_ref"],
+        )
+
+    tp_stubs = engineering["fixed_tp_stubs"]
+    for tpv in tp_stubs["violations"]:
+        speed_lbl = "high-speed/diff" if tpv["is_high_speed"] else "signal/power"
+        _add_finding(
+            "warning",
+            "FIXED_TP_STUB",
+            f"Long fixed TP stub: {tpv['tp_id']} ({tpv['net']})",
+            f"Fixed {speed_lbl} test point {tpv['tp_id']} is {tpv['stub_mm']:.2f} mm from nearest active pad {tpv['nearest_ref']}.{tpv['nearest_pin']} (> {tpv['limit_mm']:.1f} mm)",
+            tpv["x"],
+            tpv["y"],
+            tpv["side"],
+            ref=tpv["tp_id"],
+            net=tpv["net"],
+        )
+
+    balance = engineering["board_balance"]
+    if balance["imbalanced"]:
+        bc_pt = balance["weighted_centroid_mm"] or balance["board_center_mm"]
+        _add_finding(
+            "warning",
+            "BOARD_BALANCE",
+            f"Severe board imbalance with double-sided stacking ({balance['max_empty_band_frac'] * 100:.1f}% empty)",
+            f"Largest contiguous empty {balance['empty_band_axis'] or ''} band is {balance['max_empty_band_frac'] * 100:.1f}% while {balance['opposite_side_overlap_count']} opposite-side overlaps ({balance['active_opposite_overlap_count']} active/LED) exist; centroid offset {balance['centroid_offset_mm']:.2f} mm",
+            bc_pt[0],
+            bc_pt[1],
+            "TOP",
+        )
+
     # ------------------------------------------------------------------
     # Composite Score (0 - 100)
     # ------------------------------------------------------------------
@@ -1677,18 +2772,32 @@ def _audit_placement_core(
         score -= (0.5 - pf_score) * 8.0
     if routability["ratsnest_crossings"] > 0 and routability["multipin_net_count"] > 0:
         score -= min(6.0, (routability["ratsnest_crossings"] / routability["multipin_net_count"]) * 1.5)
+    # New V2 blind-spot penalties
+    score -= min(18.0, 6.0 * len(shadow["active_violations"]))
+    score -= min(6.0, 2.0 * len(shadow["th_clearance_violations"]))
+    score -= min(8.0, 4.0 * len(shadow["dense_shadow_violations"]))
+    tp_pen = sum(5.0 if v["is_high_speed"] else 2.5 for v in tp_stubs["violations"])
+    score -= min(15.0, tp_pen)
+    if balance["imbalanced"]:
+        score -= min(10.0, 6.0 + 0.5 * max(0, balance["opposite_side_overlap_count"] - 2))
+    fe_pen = (
+        3.0 * len(fastener_envelope["head_overlaps"])
+        + 2.0 * len(fastener_envelope["head_protrusions"])
+        + 2.0 * len(fastener_envelope["connector_clearances"])
+    )
+    score -= min(10.0, fe_pen)
     score_100 = round(max(0.0, min(100.0, score)), 2)
 
     # ------------------------------------------------------------------
-    # Dimension 4: Reference Comparison (optional)
+    # Dimension 4: Reference Comparison (optional, DNP-aligned)
     # ------------------------------------------------------------------
     vs_reference: dict[str, Any] | None = None
     if ref_board is not None:
-        ref_rep = audit_placement(
+        ref_rep, ref_ctx = _audit_placement_core(
             ref_board,
             placements=None,
             ref_board=None,
-            body_db=None,
+            body_db=body_db,
             min_courtyard_gap_mm=min_courtyard_gap_mm,
             edge_clearance_mm=edge_clearance_mm,
             hole_head_diameter_mm=hole_head_diameter_mm,
@@ -1712,10 +2821,56 @@ def _audit_placement_core(
         if engineering["decap_avg_mm"] is not None and r_eng["decap_avg_mm"] is not None:
             decap_delta = _r4(engineering["decap_avg_mm"] - r_eng["decap_avg_mm"])
 
+        ref_comps_raw = _board_comps(ref_board)
+        ref_active_refs = set(ref_ctx["comps_info"].keys())
+        ref_all_non_free = {str(r) for r in ref_comps_raw.keys() if not str(r).startswith("_")}
+        cand_all_non_free = {str(r) for r in comps_raw.keys() if not str(r).startswith("_")}
+
+        matched_active_refs = active_refs & ref_active_refs
+        all_shared_refs = cand_all_non_free & ref_all_non_free
+        dnp_mismatch_count = len(active_refs ^ ref_active_refs)
+        combined_diff_nets = diff_nets | set(ref_ctx.get("diff_nets") or ())
+
+        def _aligned_block(target_refs: set[str]) -> dict[str, Any]:
+            cb, cw, cm, cc, _ = _compute_net_hpwl_and_crossings(all_pads, target_refs, combined_diff_nets)
+            rb, rw, rm, rc, _ = _compute_net_hpwl_and_crossings(ref_ctx["all_pads"], target_refs, combined_diff_nets)
+            c_tot = cb["diff_pair"] + cb["clock"] + cb["analog"] + cb["power"] + cb["signal"]
+            r_tot = rb["diff_pair"] + rb["clock"] + rb["analog"] + rb["power"] + rb["signal"]
+            return {
+                "component_count": len(target_refs),
+                "cand_multipin_net_count": cm,
+                "ref_multipin_net_count": rm,
+                "cand_hpwl_mm": _r4(c_tot),
+                "ref_hpwl_mm": _r4(r_tot),
+                "hpwl_ratio": _ratio(c_tot, r_tot),
+                "cand_weighted_hpwl_mm": _r4(cw),
+                "ref_weighted_hpwl_mm": _r4(rw),
+                "weighted_hpwl_ratio": _ratio(cw, rw),
+                "cand_crossings": cc,
+                "ref_crossings": rc,
+                "crossings_ratio": _ratio(float(cc), float(rc)),
+            }
+
+        matched_active_cmp = _aligned_block(matched_active_refs)
+        all_components_cmp = _aligned_block(all_shared_refs)
+
+        if matched_active_refs:
+            top_hpwl_ratio = matched_active_cmp["hpwl_ratio"]
+            top_whpwl_ratio = matched_active_cmp["weighted_hpwl_ratio"]
+            top_cross_ratio = matched_active_cmp["crossings_ratio"]
+        else:
+            top_hpwl_ratio = _ratio(routability["total_hpwl_mm"], r_rout["total_hpwl_mm"])
+            top_whpwl_ratio = _ratio(routability["weighted_hpwl_mm"], r_rout["weighted_hpwl_mm"])
+            top_cross_ratio = _ratio(float(routability["ratsnest_crossings"]), float(r_rout["ratsnest_crossings"]))
+
         vs_reference = {
-            "hpwl_ratio_vs_ref": _ratio(routability["total_hpwl_mm"], r_rout["total_hpwl_mm"]),
-            "weighted_hpwl_ratio_vs_ref": _ratio(routability["weighted_hpwl_mm"], r_rout["weighted_hpwl_mm"]),
-            "crossings_ratio_vs_ref": _ratio(float(routability["ratsnest_crossings"]), float(r_rout["ratsnest_crossings"])),
+            "dnp_aligned": True,
+            "dnp_mismatch_count": dnp_mismatch_count,
+            "hpwl_ratio_vs_ref": top_hpwl_ratio,
+            "weighted_hpwl_ratio_vs_ref": top_whpwl_ratio,
+            "crossings_ratio_vs_ref": top_cross_ratio,
+            "matched_active": matched_active_cmp,
+            "all_components": all_components_cmp,
             "decap_avg_delta_mm": decap_delta,
             "density_delta_pct": round(routability["max_side_density_pct"] - r_rout["max_side_density_pct"], 2),
             "hard_collision_delta": hard_collision_total - r_mech["hard_collision_total"],
@@ -1755,6 +2910,7 @@ def _audit_placement_core(
         "mst_edges": mst_edges,
         "tight_gap_pairs": tight_gap_pairs,
         "all_pads": all_pads,
+        "diff_nets": diff_nets,
     }
     return report, ctx
 
@@ -2097,6 +3253,21 @@ def _render_single_panel(
         px, py = to_px(float(tg["x"]), float(tg["y"]))
         r = 7
         dl.ellipse([px - r, py - r, px + r, py + r], outline=(251, 146, 60, 230), width=2)
+
+    # Highlight connector backside shadow active violations (amber dashed box/ring)
+    eng_r = report["engineering"]
+    for sv in (eng_r.get("connector_backside_shadow") or {}).get("active_violations", []):
+        px, py = to_px(float(sv["x"]), float(sv["y"]))
+        r = 9
+        dl.ellipse([px - r, py - r, px + r, py + r], outline=(245, 158, 11, 240), width=2)
+
+    # Highlight long fixed TP stubs (magenta dashed vector from TP to nearest active pad)
+    for tpv in (eng_r.get("fixed_tp_stubs") or {}).get("violations", []):
+        p0 = to_px(float(tpv["x"]), float(tpv["y"]))
+        p1 = to_px(float(tpv["target_x"]), float(tpv["target_y"]))
+        col = (244, 63, 94, 220) if tpv.get("is_high_speed") else (232, 121, 249, 190)
+        _draw_dashed_segment(dl, p0, p1, fill=col, width=2, dash_px=6.0, gap_px=4.0)
+        dl.ellipse([p0[0] - 5, p0[1] - 5, p0[0] + 5, p0[1] + 5], outline=col, width=2)
 
     base.alpha_composite(label_layer)
 

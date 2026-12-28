@@ -468,3 +468,223 @@ def test_vs_reference_and_rendering_and_cli(tmp_path: Path):
     assert ren_proc.returncode == 0, ren_proc.stderr
     assert cli_png.exists() and cli_png.stat().st_size > 1000
     assert cli_hm.exists() and cli_hm.stat().st_size > 1000
+
+
+def test_connector_backside_shadow_active_and_th_slot_clearance():
+    board = _make_clean_board()
+    # Large TH-slot recessed connector on TOP (12x6 mm = 72 mm^2) with 4 TH shell pads
+    board["comps"]["USB0"] = _make_comp(
+        0.0,
+        15.0,
+        12.0,
+        6.0,
+        [
+            {"pin": "1", "net": "VBUS", "lx": -2.0, "ly": -2.0},
+            {"pin": "2", "net": "USB_DP", "lx": 0.0, "ly": -2.0},
+            {"pin": "3", "net": "USB_DM", "lx": 1.0, "ly": -2.0},
+            {"pin": "SH1", "net": "GND", "lx": -5.5, "ly": 1.5, "th": True, "hole": 1.2},
+            {"pin": "SH2", "net": "GND", "lx": 5.5, "ly": 1.5, "th": True, "hole": 1.2},
+        ],
+        pkg="USB-C-RECESSED",
+    )
+    # 1. Tiny ESD diode on BOT >= 1.5 mm from TH slots -> allowed (0 shadow violations)
+    board["comps"]["D1"] = _make_comp(
+        0.0,
+        13.5,
+        1.0,
+        0.6,
+        [{"pin": "1", "net": "VBUS"}, {"pin": "2", "net": "GND"}],
+        pkg="SOD-523",
+        side="BOT",
+    )
+    rep_ok = audit_placement(board)
+    assert rep_ok["engineering"]["connector_backside_shadow"]["violation_count"] == 0
+
+    # 2. Place active regulator LDO1 on BOT under USB0 + passive R20 within 0.5 mm of TH slot SH2
+    board["comps"]["LDO1"] = _make_comp(
+        -1.5,
+        15.5,
+        2.0,
+        2.0,
+        [
+            {"pin": "1", "net": "VBUS"},
+            {"pin": "2", "net": "GND"},
+            {"pin": "3", "net": "+3V3"},
+            {"pin": "4", "net": "EN"},
+        ],
+        pkg="X2SON-4",
+        comment="LDO 3V3",
+        side="BOT",
+    )
+    board["comps"]["R20"] = _make_comp(
+        4.6,
+        16.5,
+        1.0,
+        0.6,
+        [{"pin": "1", "net": "SIG_A"}, {"pin": "2", "net": "GND"}],
+        pkg="R0402",
+        side="BOT",
+    )
+    rep_bad = audit_placement(board)
+    sh = rep_bad["engineering"]["connector_backside_shadow"]
+    assert any(v["ref"] == "LDO1" and v["connector_ref"] == "USB0" for v in sh["active_violations"])
+    assert any(v["ref"] == "R20" and v["connector_ref"] == "USB0" for v in sh["th_clearance_violations"])
+    assert any(f["category"] == "CONNECTOR_BACKSIDE_SHADOW" for f in rep_bad["findings"])
+    assert rep_bad["score_100"] < rep_ok["score_100"] - 5.0
+
+
+def test_fixed_tp_stub_high_speed_and_general():
+    board = _make_clean_board()
+    # Add fixed _FREE_PADS test points: one close to U1 USB_DP, one far on USB_DM (>3mm), one far on SIG_A (>8mm)
+    board["comps"]["_FREE_PADS"] = _make_comp(
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        [
+            {"pin": "TP1", "net": "USB_DP", "lx": 10.0, "ly": 2.0, "w": 0.9, "h": 0.9, "shape": "circle"},
+            {"pin": "TP2", "net": "USB_DM", "lx": 20.0, "ly": 1.0, "w": 0.9, "h": 0.9, "shape": "circle"},
+            {"pin": "TP3", "net": "SIG_A", "lx": -15.0, "ly": -15.0, "w": 0.9, "h": 0.9, "shape": "circle"},
+            {"pin": "SH1", "net": "GND", "lx": -28.0, "ly": 5.0, "th": True, "hole": 0.5},
+        ],
+        pkg="FREE_PADS",
+        side="BOT",
+    )
+    # _FREE_PADS pads live at exact board coordinates when lx/ly are stored on TOP
+    for p in board["comps"]["_FREE_PADS"]["pads"]:
+        p["ax"] = p["lx"]
+        p["ay"] = p["ly"]
+    board["comps"]["_FREE_PADS"]["side"] = "TOP"
+    board["comps"]["_FREE_PADS"]["mirror"] = False
+
+    rep = audit_placement(board)
+    tps = rep["engineering"]["fixed_tp_stubs"]
+    assert tps["tp_total"] == 3
+    assert tps["tp_within_limit"] == 1
+    viol_ids = {v["tp_id"]: v for v in tps["violations"]}
+    assert "TP2" in viol_ids and viol_ids["TP2"]["is_high_speed"] is True and viol_ids["TP2"]["stub_mm"] > 3.0
+    assert "TP3" in viol_ids and viol_ids["TP3"]["is_high_speed"] is False and viol_ids["TP3"]["stub_mm"] > 8.0
+    assert any(f["category"] == "FIXED_TP_STUB" and f["ref"] == "TP2" for f in rep["findings"])
+
+
+def test_board_balance_and_double_sided_stacking():
+    board = _make_clean_board()
+    # Clean board has no opposite-side stacking -> not imbalanced
+    rep_clean = audit_placement(board)
+    assert rep_clean["engineering"]["board_balance"]["imbalanced"] is False
+
+    # Move all interior parts to top half (y >= +6) leaving bottom 65% empty AND stack BOT parts under TOP parts
+    pl = {
+        "U2": {"x": -14.0, "y": 14.0},
+        "L1": {"x": -8.5, "y": 14.0},
+        "U1": {"x": 6.0, "y": 13.0},
+        "C1": {"x": 0.7, "y": 15.0},
+        "Y1": {"x": -0.5, "y": 11.0},
+        "U3": {"x": 21.0, "y": 14.0},
+    }
+    board["comps"]["R50"] = _make_comp(6.0, 13.0, 2.0, 1.0, [{"pin": "1", "net": "SIG_A"}], pkg="R0402", side="BOT")
+    board["comps"]["R51"] = _make_comp(6.0, 14.5, 2.0, 1.0, [{"pin": "1", "net": "SIG_B"}], pkg="R0402", side="BOT")
+    rep_imb = audit_placement(board, placements=pl)
+    bal = rep_imb["engineering"]["board_balance"]
+    assert bal["max_empty_band_frac"] >= 0.50
+    assert bal["opposite_side_overlap_count"] >= 2
+    assert bal["imbalanced"] is True
+    assert any(f["category"] == "BOARD_BALANCE" for f in rep_imb["findings"])
+    assert rep_imb["score_100"] < rep_clean["score_100"]
+
+
+def test_fastener_envelope_metric_parsing_and_render(tmp_path: Path):
+    board = _make_clean_board()
+    # Two M1.2 SMD nuts on TOP spaced 3.0 mm apart -> M1.2 head is 2.4 mm -> NO head overlap!
+    board["comps"]["H1"] = _make_comp(
+        -20.0, -15.0, 2.3, 2.3, [{"pin": "1", "net": "GND", "hole": 1.85, "th": True}], pkg="SMD_NUT_M1.2"
+    )
+    board["comps"]["H2"] = _make_comp(
+        -17.0, -15.0, 2.3, 2.3, [{"pin": "1", "net": "GND", "hole": 1.85, "th": True}], pkg="SMD_NUT_M1.2"
+    )
+    rep_ok = audit_placement(board)
+    fe_ok = rep_ok["mechanical"]["fastener_envelope"]
+    h1_info = next(f for f in fe_ok["fasteners"] if f["ref"] == "H1")
+    assert h1_info["fastener_spec"] == "M1.2"
+    assert abs(h1_info["head_dia_mm"] - 2.4) < 0.05
+    assert fe_ok["head_overlaps"] == []
+
+    # Two M3 fasteners on TOP spaced 4.0 mm apart (< 5.5 mm sum of radii) AND protruding edge
+    board["comps"]["MH2"] = _make_comp(
+        28.5, -18.5, 3.2, 3.2, [{"pin": "1", "net": "", "hole": 3.2, "th": True, "plated": False}], pkg="HOLE_M3"
+    )
+    board["comps"]["MH3"] = _make_comp(
+        24.5, -18.5, 3.2, 3.2, [{"pin": "1", "net": "", "hole": 3.2, "th": True, "plated": False}], pkg="HOLE_M3"
+    )
+    rep_bad = audit_placement(board)
+    fe_bad = rep_bad["mechanical"]["fastener_envelope"]
+    assert any({o["ref_a"], o["ref_b"]} == {"MH2", "MH3"} for o in fe_bad["head_overlaps"])
+    assert any(p["ref"] == "MH2" for p in fe_bad["head_protrusions"])
+    assert any(f["category"] == "FASTENER_ENVELOPE" for f in rep_bad["findings"])
+
+    # Confirm render works with parsed realistic fastener diameters
+    out_png = tmp_path / "fasteners.png"
+    rinfo = render_placement_comparison(board, out_png, px_per_mm=12.0)
+    assert out_png.exists() and rinfo["width"] > 0
+
+
+def test_deterministic_crossings_dnp_aligned_vs_ref_refined_power_sw_and_3d_edge_align():
+    # 1. Refined POWER_SW: tiny SOT-563 signal/CC switch MOSFET is NOT POWER_SW
+    sig_fet = _make_comp(
+        0, 0, 1.6, 1.2,
+        [{"pin": "1", "net": "CC_EN"}, {"pin": "2", "net": "CC1"}, {"pin": "3", "net": "GND"}],
+        pkg="SOT-563-6_L1.6-W1.2",
+        comment="EM6K34T2CR",
+    )
+    assert classify_component_zone("Q1", sig_fet) == "PASSIVE"
+    # Real buck/power MOSFET on SW/VIN still classifies as POWER_SW
+    pwr_fet = _make_comp(
+        0, 0, 5.0, 6.0,
+        [{"pin": "1", "net": "VIN"}, {"pin": "2", "net": "SW"}, {"pin": "3", "net": "GATE"}],
+        pkg="DFN5X6",
+        comment="POWER MOSFET",
+    )
+    assert classify_component_zone("Q2", pwr_fet) == "POWER_SW"
+
+    # 2. Deterministic ratsnest_crossings invariant to component/pad dict insertion order
+    board_a = _make_clean_board()
+    for idx, (x, y) in enumerate([(0, 8), (0, 14), (-3, 11), (3, 11), (1, 9), (1, 13)]):
+        net = "NET_G1" if idx < 2 else ("NET_G2" if idx < 4 else "NET_G1")
+        board_a["comps"][f"RX{idx}"] = _make_comp(x, y, 1.0, 1.0, [{"pin": "1", "net": net}], pkg="R0402")
+    board_b = copy.deepcopy(board_a)
+    board_b["comps"] = dict(reversed(list(board_b["comps"].items())))
+    for c in board_b["comps"].values():
+        c["pads"] = list(reversed(c["pads"]))
+    rep_a = audit_placement(board_a)
+    rep_b = audit_placement(board_b)
+    assert rep_a["routability"]["ratsnest_crossings"] == rep_b["routability"]["ratsnest_crossings"]
+    assert rep_a["score_100"] == rep_b["score_100"]
+
+    # 3. DNP-aligned vs_reference reports both matched_active and all_components cleanly
+    ref = _make_clean_board()
+    ref["comps"]["R_DNP"] = _make_comp(15.0, -10.0, 1.0, 0.5, [{"pin": "1", "net": "SIG_A"}, {"pin": "2", "net": "SIG_B"}], dnp=True)
+    cand = copy.deepcopy(ref)
+    cand["comps"]["R_DNP"]["dnp"] = False  # blind starter stripped dnp
+    rep_vs = audit_placement(cand, ref_board=ref)
+    vs = rep_vs["vs_reference"]
+    assert vs["dnp_aligned"] is True
+    assert vs["dnp_mismatch_count"] == 1
+    assert vs["matched_active"]["hpwl_ratio"] == 1.0
+    assert vs["all_components"]["hpwl_ratio"] == 1.0
+
+    # 4. Recessed connector 3D envelope metadata restores edge_aligned=True
+    board_3d_conn = _make_clean_board()
+    # Pad-row aoutline is 1.8x9.0 mm centered at x=23.5 (edge x=30.0 -> raw edge_dist=5.6 mm > 3.0 mm)
+    # 3D shell depth is 7.0 mm -> effective edge_dist = 5.6 - (7.0 - 1.8) = 0.4 mm <= 3.0 mm
+    board_3d_conn["comps"]["USB2"] = _make_comp(
+        23.5, 0.0, 1.8, 9.0,
+        [{"pin": "1", "net": "USB_DP"}, {"pin": "2", "net": "USB_DM"}],
+        pkg="USB-C-RECESSED",
+    )
+    board_3d_conn["comps"]["USB2"]["model_size_mm"] = [9.0, 7.0, 3.2]
+    rep_3d_conn = audit_placement(board_3d_conn)
+    u2_det = next(d for d in rep_3d_conn["engineering"]["connector_details"] if d["ref"] == "USB2")
+    assert u2_det["raw_edge_dist_mm"] > 5.0
+    assert u2_det["edge_dist_mm"] <= 1.0
+    assert u2_det["edge_aligned"] is True
+    assert u2_det["edge_aligned_source"] == "3d_model_envelope"
