@@ -18,11 +18,17 @@ archives or canonical ``board.json`` files (zero GUI window required):
 6. ``SILK_AMBIGUOUS_OWNER`` (warning): Visible designator label is strictly closer (by more than
    ``ambiguity_tol_mm``, default ``0.05 mm``) to a neighboring fitted same-side component than to
    its own component, creating rework/probing misattribution risk on dense boards.
+7. ``SILK_PIN_LEGEND_OFFSET`` (warning): Multi-pin connector pinout legend silkscreen string (or
+   explicitly targeted ``target_ref``/``owner_ref`` string) is shifted laterally or placed farther
+   than ``max_legend_offset_mm`` (default ``2.5 mm``) from its matching connector pad row.
+8. ``SILK_DESIGNATOR_TOO_LONG`` (info): Visible designator string exceeds ``max_designator_chars``
+   (default ``12``), flagging wide semantic designators that cannot fit dense routing corridors.
 """
 from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +42,195 @@ from pcbtwin.checks.body_3d import is_component_dnp
 
 def _r4(val: float) -> float:
     return round(float(val), 4)
+
+
+_LEGEND_SPLIT_RE = re.compile(r"[\s|/,]+")
+_LEGEND_TOKEN_RE = re.compile(r"^[A-Za-z0-9_+.\-#~]{1,6}$")
+_CONN_REF_RE = re.compile(
+    r"^(?:J|CN|CON|CONN|P|H|XS|XP|HDR)(?:\d+|_[A-Za-z0-9_]+|\d+[A-Za-z0-9_]*)$",
+    re.IGNORECASE,
+)
+_CONN_PKG_RE = re.compile(
+    r"(?:CONN|HEADER|PIN[-_]?HDR|FPC|FFC|JST|GH1\.25|SH1\.0|XH2\.54|PH2\.0|ZH1\.5|MX1\.25|SOCKET)",
+    re.IGNORECASE,
+)
+_TP_REF_RE = re.compile(r"^(?:TP|PAD|TEST)\d*[A-Za-z0-9_]*$", re.IGNORECASE)
+_MECH_PAD_NAMES = {"MP", "MH", "MT", "SH", "SHIELD", "0", "SHELL", "GND_SHELL"}
+_LEGEND_PROSE_STOPWORDS = {
+    "REV",
+    "VER",
+    "ONLY",
+    "MAX",
+    "MIN",
+    "NO",
+    "NOT",
+    "FOR",
+    "USE",
+    "AND",
+    "THE",
+    "WITH",
+    "FROM",
+    "INTO",
+    "ONE",
+    "TWO",
+    "ALL",
+    "SOURCE",
+    "BMS",
+    "PACK",
+    "CHG",
+    "BOARD",
+    "PCB",
+    "PRO",
+    "MINI",
+    "LITE",
+    "PLUS",
+    "TEST",
+    "PASS",
+    "FAIL",
+    "WARN",
+    "NOTE",
+    "MHZ",
+    "GHZ",
+    "KHZ",
+    "OHM",
+    "VOLT",
+    "AMP",
+    "MM",
+    "MIL",
+    "OZ",
+    "TOP",
+    "BOT",
+    "LED",
+    "USB",
+    "CAN",
+    "SPI",
+    "I2C",
+    "UART",
+    "TO",
+    "BY",
+    "AT",
+    "IN",
+    "ON",
+    "OF",
+    "OR",
+    "IS",
+}
+_CANONICAL_PIN_TOKENS = {
+    "GND",
+    "G",
+    "AGND",
+    "DGND",
+    "PGND",
+    "VCC",
+    "VDD",
+    "VBAT",
+    "VBUS",
+    "VIN",
+    "VOUT",
+    "3V3",
+    "5V",
+    "12V",
+    "3.3V",
+    "DIO",
+    "SWDIO",
+    "SWD",
+    "CLK",
+    "SWCLK",
+    "SCK",
+    "SCLK",
+    "MISO",
+    "MOSI",
+    "CS",
+    "NSS",
+    "RST",
+    "NRST",
+    "EN",
+    "BOOT",
+    "TX",
+    "TXD",
+    "RX",
+    "RXD",
+    "SDA",
+    "SCL",
+    "CANH",
+    "CANL",
+    "DP",
+    "DM",
+    "D+",
+    "D-",
+    "KEY",
+    "BTN",
+    "PWM",
+    "PPM",
+    "SBUS",
+    "SPORT",
+    "RGB",
+    "DIN",
+    "DOUT",
+    "ADC",
+    "NTC",
+    "OUT",
+    "SIG",
+}
+
+
+def _parse_pinout_legend_tokens(text: str) -> list[str] | None:
+    """Return normalized tokens if ``text`` looks like a multi-pin connector pinout legend."""
+    raw_tokens = [tok for tok in _LEGEND_SPLIT_RE.split(str(text or "").strip()) if tok]
+    if not (3 <= len(raw_tokens) <= 12):
+        return None
+    pin_hits = 0
+    for tok in raw_tokens:
+        if not _LEGEND_TOKEN_RE.match(tok):
+            return None
+        up = tok.upper()
+        if up in _LEGEND_PROSE_STOPWORDS:
+            return None
+        norm = up.lstrip("+-~#")
+        norm_base = norm.rstrip("0123456789")
+        if up in _CANONICAL_PIN_TOKENS or norm in _CANONICAL_PIN_TOKENS or (
+            len(norm_base) >= 2 and norm_base in _CANONICAL_PIN_TOKENS
+        ):
+            pin_hits += 1
+    if pin_hits < 2:
+        return None
+    return raw_tokens
+
+
+def _pad_row_stats(cpads: list[dict[str, Any]]) -> tuple[int, int, float, float, float, float, float]:
+    """Compute (signal_pad_count, total_pad_count, cx, cy, axis_x, axis_y, span_mm) for component pads."""
+    tot = len(cpads)
+    if tot == 0:
+        return 0, 0, 0.0, 0.0, 1.0, 0.0, 0.0
+    sig_pads = []
+    for p in cpads:
+        pin = str(p.get("pin") or p.get("num") or p.get("number") or "").strip().upper()
+        if not pin and ":" in str(p.get("id") or ""):
+            pin = str(p["id"]).split(":", 1)[1].strip().upper()
+        elif not pin and "." in str(p.get("id") or ""):
+            pin = str(p["id"]).split(".", 1)[1].strip().upper()
+        if pin in _MECH_PAD_NAMES or pin.startswith(("MP", "MH", "SH")):
+            continue
+        sig_pads.append(p)
+    use_pads = sig_pads if sig_pads else cpads
+    pts = [(float(p["g"].centroid.x), float(p["g"].centroid.y)) for p in use_pads if p.get("g") is not None]
+    if not pts:
+        return len(sig_pads), tot, 0.0, 0.0, 1.0, 0.0, 0.0
+    cx = sum(pt[0] for pt in pts) / len(pts)
+    cy = sum(pt[1] for pt in pts) / len(pts)
+    best_d2 = -1.0
+    ax, ay, span = 1.0, 0.0, 0.0
+    for i in range(len(pts)):
+        for j in range(i + 1, len(pts)):
+            dx = pts[j][0] - pts[i][0]
+            dy = pts[j][1] - pts[i][1]
+            d2 = dx * dx + dy * dy
+            if d2 > best_d2:
+                best_d2 = d2
+                if d2 > 1e-12:
+                    span = math.sqrt(d2)
+                    ax, ay = dx / span, dy / span
+    return len(sig_pads), tot, cx, cy, ax, ay, span
 
 
 def _board_comps(board: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -193,6 +388,8 @@ def audit_silkscreen(
     min_pad_clearance_mm: float = 0.10,
     min_text_clearance_mm: float = 0.05,
     ambiguity_tol_mm: float = 0.05,
+    max_designator_chars: int = 12,
+    max_legend_offset_mm: float = 2.5,
     skip_dnp: bool = True,
 ) -> dict[str, Any]:
     """Audit visible PCB silkscreen designator labels and free strings."""
@@ -207,6 +404,12 @@ def audit_silkscreen(
 
     pads = effective_pad_geoms(board, None)
     envelopes, comp_sides, comp_has_th = _build_component_envelopes(board, pads, skip_dnp=skip_dnp)
+    pads_by_ref_all: dict[str, list[dict[str, Any]]] = {}
+    for p in pads:
+        pads_by_ref_all.setdefault(str(p["ref"]), []).append(p)
+    comp_row_stats: dict[str, tuple[int, int, float, float, float, float, float]] = {
+        ref: _pad_row_stats(pads_by_ref_all.get(ref, [])) for ref in envelopes
+    }
 
     outer_pads: dict[str, list[dict[str, Any]]] = {"TOP": [], "BOT": []}
     for p in pads:
@@ -313,6 +516,26 @@ def audit_silkscreen(
                     "x": _r4(x),
                     "y": _r4(y),
                     "detail": f"Designator {sref!r} is on {l_side} silkscreen while SMD component is on {c_side}.",
+                }
+            )
+
+        if int(max_designator_chars) > 0 and len(text) > int(max_designator_chars):
+            findings.append(
+                {
+                    "rule": "SILK_DESIGNATOR_TOO_LONG",
+                    "severity": "info",
+                    "kind": "designator",
+                    "ref": sref,
+                    "text": text,
+                    "char_count": len(text),
+                    "max_designator_chars": int(max_designator_chars),
+                    "side": l_side,
+                    "x": _r4(x),
+                    "y": _r4(y),
+                    "detail": (
+                        f"Designator {text!r} has {len(text)} characters (recommended <= "
+                        f"{int(max_designator_chars)}), risking corridor overflow on dense boards."
+                    ),
                 }
             )
 
@@ -430,6 +653,111 @@ def audit_silkscreen(
                     ),
                 }
             )
+
+        if float(max_legend_offset_mm) > 0.0:
+            rad_txt = math.radians(rot % 360.0)
+            ux, uy = math.cos(rad_txt), math.sin(rad_txt)
+            pcx, pcy = float(poly.centroid.x), float(poly.centroid.y)
+            target_ref = str(st.get("target_ref") or st.get("owner_ref") or "").strip()
+
+            def _eval_conn_offset(cref: str) -> tuple[bool, float, float, float]:
+                c_env = envelopes[cref]
+                env_d = float(poly.distance(c_env))
+                _sc, tot_c, cx, cy, ax, ay, span_c = comp_row_stats.get(
+                    cref, (0, 0, float(c_env.centroid.x), float(c_env.centroid.y), 1.0, 0.0, 0.0)
+                )
+                parallel = tot_c >= 3 and span_c > 0.5 and abs(ux * ax + uy * ay) >= 0.7
+                lat_d = abs((pcx - cx) * ux + (pcy - cy) * uy) if parallel else 0.0
+                lat_lim = max(float(max_legend_offset_mm), 0.35 * span_c)
+                ok_align = (env_d <= float(max_legend_offset_mm) + 1e-6) and (
+                    not parallel or lat_d <= lat_lim + 1e-6
+                )
+                eff_off = max(env_d, lat_d if parallel else 0.0)
+                return ok_align, eff_off, env_d, lat_d
+
+            if target_ref and target_ref in envelopes:
+                ok_align, eff_off, env_d, lat_d = _eval_conn_offset(target_ref)
+                if not ok_align:
+                    findings.append(
+                        {
+                            "rule": "SILK_PIN_LEGEND_OFFSET",
+                            "severity": "warning",
+                            "kind": "string",
+                            "id": sid,
+                            "text": text,
+                            "side": l_side,
+                            "nearest_connector": target_ref,
+                            "offset_mm": _r4(eff_off),
+                            "env_dist_mm": _r4(env_d),
+                            "lateral_shift_mm": _r4(lat_d),
+                            "max_legend_offset_mm": _r4(max_legend_offset_mm),
+                            "x": _r4(x),
+                            "y": _r4(y),
+                            "detail": (
+                                f"Pinout legend {text!r} ({sid}) is offset {eff_off:.3f} mm from "
+                                f"target {target_ref!r} (env={env_d:.3f} mm, lateral={lat_d:.3f} mm, "
+                                f"limit {max_legend_offset_mm:.3f} mm)."
+                            ),
+                        }
+                    )
+            else:
+                legend_tokens = _parse_pinout_legend_tokens(text)
+                if legend_tokens is not None:
+                    n_tok = len(legend_tokens)
+                    near_tp_cnt = 0
+                    for cref, c_env in envelopes.items():
+                        if comp_sides.get(cref) != l_side and not comp_has_th.get(cref, False):
+                            continue
+                        _sc, tot_c, *_ = comp_row_stats.get(cref, (0, 0, 0.0, 0.0, 1.0, 0.0, 0.0))
+                        if (tot_c <= 1 or _TP_REF_RE.match(cref)) and float(
+                            poly.distance(c_env)
+                        ) <= float(max_legend_offset_mm) + 1e-6:
+                            near_tp_cnt += 1
+                    if near_tp_cnt < 2:
+                        candidates: list[tuple[bool, float, float, float, str]] = []
+                        for cref, c_env in envelopes.items():
+                            if comp_sides.get(cref) != l_side and not comp_has_th.get(cref, False):
+                                continue
+                            c_meta = comps_map.get(cref) or {}
+                            pkg_name = str(
+                                c_meta.get("pkg") or c_meta.get("footprint") or c_meta.get("package") or ""
+                            )
+                            sig_c, tot_c, *_ = comp_row_stats.get(cref, (0, 0, 0.0, 0.0, 1.0, 0.0, 0.0))
+                            if tot_c < 3:
+                                continue
+                            if not (_CONN_REF_RE.match(cref) or _CONN_PKG_RE.search(pkg_name)):
+                                continue
+                            if not (sig_c == n_tok or (n_tok <= tot_c <= n_tok + 4)):
+                                continue
+                            ok_align, eff_off, env_d, lat_d = _eval_conn_offset(cref)
+                            if env_d <= 25.0:
+                                candidates.append((ok_align, env_d, lat_d, eff_off, cref))
+                        if candidates and not any(c[0] for c in candidates):
+                            candidates.sort(key=lambda item: (item[1], item[2], item[4]))
+                            _ok, env_d, lat_d, eff_off, best_conn = candidates[0]
+                            findings.append(
+                                {
+                                    "rule": "SILK_PIN_LEGEND_OFFSET",
+                                    "severity": "warning",
+                                    "kind": "string",
+                                    "id": sid,
+                                    "text": text,
+                                    "token_count": n_tok,
+                                    "side": l_side,
+                                    "nearest_connector": best_conn,
+                                    "offset_mm": _r4(eff_off),
+                                    "env_dist_mm": _r4(env_d),
+                                    "lateral_shift_mm": _r4(lat_d),
+                                    "max_legend_offset_mm": _r4(max_legend_offset_mm),
+                                    "x": _r4(x),
+                                    "y": _r4(y),
+                                    "detail": (
+                                        f"Pinout legend {text!r} ({sid}) is offset {eff_off:.3f} mm from "
+                                        f"connector {best_conn!r} (env={env_d:.3f} mm, lateral={lat_d:.3f} mm, "
+                                        f"limit {max_legend_offset_mm:.3f} mm)."
+                                    ),
+                                }
+                            )
 
         visible_items.append(
             {

@@ -1121,6 +1121,8 @@ def _cmd_silk_audit(args: argparse.Namespace) -> int:
         min_pad_clearance_mm=args.min_pad_clearance,
         min_text_clearance_mm=args.min_text_clearance,
         ambiguity_tol_mm=args.ambiguity_tol,
+        max_designator_chars=args.max_designator_chars,
+        max_legend_offset_mm=args.max_legend_offset,
         skip_dnp=not args.include_dnp,
     )
     if args.output:
@@ -1150,9 +1152,11 @@ def _cmd_silk_audit(args: argparse.Namespace) -> int:
 def _cmd_mech_fit(args: argparse.Namespace) -> int:
     from pcbtwin.checks import (
         audit_drawing_pdf_dangling,
+        audit_harness_routes,
         audit_laser_dxf,
         audit_parasolid_xt,
         audit_step_fit,
+        audit_stl_meshes,
         audit_xlsx_formulas,
     )
 
@@ -1198,9 +1202,20 @@ def _cmd_mech_fit(args: argparse.Namespace) -> int:
     if args.fab_xlsx:
         xlsx_rep = audit_xlsx_formulas(args.fab_xlsx)
         _merge_subreport("fab_xlsx", xlsx_rep)
+    if args.stl:
+        stl_rep = audit_stl_meshes(args.stl)
+        _merge_subreport("stl_meshes", stl_rep)
+    if args.harness_json:
+        harn_rep = audit_harness_routes(
+            args.harness_json,
+            min_exit_stub_mm=args.min_exit_stub,
+            min_bend_ratio=args.min_bend_ratio,
+        )
+        _merge_subreport("harness_routes", harn_rep)
     if not report:
         raise SystemExit(
-            "Provide at least one check target: --pcba-step + --shell, --laser-dxf, --parasolid-xt, --drawing-pdf, or --fab-xlsx."
+            "Provide at least one check target: --pcba-step + --shell, --laser-dxf, --parasolid-xt, "
+            "--drawing-pdf, --fab-xlsx, --stl, or --harness-json."
         )
     if args.output:
         _save_json(args.output, report)
@@ -1816,6 +1831,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_slk.add_argument("--min-pad-clearance", type=float, default=0.10, help="Minimum silkscreen clearance to same-side exposed pads in mm (default: 0.10)")
     p_slk.add_argument("--min-text-clearance", type=float, default=0.05, help="Minimum silkscreen text-to-text clearance in mm (default: 0.05)")
     p_slk.add_argument("--ambiguity-tol", type=float, default=0.05, help="Tolerance margin before flagging closer neighbor ownership in mm (default: 0.05)")
+    p_slk.add_argument("--max-designator-chars", type=int, default=12, help="Info threshold for overly long designator strings; 0 to disable (default: 12)")
+    p_slk.add_argument("--max-legend-offset", type=float, default=2.5, help="Maximum allowed pinout-legend lateral/envelope offset from connector in mm; 0 to disable (default: 2.5)")
     p_slk.add_argument("--include-dnp", action="store_true", help="Also audit DNP component designators")
     p_slk.add_argument("--json", action="store_true", help="Emit JSON to stdout (default; accepted for CLI compatibility)")
     p_slk.add_argument("-o", "--output", default="")
@@ -2001,6 +2018,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_mf.add_argument("--xt-max-schema", type=float, default=34.0, help="Maximum allowed Parasolid schema version (default: 34.0 for SW 2022)")
     p_mf.add_argument("--drawing-pdf", nargs="*", default=[], help="Optional engineering drawing PDFs to scan for #808000 dangling dimensions")
     p_mf.add_argument("--fab-xlsx", nargs="*", default=[], help="Optional manufacturing/BOM .xlsx files to scan for accidental '=' prose formulas")
+    p_mf.add_argument("--stl", nargs="*", default=[], help="Optional binary/ASCII .stl meshes to audit for watertightness, non-manifold edges & degenerate triangles")
+    p_mf.add_argument("--harness-json", default="", help="Optional 3D wire-harness JSON spec to audit for self-ignore blind spots, straight exit stubs & bend ratios")
+    p_mf.add_argument("--min-exit-stub", type=float, default=3.0, help="Minimum straight exit stub length from connector mouth in mm (default: 3.0)")
+    p_mf.add_argument("--min-bend-ratio", type=float, default=1.4, help="Minimum centerline bend-radius to wire-OD ratio R_min/OD (default: 1.4)")
     p_mf.add_argument("-o", "--output", default="")
     p_mf.set_defaults(func=_cmd_mech_fit)
 

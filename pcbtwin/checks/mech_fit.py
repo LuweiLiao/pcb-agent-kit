@@ -14,8 +14,10 @@ Evaluates true 3D B-Rep geometry completely offline without opening SolidWorks:
 """
 from __future__ import annotations
 
+import json
 import math
 import re
+import struct
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -592,5 +594,512 @@ def audit_xlsx_formulas(xlsx_paths: list[str | Path]) -> dict[str, Any]:
         "file_count": len(files_checked),
         "files": files_checked,
         "error_count": err_count,
+        "findings": findings,
+    }
+
+
+_ASCII_STL_VERTEX_RE = re.compile(
+    r"^\s*vertex\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s+"
+    r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s+"
+    r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_stl_triangles(
+    raw: bytes,
+) -> tuple[str, list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]]]:
+    """Parse binary or ASCII STL bytes into a list of 3-vertex triangles."""
+    if len(raw) >= 84:
+        tri_cnt = struct.unpack_from("<I", raw, 80)[0]
+        head_low = raw[:512].lower()
+        if 84 + tri_cnt * 50 == len(raw) and not (b"facet" in head_low and b"vertex" in head_low):
+            tris: list[
+                tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]
+            ] = []
+            payload = memoryview(raw)[84 : 84 + tri_cnt * 50]
+            for rec in struct.iter_unpack("<12fH", payload):
+                v0 = (round(float(rec[3]), 5), round(float(rec[4]), 5), round(float(rec[5]), 5))
+                v1 = (round(float(rec[6]), 5), round(float(rec[7]), 5), round(float(rec[8]), 5))
+                v2 = (round(float(rec[9]), 5), round(float(rec[10]), 5), round(float(rec[11]), 5))
+                tris.append((v0, v1, v2))
+            return "binary", tris
+
+    text = raw.decode("utf-8", errors="replace")
+    verts: list[tuple[float, float, float]] = []
+    ascii_tris: list[
+        tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]
+    ] = []
+    for line in text.splitlines():
+        m = _ASCII_STL_VERTEX_RE.match(line)
+        if m:
+            verts.append((round(float(m.group(1)), 5), round(float(m.group(2)), 5), round(float(m.group(3)), 5)))
+            if len(verts) == 3:
+                ascii_tris.append((verts[0], verts[1], verts[2]))
+                verts = []
+    return "ascii", ascii_tris
+
+
+def audit_stl_meshes(stl_paths: list[str | Path]) -> dict[str, Any]:
+    """Audit binary or ASCII ``.stl`` meshes for watertightness, non-manifold edges & degenerate triangles."""
+    findings: list[dict[str, Any]] = []
+    files_checked: list[dict[str, Any]] = []
+
+    for raw_p in stl_paths:
+        p = Path(raw_p)
+        fmt, tris = _parse_stl_triangles(p.read_bytes())
+        if not tris:
+            findings.append(
+                {
+                    "code": "STL_EMPTY_MESH",
+                    "severity": "error",
+                    "file": str(p),
+                    "message": f"{p.name} contains 0 STL triangles.",
+                }
+            )
+            files_checked.append(
+                {
+                    "file": str(p),
+                    "format": fmt,
+                    "triangle_count": 0,
+                    "watertight": False,
+                    "open_boundary_edges": 0,
+                    "non_manifold_edges": 0,
+                    "degenerate_triangles": 0,
+                    "volume_mm3": 0.0,
+                    "bbox_mm": None,
+                }
+            )
+            continue
+
+        undirected_counts: dict[tuple[tuple[float, float, float], tuple[float, float, float]], int] = {}
+        directed_counts: dict[tuple[tuple[float, float, float], tuple[float, float, float]], int] = {}
+        degen_cnt = 0
+        signed_vol6 = 0.0
+        xmin = ymin = zmin = float("inf")
+        xmax = ymax = zmax = float("-inf")
+
+        for v0, v1, v2 in tris:
+            for vx, vy, vz in (v0, v1, v2):
+                if vx < xmin:
+                    xmin = vx
+                if vx > xmax:
+                    xmax = vx
+                if vy < ymin:
+                    ymin = vy
+                if vy > ymax:
+                    ymax = vy
+                if vz < zmin:
+                    zmin = vz
+                if vz > zmax:
+                    zmax = vz
+
+            e1x, e1y, e1z = v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]
+            e2x, e2y, e2z = v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]
+            cx = e1y * e2z - e1z * e2y
+            cy = e1z * e2x - e1x * e2z
+            cz = e1x * e2y - e1y * e2x
+            area2 = math.sqrt(cx * cx + cy * cy + cz * cz)
+            if len({v0, v1, v2}) < 3 or area2 <= 2e-12:
+                degen_cnt += 1
+                if len({v0, v1, v2}) < 3:
+                    continue
+
+            signed_vol6 += (
+                v0[0] * (v1[1] * v2[2] - v1[2] * v2[1])
+                - v0[1] * (v1[0] * v2[2] - v1[2] * v2[0])
+                + v0[2] * (v1[0] * v2[1] - v1[1] * v2[0])
+            )
+            for a, b in ((v0, v1), (v1, v2), (v2, v0)):
+                directed_counts[(a, b)] = directed_counts.get((a, b), 0) + 1
+                ek = (a, b) if a < b else (b, a)
+                undirected_counts[ek] = undirected_counts.get(ek, 0) + 1
+
+        open_edges = sum(1 for c in undirected_counts.values() if c == 1)
+        non_manifold = sum(
+            1
+            for ek, c in undirected_counts.items()
+            if c > 2 or directed_counts.get(ek, 0) > 1 or directed_counts.get((ek[1], ek[0]), 0) > 1
+        )
+        watertight = (open_edges == 0) and (non_manifold == 0) and (len(undirected_counts) > 0)
+        vol_mm3 = round(abs(signed_vol6) / 6.0, 5)
+        bbox_mm = [round(xmin, 5), round(ymin, 5), round(zmin, 5), round(xmax, 5), round(ymax, 5), round(zmax, 5)]
+
+        if open_edges > 0:
+            findings.append(
+                {
+                    "code": "STL_OPEN_BOUNDARY_EDGES",
+                    "severity": "error",
+                    "file": str(p),
+                    "open_boundary_edges": open_edges,
+                    "message": f"{p.name} is not watertight ({open_edges} open boundary edge(s)).",
+                }
+            )
+        if non_manifold > 0:
+            findings.append(
+                {
+                    "code": "STL_NON_MANIFOLD_EDGES",
+                    "severity": "error",
+                    "file": str(p),
+                    "non_manifold_edges": non_manifold,
+                    "message": f"{p.name} contains {non_manifold} non-manifold or inverted-winding shared edge(s).",
+                }
+            )
+        if degen_cnt > 0:
+            findings.append(
+                {
+                    "code": "STL_DEGENERATE_TRIANGLES",
+                    "severity": "error",
+                    "file": str(p),
+                    "degenerate_triangles": degen_cnt,
+                    "message": f"{p.name} contains {degen_cnt} zero-area or collapsed degenerate triangle(s).",
+                }
+            )
+
+        files_checked.append(
+            {
+                "file": str(p),
+                "format": fmt,
+                "triangle_count": len(tris),
+                "watertight": watertight,
+                "open_boundary_edges": open_edges,
+                "non_manifold_edges": non_manifold,
+                "degenerate_triangles": degen_cnt,
+                "volume_mm3": vol_mm3,
+                "bbox_mm": bbox_mm,
+            }
+        )
+
+    err_count = sum(1 for f in findings if f["severity"] == "error")
+    return {
+        "ok": err_count == 0,
+        "file_count": len(files_checked),
+        "files": files_checked,
+        "error_count": err_count,
+        "findings": findings,
+    }
+
+
+def _vec3_unit(v: list[float] | tuple[float, float, float]) -> tuple[float, float, float] | None:
+    vx, vy, vz = float(v[0]), float(v[1]), float(v[2])
+    n = math.sqrt(vx * vx + vy * vy + vz * vz)
+    if n <= 1e-12:
+        return None
+    return (vx / n, vy / n, vz / n)
+
+
+def _polyline_arc_table(
+    pts: list[tuple[float, float, float]],
+) -> tuple[list[tuple[float, float, float]], list[float]]:
+    clean: list[tuple[float, float, float]] = []
+    cum: list[float] = []
+    for raw_pt in pts:
+        pt = (float(raw_pt[0]), float(raw_pt[1]), float(raw_pt[2]))
+        if not clean:
+            clean.append(pt)
+            cum.append(0.0)
+            continue
+        prev = clean[-1]
+        ds = math.sqrt((pt[0] - prev[0]) ** 2 + (pt[1] - prev[1]) ** 2 + (pt[2] - prev[2]) ** 2)
+        if ds <= 1e-7:
+            continue
+        clean.append(pt)
+        cum.append(cum[-1] + ds)
+    return clean, cum
+
+
+def _eval_polyline_at_s(
+    pts: list[tuple[float, float, float]],
+    cum: list[float],
+    s: float,
+) -> tuple[float, float, float]:
+    if s <= 0.0:
+        return pts[0]
+    if s >= cum[-1]:
+        return pts[-1]
+    lo, hi = 0, len(cum) - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if cum[mid] <= s:
+            lo = mid
+        else:
+            hi = mid
+    s0, s1 = cum[lo], cum[lo + 1]
+    t = (s - s0) / max(s1 - s0, 1e-12)
+    p0, p1 = pts[lo], pts[lo + 1]
+    return (
+        p0[0] + t * (p1[0] - p0[0]),
+        p0[1] + t * (p1[1] - p0[1]),
+        p0[2] + t * (p1[2] - p0[2]),
+    )
+
+
+def _menger_circumradius(
+    a: tuple[float, float, float],
+    b: tuple[float, float, float],
+    c: tuple[float, float, float],
+) -> float:
+    abx, aby, abz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+    bcx, bcy, bcz = c[0] - b[0], c[1] - b[1], c[2] - b[2]
+    acx, acy, acz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+    lab = math.sqrt(abx * abx + aby * aby + abz * abz)
+    lbc = math.sqrt(bcx * bcx + bcy * bcy + bcz * bcz)
+    lac = math.sqrt(acx * acx + acy * acy + acz * acz)
+    cx = aby * acz - abz * acy
+    cy = abz * acx - abx * acz
+    cz = abx * acy - aby * acx
+    twice_area = math.sqrt(cx * cx + cy * cy + cz * cz)
+    if twice_area <= 1e-10:
+        return float("inf")
+    return (lab * lbc * lac) / (2.0 * twice_area)
+
+
+def _measure_straight_exit(
+    pts: list[tuple[float, float, float]],
+    mouth_vec: tuple[float, float, float],
+    *,
+    required_mm: float,
+    max_deflection_deg: float,
+) -> tuple[float, float]:
+    """Return (straight_run_mm, max_deflection_within_required_deg) from pts[0] along mouth_vec."""
+    s_acc = 0.0
+    straight_mm = 0.0
+    still_straight = True
+    worst_deg = 0.0
+    for i in range(len(pts) - 1):
+        p0, p1 = pts[i], pts[i + 1]
+        dx, dy, dz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+        seg_len = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if seg_len <= 1e-9:
+            continue
+        dot = max(-1.0, min(1.0, (dx * mouth_vec[0] + dy * mouth_vec[1] + dz * mouth_vec[2]) / seg_len))
+        ang = math.degrees(math.acos(dot))
+        if s_acc < required_mm - 1e-6:
+            worst_deg = max(worst_deg, ang)
+        if still_straight:
+            if ang <= max_deflection_deg + 1e-6:
+                straight_mm += seg_len
+            else:
+                still_straight = False
+        s_acc += seg_len
+        if s_acc >= required_mm and not still_straight:
+            break
+    return straight_mm, worst_deg
+
+
+_SELF_IGNORE_TOKENS = {
+    "OWN_CONNECTOR",
+    "SELF_CONNECTOR",
+    "OWN_PLUG",
+    "SELF_PLUG",
+    "OWN_HOUSING",
+    "SELF_HOUSING",
+}
+
+
+def audit_harness_routes(
+    harness_source: dict[str, Any] | list[dict[str, Any]] | str | Path,
+    *,
+    min_exit_stub_mm: float = 3.0,
+    min_bend_ratio: float = 1.4,
+    max_exit_deflection_deg: float = 15.0,
+) -> dict[str, Any]:
+    """Audit 3D wire-harness centerline specs for self-connector blind ignores, exit stubs & bend radius."""
+    if isinstance(harness_source, (str, Path)):
+        raw = json.loads(Path(harness_source).read_text(encoding="utf-8"))
+    else:
+        raw = harness_source
+
+    findings: list[dict[str, Any]] = []
+    if isinstance(raw, dict):
+        if raw.get("check_harn_vs_plug") is False or raw.get("ignore_own_connector") is True:
+            findings.append(
+                {
+                    "code": "HARNESS_BLIND_SELF_IGNORE",
+                    "severity": "error",
+                    "segment": "<global>",
+                    "message": (
+                        "Global harness collision policy disables HARN x PLUG or blindly ignores own_connector "
+                        "(hides rear-housing penetrations and plug plunge collisions)."
+                    ),
+                }
+            )
+        segs_in = raw.get("segments") or raw.get("harnesses") or raw.get("routes") or []
+    elif isinstance(raw, list):
+        segs_in = raw
+    else:
+        segs_in = []
+
+    seg_reports: list[dict[str, Any]] = []
+    for idx, seg in enumerate(segs_in):
+        if not isinstance(seg, dict):
+            continue
+        sid = str(seg.get("id") or seg.get("name") or f"seg_{idx + 1}")
+        od = float(
+            seg.get("od_mm")
+            or seg.get("diameter_mm")
+            or (2.0 * float(seg["radius_mm"]) if "radius_mm" in seg else 1.5)
+        )
+        od = max(od, 0.1)
+
+        own_refs = {
+            str(seg.get(k) or "").strip().upper()
+            for k in (
+                "from_connector",
+                "to_connector",
+                "start_connector",
+                "end_connector",
+                "from_ref",
+                "to_ref",
+                "own_connector",
+                "plug_id",
+                "start_plug",
+                "end_plug",
+            )
+            if str(seg.get(k) or "").strip()
+        }
+        ig_raw = seg.get("ignore") or seg.get("ignored_solids") or seg.get("ignore_list") or []
+        ig_tokens = {str(x).strip().upper() for x in ig_raw if str(x).strip()}
+        bad_ig = sorted(tok for tok in ig_tokens if tok in _SELF_IGNORE_TOKENS or tok in own_refs)
+        if bad_ig or seg.get("ignore_own_connector") is True or seg.get("check_harn_vs_plug") is False:
+            findings.append(
+                {
+                    "code": "HARNESS_BLIND_SELF_IGNORE",
+                    "severity": "error",
+                    "segment": sid,
+                    "ignored": bad_ig,
+                    "message": (
+                        f"Harness segment {sid!r} blindly ignores its own connector/plug ({bad_ig or 'policy flag'}); "
+                        "keep housing & plug solids active (exempting <=0.5 mm mating plane only)."
+                    ),
+                }
+            )
+
+        raw_pts = seg.get("points") or seg.get("centerline") or seg.get("path") or []
+        pts, cum = _polyline_arc_table(raw_pts)
+        total_len = cum[-1] if cum else 0.0
+
+        start_mv_raw = seg.get("start_mouth_vec") or seg.get("from_mouth_vec") or seg.get("mouth_vec")
+        end_mv_raw = seg.get("end_mouth_vec") or seg.get("to_mouth_vec")
+        start_stub_mm: float | None = None
+        end_stub_mm: float | None = None
+
+        if len(pts) >= 2 and float(min_exit_stub_mm) > 0.0:
+            req_stub = min(float(min_exit_stub_mm), total_len)
+            if start_mv_raw is not None:
+                u_start = _vec3_unit(start_mv_raw)
+                if u_start is not None:
+                    st_mm, worst_ang = _measure_straight_exit(
+                        pts,
+                        u_start,
+                        required_mm=float(min_exit_stub_mm),
+                        max_deflection_deg=float(max_exit_deflection_deg),
+                    )
+                    start_stub_mm = round(st_mm, 4)
+                    if st_mm + 1e-6 < req_stub or total_len + 1e-6 < float(min_exit_stub_mm):
+                        findings.append(
+                            {
+                                "code": "HARNESS_MISSING_STRAIGHT_EXIT",
+                                "severity": "error",
+                                "segment": sid,
+                                "end": "start",
+                                "straight_exit_mm": round(st_mm, 4),
+                                "required_mm": round(float(min_exit_stub_mm), 4),
+                                "max_deflection_deg": round(worst_ang, 2),
+                                "message": (
+                                    f"Harness {sid!r} start exit bends at {st_mm:.2f} mm "
+                                    f"(deflection {worst_ang:.1f} deg; required >= {min_exit_stub_mm:.2f} mm straight stub)."
+                                ),
+                            }
+                        )
+            if end_mv_raw is not None:
+                u_end = _vec3_unit(end_mv_raw)
+                if u_end is not None:
+                    rev_pts = list(reversed(pts))
+                    en_mm, worst_ang = _measure_straight_exit(
+                        rev_pts,
+                        u_end,
+                        required_mm=float(min_exit_stub_mm),
+                        max_deflection_deg=float(max_exit_deflection_deg),
+                    )
+                    end_stub_mm = round(en_mm, 4)
+                    if en_mm + 1e-6 < req_stub or total_len + 1e-6 < float(min_exit_stub_mm):
+                        findings.append(
+                            {
+                                "code": "HARNESS_MISSING_STRAIGHT_EXIT",
+                                "severity": "error",
+                                "segment": sid,
+                                "end": "end",
+                                "straight_exit_mm": round(en_mm, 4),
+                                "required_mm": round(float(min_exit_stub_mm), 4),
+                                "max_deflection_deg": round(worst_ang, 2),
+                                "message": (
+                                    f"Harness {sid!r} end exit bends at {en_mm:.2f} mm "
+                                    f"(deflection {worst_ang:.1f} deg; required >= {min_exit_stub_mm:.2f} mm straight stub)."
+                                ),
+                            }
+                        )
+
+        min_r = float("inf")
+        if len(pts) >= 3 and total_len > 0.0:
+            window = max(0.6 * od, 0.80)
+            stations = set(cum[1:-1])
+            step = max(0.5 * window, 0.50)
+            k = 1
+            while k * step < total_len:
+                stations.add(k * step)
+                k += 1
+            min_arm = min(0.35 * od, 0.40)
+            for s_mid in sorted(stations):
+                arm = min(window, s_mid, total_len - s_mid)
+                if arm < min_arm:
+                    continue
+                pa = _eval_polyline_at_s(pts, cum, s_mid - arm)
+                pb = _eval_polyline_at_s(pts, cum, s_mid)
+                pc = _eval_polyline_at_s(pts, cum, s_mid + arm)
+                r_cur = _menger_circumradius(pa, pb, pc)
+                if r_cur < min_r:
+                    min_r = r_cur
+
+        bend_ratio = (min_r / od) if math.isfinite(min_r) else None
+        if bend_ratio is not None and float(min_bend_ratio) > 0.0 and bend_ratio + 1e-6 < float(min_bend_ratio):
+            findings.append(
+                {
+                    "code": "HARNESS_TIGHT_BEND_RADIUS",
+                    "severity": "warning",
+                    "segment": sid,
+                    "od_mm": round(od, 4),
+                    "min_bend_radius_mm": round(min_r, 4),
+                    "bend_ratio": round(bend_ratio, 4),
+                    "min_bend_ratio": round(float(min_bend_ratio), 4),
+                    "message": (
+                        f"Harness {sid!r} minimum bend radius {min_r:.3f} mm (R/OD={bend_ratio:.2f}) "
+                        f"is below limit {min_bend_ratio:.2f}x for OD={od:.2f} mm."
+                    ),
+                }
+            )
+
+        seg_reports.append(
+            {
+                "id": sid,
+                "od_mm": round(od, 4),
+                "length_mm": round(total_len, 4),
+                "start_straight_exit_mm": start_stub_mm,
+                "end_straight_exit_mm": end_stub_mm,
+                "min_bend_radius_mm": round(min_r, 4) if math.isfinite(min_r) else None,
+                "bend_ratio": round(bend_ratio, 4) if bend_ratio is not None else None,
+            }
+        )
+
+    err_count = sum(1 for f in findings if f["severity"] == "error")
+    warn_count = sum(1 for f in findings if f["severity"] == "warning")
+    return {
+        "ok": err_count == 0 and warn_count == 0,
+        "segment_count": len(seg_reports),
+        "min_exit_stub_mm": float(min_exit_stub_mm),
+        "min_bend_ratio": float(min_bend_ratio),
+        "error_count": err_count,
+        "warning_count": warn_count,
+        "segments": seg_reports,
         "findings": findings,
     }

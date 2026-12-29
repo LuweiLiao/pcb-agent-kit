@@ -46,9 +46,11 @@ from pcbtwin.checks.hv_creepage import (
 )
 from pcbtwin.checks.mech_fit import (
     audit_drawing_pdf_dangling,
+    audit_harness_routes,
     audit_laser_dxf,
     audit_parasolid_xt,
     audit_step_fit,
+    audit_stl_meshes,
     audit_xlsx_formulas,
     load_step_solids,
     parse_parasolid_schema_token,
@@ -130,6 +132,8 @@ __all__ = [
     "audit_parasolid_xt",
     "audit_drawing_pdf_dangling",
     "audit_xlsx_formulas",
+    "audit_stl_meshes",
+    "audit_harness_routes",
     "gerber_file_to_geometry",
     "load_excellon_drills",
     "audit_gerber_geometry",
