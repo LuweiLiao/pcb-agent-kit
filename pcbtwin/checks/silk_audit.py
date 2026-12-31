@@ -316,7 +316,7 @@ def _build_component_envelopes(
         sref = str(ref)
         if sref.startswith("_") or bool(comp.get("mechanical")):
             continue
-        if skip_dnp and is_component_dnp(comp):
+        if skip_dnp and is_component_dnp(comp, ref=sref):
             continue
 
         c_side = "BOT" if (str(comp.get("side", "TOP")).upper() in {"BOT", "BOTTOM"} or comp.get("mirror")) else "TOP"
@@ -451,7 +451,7 @@ def audit_silkscreen(
         sref = str(ref)
         if sref.startswith("_") or bool(comp.get("mechanical")):
             continue
-        if skip_dnp and is_component_dnp(comp):
+        if skip_dnp and is_component_dnp(comp, ref=sref):
             continue
 
         lbl = comp.get("designator_label")

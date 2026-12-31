@@ -1163,6 +1163,7 @@ def _cmd_silk_audit(args: argparse.Namespace) -> int:
 def _cmd_mech_fit(args: argparse.Namespace) -> int:
     from pcbtwin.checks import (
         audit_drawing_pdf_dangling,
+        audit_fastener_manifest,
         audit_harness_routes,
         audit_laser_dxf,
         audit_parasolid_xt,
@@ -1223,10 +1224,17 @@ def _cmd_mech_fit(args: argparse.Namespace) -> int:
             min_bend_ratio=args.min_bend_ratio,
         )
         _merge_subreport("harness_routes", harn_rep)
+    if args.fastener_json:
+        fast_rep = audit_fastener_manifest(
+            args.fastener_json,
+            min_engagement_turns=args.min_engagement_turns,
+            min_nyloc_protrusion_mm=args.min_nyloc_protrusion,
+        )
+        _merge_subreport("fastener_manifest", fast_rep)
     if not report:
         raise SystemExit(
             "Provide at least one check target: --pcba-step + --shell, --laser-dxf, --parasolid-xt, "
-            "--drawing-pdf, --fab-xlsx, --stl, or --harness-json."
+            "--drawing-pdf, --fab-xlsx, --stl, --harness-json, or --fastener-json."
         )
     if args.output:
         _save_json(args.output, report)
@@ -2120,6 +2128,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_mf.add_argument("--harness-json", default="", help="Optional 3D wire-harness JSON spec to audit for self-ignore blind spots, straight exit stubs & bend ratios")
     p_mf.add_argument("--min-exit-stub", type=float, default=3.0, help="Minimum straight exit stub length from connector mouth in mm (default: 3.0)")
     p_mf.add_argument("--min-bend-ratio", type=float, default=1.4, help="Minimum centerline bend-radius to wire-OD ratio R_min/OD (default: 1.4)")
+    p_mf.add_argument("--fastener-json", default="", help="Optional whole-product fastener manifest JSON to audit for total drift, unmodeled bosses, engagement & tool envelopes")
+    p_mf.add_argument("--min-engagement-turns", type=float, default=1.5, help="Minimum required metric thread engagement turns (default: 1.5)")
+    p_mf.add_argument("--min-nyloc-protrusion", type=float, default=1.0, help="Minimum required screw protrusion past Nyloc locknut face in mm (default: 1.0)")
     p_mf.add_argument("-o", "--output", default="")
     p_mf.set_defaults(func=_cmd_mech_fit)
 

@@ -371,7 +371,7 @@ def audit_bom_sync(
                 f"PCB component designator {ref!r} has {bad_ref_reason}",
             )
 
-        is_dnp = is_component_dnp(comp)
+        is_dnp = is_component_dnp(comp, ref=ref)
         part_code = _comp_part_code(comp)
         if part_code.upper() == "DNP":
             part_code = ""

@@ -860,30 +860,15 @@ def expand_designator_tokens(tokens: list[str] | set[str] | tuple[str, ...]) -> 
     return out
 
 
-def resolve_board_paste_targets(
+def _align_board_to_gerber(
     board: dict[str, Any],
     *,
-    refs: list[str] | set[str] | tuple[str, ...] | None = None,
-    include_dnp: bool = False,
+    smd_pads: list[dict[str, Any]] | None = None,
     copper_layers: dict[str, Any] | None = None,
     paste_layers: dict[str, Any] | None = None,
     board_outline: Any | None = None,
-) -> dict[str, Any]:
-    """Resolve SMD pad coordinates in Gerber space for specified ``refs`` and/or ``DNP`` parts."""
-    from pcbtwin.checks._geom import effective_pad_geoms
-    from pcbtwin.checks.body_3d import is_component_dnp
-
-    ref_set = expand_designator_tokens(refs or ())
-    comps = board.get("comps") or {}
-    if include_dnp:
-        for cref, cdata in comps.items():
-            if cref != "_FREE_PADS" and is_component_dnp(cdata):
-                ref_set.add(str(cref).upper())
-
-    all_pads = effective_pad_geoms(board)
-    smd_pads = [p for p in all_pads if not p.get("th")]
-
-    # Determine (dx, dy) mapping board.json (x, y) -> Gerber (x + dx, y + dy)
+) -> tuple[float, float, str]:
+    """Determine ``(dx, dy, aligned_via)`` mapping ``board.json`` ``(x, y)`` -> Gerber ``(x + dx, y + dy)``."""
     dx, dy = 0.0, 0.0
     aligned_via = "identity"
     b_out = board.get("outline") or []
@@ -906,13 +891,14 @@ def resolve_board_paste_targets(
             oy = float(orig_mil[1]) * 0.0254
             if abs(ox) > 1e-4 or abs(oy) > 1e-4:
                 cands.append((ox, oy, "origin_mil"))
-        if len(cands) > 1 and smd_pads and (copper_layers or paste_layers):
+        pads = smd_pads or []
+        if len(cands) > 1 and pads and (copper_layers or paste_layers):
             ref_top = (copper_layers or {}).get("GTL") or (paste_layers or {}).get("GTP")
             ref_bot = (copper_layers or {}).get("GBL") or (paste_layers or {}).get("GBP")
             best_score = -1
             for cdx, cdy, tag in cands:
                 score = 0
-                for sp in smd_pads[:250]:
+                for sp in pads[:250]:
                     pt = Point(float(sp["c"][0]) + cdx, float(sp["c"][1]) + cdy)
                     if "TOP" in sp["layers"] and ref_top is not None and not ref_top.is_empty:
                         if ref_top.intersects(pt.buffer(0.08)):
@@ -925,6 +911,165 @@ def resolve_board_paste_targets(
                     dx, dy, aligned_via = cdx, cdy, tag
         elif len(cands) > 1:
             dx, dy, aligned_via = cands[1]
+
+    return dx, dy, aligned_via
+
+
+def check_board_gerber_sync(
+    board: dict[str, Any],
+    drills: list[dict[str, Any]],
+    *,
+    copper_layers: dict[str, Any] | None = None,
+    paste_layers: dict[str, Any] | None = None,
+    board_outline: Any | None = None,
+    tol_xy_mm: float = 0.06,
+    max_via_drill_mm: float = 0.65,
+    roi: tuple[float, float, float, float] | None = None,
+) -> dict[str, Any]:
+    """Verify via/drill coordinate synchronization between ``board.json`` and exported Gerber ``.DRL``.
+
+    Catches stale ``board.json`` snapshots overlaid onto newly exported Gerbers (which
+    otherwise produce phantom copper-pour short false positives when tracks/vias moved).
+    Pad-only ``board.json`` fixtures without routing primitives (``vias == []``) pass
+    vacuously so pure paste-strip workflows remain unaffected.
+    """
+    from pcbtwin.checks._geom import effective_pad_geoms
+
+    all_pads = effective_pad_geoms(board)
+    smd_pads = [p for p in all_pads if not p.get("th")]
+    th_pads = [p for p in all_pads if p.get("th")]
+    dx, dy, aligned_via = _align_board_to_gerber(
+        board,
+        smd_pads=smd_pads,
+        copper_layers=copper_layers,
+        paste_layers=paste_layers,
+        board_outline=board_outline,
+    )
+
+    def _in_roi(px: float, py: float) -> bool:
+        if roi is None:
+            return True
+        return (roi[0] - 1e-6 <= px <= roi[2] + 1e-6) and (roi[1] - 1e-6 <= py <= roi[3] + 1e-6)
+
+    all_board_vias: list[dict[str, Any]] = []
+    for idx, v in enumerate(board.get("vias") or []):
+        if isinstance(v, dict) and "x" in v and "y" in v:
+            vx, vy = float(v["x"]), float(v["y"])
+            vh = float(v.get("h", v.get("hole", v.get("drill", 0.25))))
+            vid = str(v.get("id", f"bv{idx}"))
+            vnet = str(v.get("net") or "")
+        elif isinstance(v, (list, tuple)) and len(v) >= 4:
+            vx, vy = float(v[0]), float(v[1])
+            vh = float(v[3])
+            vid = f"bv{idx}"
+            vnet = str(v[4]) if len(v) >= 5 else ""
+        else:
+            continue
+        all_board_vias.append(
+            {
+                "id": vid,
+                "net": vnet,
+                "x": round(vx + dx, 4),
+                "y": round(vy + dy, 4),
+                "drill": round(vh, 4),
+            }
+        )
+
+    roi_board_vias = [bv for bv in all_board_vias if _in_roi(bv["x"], bv["y"])]
+    if not all_board_vias or not roi_board_vias or not drills:
+        return {
+            "ok": True,
+            "synced": True,
+            "aligned_via": aligned_via,
+            "offset_mm": [round(dx, 5), round(dy, 5)],
+            "board_via_count": len(roi_board_vias),
+            "matched_via_count": len(roi_board_vias),
+            "missing_board_vias": 0,
+            "extra_gerber_via_drills": 0,
+            "missing_samples": [],
+            "extra_samples": [],
+        }
+
+    plated_drills = [d for d in drills if d.get("plated", True) and not d.get("slot")]
+    missing_vias: list[dict[str, Any]] = []
+    matched_cnt = 0
+    for bv in roi_board_vias:
+        if any(math.hypot(bv["x"] - float(d["x"]), bv["y"] - float(d["y"])) <= tol_xy_mm for d in plated_drills):
+            matched_cnt += 1
+        else:
+            missing_vias.append(bv)
+
+    outline_boundary = board_outline.boundary if (board_outline is not None and not board_outline.is_empty) else None
+    th_pad_zones = [
+        (
+            float(p["c"][0]) + dx,
+            float(p["c"][1]) + dy,
+            max(tol_xy_mm, 0.5 * max(float(p.get("w") or 0.3), float(p.get("h") or 0.3)) + 0.05),
+        )
+        for p in th_pads
+    ]
+
+    extra_drills: list[dict[str, Any]] = []
+    for d in plated_drills:
+        gx_d, gy_d = float(d["x"]), float(d["y"])
+        if not _in_roi(gx_d, gy_d):
+            continue
+        dia = float(d["dia"])
+        if dia <= 0 or dia > max_via_drill_mm:
+            continue
+        if outline_boundary is not None and Point(gx_d, gy_d).distance(outline_boundary) <= 0.5 * dia + 0.15:
+            continue
+        if any(math.hypot(gx_d - bv["x"], gy_d - bv["y"]) <= tol_xy_mm for bv in all_board_vias):
+            continue
+        if any(math.hypot(gx_d - tx, gy_d - ty) <= tr for tx, ty, tr in th_pad_zones):
+            continue
+        extra_drills.append({"x": round(gx_d, 4), "y": round(gy_d, 4), "dia": round(dia, 4)})
+
+    synced = (len(missing_vias) == 0) and (len(extra_drills) == 0)
+    return {
+        "ok": synced,
+        "synced": synced,
+        "aligned_via": aligned_via,
+        "offset_mm": [round(dx, 5), round(dy, 5)],
+        "board_via_count": len(roi_board_vias),
+        "matched_via_count": matched_cnt,
+        "missing_board_vias": len(missing_vias),
+        "extra_gerber_via_drills": len(extra_drills),
+        "missing_samples": missing_vias[:10],
+        "extra_samples": extra_drills[:10],
+    }
+
+
+def resolve_board_paste_targets(
+    board: dict[str, Any],
+    *,
+    refs: list[str] | set[str] | tuple[str, ...] | None = None,
+    include_dnp: bool = False,
+    copper_layers: dict[str, Any] | None = None,
+    paste_layers: dict[str, Any] | None = None,
+    board_outline: Any | None = None,
+) -> dict[str, Any]:
+    """Resolve SMD pad coordinates in Gerber space for specified ``refs`` and/or ``DNP`` parts."""
+    from pcbtwin.checks._geom import effective_pad_geoms
+    from pcbtwin.checks.body_3d import is_component_dnp
+
+    ref_set = expand_designator_tokens(refs or ())
+    comps = board.get("comps") or {}
+    if include_dnp:
+        for cref, cdata in comps.items():
+            if cref != "_FREE_PADS" and is_component_dnp(cdata, ref=str(cref)):
+                ref_set.add(str(cref).upper())
+
+    all_pads = effective_pad_geoms(board)
+    smd_pads = [p for p in all_pads if not p.get("th")]
+
+    dx, dy, aligned_via = _align_board_to_gerber(
+        board,
+        smd_pads=smd_pads,
+        copper_layers=copper_layers,
+        paste_layers=paste_layers,
+        board_outline=board_outline,
+    )
 
     targets: list[dict[str, Any]] = []
     for p in smd_pads:
@@ -1383,6 +1528,40 @@ def audit_gerber_dir(
             max_findings_per_kind=max_findings_per_kind,
             roi=roi,
         )
+        if board is not None:
+            sync_rep = check_board_gerber_sync(
+                board,
+                drills,
+                copper_layers=copper_layers,
+                paste_layers=paste_layers,
+                board_outline=outline_geom,
+                roi=roi,
+            )
+            res["board_sync"] = sync_rep
+            if not sync_rep["synced"]:
+                desync_finding = {
+                    "code": "BOARD_GERBER_DESYNC",
+                    "severity": "warning",
+                    "layer": "DRL",
+                    "board_via_count": sync_rep["board_via_count"],
+                    "matched_via_count": sync_rep["matched_via_count"],
+                    "missing_board_vias": sync_rep["missing_board_vias"],
+                    "extra_gerber_via_drills": sync_rep["extra_gerber_via_drills"],
+                    "missing_samples": sync_rep["missing_samples"],
+                    "extra_samples": sync_rep["extra_samples"],
+                    "message": (
+                        f"board.json and Gerber drills are out of sync: {sync_rep['missing_board_vias']} board via(s) "
+                        f"missing in .DRL and {sync_rep['extra_gerber_via_drills']} extra via-sized drill(s) in .DRL; "
+                        "regenerate board.json from the same saved snapshot before cross-overlaying copper nets."
+                    ),
+                }
+                res["findings"].append(desync_finding)
+                res["warning_count"] = int(res.get("warning_count", 0)) + 1
+                res["total_untruncated_findings"] = int(res.get("total_untruncated_findings", 0)) + 1
+                res.setdefault("untruncated_counts", {})["BOARD_GERBER_DESYNC:DRL"] = 1
+                res.setdefault("untruncated_by_code", {})["BOARD_GERBER_DESYNC"] = (
+                    int(res.get("untruncated_by_code", {}).get("BOARD_GERBER_DESYNC", 0)) + 1
+                )
     res["gerber_dir"] = str(src_path)
     res["copper_oz"] = copper_oz
     return res

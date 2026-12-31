@@ -27,6 +27,7 @@ from pcbtwin.checks.freeze_verify import verify_placement_freeze
 from pcbtwin.checks.gerber_audit import (
     audit_gerber_dir,
     audit_gerber_geometry,
+    check_board_gerber_sync,
     expand_designator_tokens,
     gerber_file_to_geometry,
     load_excellon_drills,
@@ -47,6 +48,7 @@ from pcbtwin.checks.hv_creepage import (
 )
 from pcbtwin.checks.mech_fit import (
     audit_drawing_pdf_dangling,
+    audit_fastener_manifest,
     audit_harness_routes,
     audit_laser_dxf,
     audit_parasolid_xt,
@@ -136,10 +138,12 @@ __all__ = [
     "audit_xlsx_formulas",
     "audit_stl_meshes",
     "audit_harness_routes",
+    "audit_fastener_manifest",
     "gerber_file_to_geometry",
     "load_excellon_drills",
     "audit_gerber_geometry",
     "audit_gerber_dir",
+    "check_board_gerber_sync",
     "expand_designator_tokens",
     "resolve_board_paste_targets",
     "strip_gerber_paste",

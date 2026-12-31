@@ -15,6 +15,7 @@ semantics and checks:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,10 @@ _DNP_TOKENS = frozenset(
 )
 
 
-def is_component_dnp(comp: dict[str, Any]) -> bool:
+_DNP_REF_SUFFIX_RE = re.compile(r"[_-](?:DNP|DNI|DNS|NOFIT)(?:[_-]?\d+)?$", re.IGNORECASE)
+
+
+def is_component_dnp(comp: dict[str, Any], ref: str | None = None) -> bool:
     """Return True if a component record is marked unpopulated / Do Not Populate."""
     if bool(comp.get("dnp", False)):
         return True
@@ -59,6 +63,15 @@ def is_component_dnp(comp: dict[str, Any]) -> bool:
         if bool(params.get("dnp", False)) or str(params.get("DNP", "")).strip().upper() in {"YES", "TRUE", "1", "DNP"}:
             return True
         if str(params.get("Fitted", "Yes")).strip().upper() in {"NO", "FALSE", "0", "NOT FITTED"}:
+            return True
+    ref_candidates = (
+        ref,
+        comp.get("ref"),
+        comp.get("designator"),
+        params.get("Designator") if isinstance(params, dict) else None,
+    )
+    for cand in ref_candidates:
+        if cand is not None and _DNP_REF_SUFFIX_RE.search(str(cand).strip()):
             return True
     return False
 
@@ -221,7 +234,7 @@ def check_body_collisions(
     for ref, comp in board.get("comps", {}).items():
         if ref in excluded:
             continue
-        if skip_dnp and is_component_dnp(comp):
+        if skip_dnp and is_component_dnp(comp, ref=ref):
             skipped_dnp_refs.append(ref)
             continue
         pkg = str(comp.get("pkg", ""))

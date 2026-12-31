@@ -1103,3 +1103,298 @@ def audit_harness_routes(
         "segments": seg_reports,
         "findings": findings,
     }
+
+
+_COARSE_METRIC_PITCH_MM: dict[float, float] = {
+    1.0: 0.25,
+    1.2: 0.25,
+    1.4: 0.30,
+    1.6: 0.35,
+    2.0: 0.40,
+    2.5: 0.45,
+    3.0: 0.50,
+    3.5: 0.60,
+    4.0: 0.70,
+    5.0: 0.80,
+    6.0: 1.00,
+    8.0: 1.25,
+    10.0: 1.50,
+}
+
+_METRIC_THREAD_RE = re.compile(r"\bM(\d+(?:\.\d+)?)(?:\s*[xX×]\s*(\d+(?:\.\d+)?))?\b", re.IGNORECASE)
+_AUX_CATEGORY_TOKENS = frozenset(
+    {
+        "AUX",
+        "AUXILIARY",
+        "CONSUMABLE",
+        "ADHESIVE",
+        "FOAM",
+        "WASHER",
+        "STRAP",
+        "TAPE",
+        "HARDWARE_AUX",
+    }
+)
+_CONSUMABLE_OR_WASHER_RE = re.compile(
+    r"(?:\bvhb\b|adhesive|double[-_ ]?sided[-_ ]?tape|\bporon\b|\beva\b|\bfoam\b|\bvelcro\b|"
+    r"\bstrap\b|zip[-_ ]?tie|\bloctite\b|\brtv\b|threadlocker|\bwasher\b|"
+    r"双面胶|泡棉|魔术贴|扎带|螺纹胶|垫圈|垫片|齿垫)",
+    re.IGNORECASE,
+)
+_UNMODELED_BOSS_TOKENS = frozenset(
+    {
+        "UNMODELED",
+        "MISSING",
+        "NONE",
+        "TBD",
+        "BOSS_OR_VHB",
+        "BOSSES_OR_VHB",
+        "VHB_FALLBACK",
+    }
+)
+
+
+def _infer_metric_pitch_mm(item: dict[str, Any]) -> float | None:
+    if item.get("pitch_mm") is not None:
+        p = float(item["pitch_mm"])
+        return p if p > 0 else None
+    for key in ("thread", "spec", "size", "name", "id"):
+        raw_s = str(item.get(key) or "").strip()
+        if not raw_s:
+            continue
+        m = _METRIC_THREAD_RE.search(raw_s)
+        if not m:
+            continue
+        dia = float(m.group(1))
+        if m.group(2) is not None:
+            second = float(m.group(2))
+            # Distinguish fine pitch (e.g. M6x0.75) from screw length (e.g. M2x5)
+            if 0.15 <= second <= 1.75 and second < 0.45 * dia:
+                return second
+        for ref_dia, pitch in _COARSE_METRIC_PITCH_MM.items():
+            if abs(dia - ref_dia) <= 1e-3:
+                return pitch
+    return None
+
+
+def audit_fastener_manifest(
+    fastener_source: dict[str, Any] | list[dict[str, Any]] | str | Path,
+    *,
+    min_engagement_turns: float = 1.5,
+    min_nyloc_protrusion_mm: float = 1.0,
+) -> dict[str, Any]:
+    """Audit whole-product fastener ledgers for total drift, consumable mixing, unmodeled bosses & tool envelopes."""
+    if isinstance(fastener_source, (str, Path)):
+        raw = json.loads(Path(fastener_source).read_text(encoding="utf-8"))
+    else:
+        raw = fastener_source
+
+    declared_total: int | None = None
+    items_in: list[Any] = []
+    aux_in: list[Any] = []
+    if isinstance(raw, dict):
+        for k in ("declared_total", "declared_primary_total", "fastener_count"):
+            if raw.get(k) is not None:
+                declared_total = int(raw[k])
+                break
+        items_in = list(raw.get("items") or raw.get("fasteners") or raw.get("primary_fasteners") or [])
+        aux_in = list(raw.get("auxiliaries") or raw.get("consumables") or [])
+    elif isinstance(raw, list):
+        items_in = list(raw)
+
+    findings: list[dict[str, Any]] = []
+    primary_total = 0
+    auxiliary_total = 0
+    item_reports: list[dict[str, Any]] = []
+
+    for extra_aux in aux_in:
+        if isinstance(extra_aux, dict):
+            auxiliary_total += int(extra_aux.get("qty", extra_aux.get("count", 1)))
+
+    for idx, it in enumerate(items_in):
+        if not isinstance(it, dict):
+            continue
+        fid = str(it.get("id") or it.get("name") or f"fastener_{idx + 1}")
+        qty = int(it.get("qty", it.get("count", 1)))
+        cat_u = str(it.get("category") or it.get("role") or "PRIMARY").strip().upper()
+        is_aux = (
+            cat_u in _AUX_CATEGORY_TOKENS
+            or bool(it.get("is_consumable", False))
+            or (it.get("primary") is False)
+        )
+        if is_aux:
+            auxiliary_total += qty
+            item_reports.append({"id": fid, "qty": qty, "role": "auxiliary"})
+            continue
+
+        primary_total += qty
+        desc_blob = " ".join(
+            str(it.get(k) or "") for k in ("id", "name", "type", "spec", "description", "notes")
+        )
+        if _CONSUMABLE_OR_WASHER_RE.search(desc_blob):
+            findings.append(
+                {
+                    "code": "FASTENER_CONSUMABLE_IN_PRIMARY",
+                    "severity": "warning",
+                    "item": fid,
+                    "qty": qty,
+                    "message": (
+                        f"Primary fastener ledger entry {fid!r} (qty={qty}) appears to be an auxiliary washer, "
+                        "adhesive, or foam consumable; move it to auxiliaries/consumables."
+                    ),
+                }
+            )
+
+        mating_feat = str(it.get("mating_feature") or "").strip().upper()
+        if (
+            it.get("boss_modeled") is False
+            or it.get("boss_verified") is False
+            or it.get("mating_boss_exists") is False
+            or mating_feat in _UNMODELED_BOSS_TOKENS
+        ):
+            findings.append(
+                {
+                    "code": "FASTENER_UNMODELED_BOSS",
+                    "severity": "error",
+                    "item": fid,
+                    "qty": qty,
+                    "mating_feature": it.get("mating_feature"),
+                    "message": (
+                        f"Fastener group {fid!r} (qty={qty}) references an unmodeled or unresolved mating boss "
+                        "('ghost mounting ear'); model and B-Rep-verify the shell boss before release."
+                    ),
+                }
+            )
+
+        pitch_mm = _infer_metric_pitch_mm(it)
+        eng_mm: float | None = None
+        if it.get("engagement_mm") is not None:
+            eng_mm = float(it["engagement_mm"])
+        elif it.get("screw_length_mm") is not None and it.get("clamped_thickness_mm") is not None:
+            eng_mm = float(it["screw_length_mm"]) - float(it["clamped_thickness_mm"])
+
+        eng_turns: float | None = None
+        if it.get("engagement_turns") is not None:
+            eng_turns = float(it["engagement_turns"])
+        elif eng_mm is not None and pitch_mm is not None and pitch_mm > 0:
+            eng_turns = eng_mm / pitch_mm
+
+        req_turns = float(it.get("min_engagement_turns", min_engagement_turns))
+        if (eng_mm is not None and eng_mm <= 1e-6) or (
+            eng_turns is not None and req_turns > 0 and eng_turns + 1e-6 < req_turns
+        ):
+            findings.append(
+                {
+                    "code": "FASTENER_INSUFFICIENT_ENGAGEMENT",
+                    "severity": "error",
+                    "item": fid,
+                    "engagement_mm": round(eng_mm, 4) if eng_mm is not None else None,
+                    "pitch_mm": round(pitch_mm, 4) if pitch_mm is not None else None,
+                    "engagement_turns": round(eng_turns, 3) if eng_turns is not None else None,
+                    "required_turns": round(req_turns, 3),
+                    "message": (
+                        f"Fastener {fid!r} effective thread engagement "
+                        f"({eng_turns:.2f}T / {eng_mm if eng_mm is not None else 0.0:.2f} mm) "
+                        f"is below required {req_turns:.2f}T."
+                        if eng_turns is not None
+                        else f"Fastener {fid!r} has non-positive thread engagement ({eng_mm:.2f} mm)."
+                    ),
+                }
+            )
+
+        locknut_u = str(it.get("locknut_type") or "").strip().upper()
+        is_nyloc = bool(it.get("is_nyloc", False)) or locknut_u in {
+            "NYLOC",
+            "NYLON_INSERT",
+            "ISO10511",
+            "DIN985",
+        }
+        if is_nyloc:
+            prot_mm: float | None = None
+            if it.get("protrusion_past_nut_mm") is not None:
+                prot_mm = float(it["protrusion_past_nut_mm"])
+            elif eng_mm is not None and it.get("nut_height_mm") is not None:
+                prot_mm = eng_mm - float(it["nut_height_mm"])
+            req_prot = float(it.get("min_nyloc_protrusion_mm", min_nyloc_protrusion_mm))
+            if prot_mm is not None and req_prot > 0 and prot_mm + 1e-6 < req_prot:
+                findings.append(
+                    {
+                        "code": "FASTENER_NYLOC_UNDER_PROTRUSION",
+                        "severity": "warning",
+                        "item": fid,
+                        "protrusion_past_nut_mm": round(prot_mm, 4),
+                        "required_mm": round(req_prot, 4),
+                        "message": (
+                            f"Nyloc nut on {fid!r} has only {prot_mm:.2f} mm thread protrusion past nut face "
+                            f"(required >= {req_prot:.2f} mm to engage nylon locking collar)."
+                        ),
+                    }
+                )
+
+        if it.get("tool_od_mm") is not None and it.get("max_tool_od_mm") is not None:
+            tool_od = float(it["tool_od_mm"])
+            max_od = float(it["max_tool_od_mm"])
+            if tool_od > max_od + 1e-6:
+                findings.append(
+                    {
+                        "code": "FASTENER_TOOL_ENVELOPE_COLLISION",
+                        "severity": "error",
+                        "item": fid,
+                        "tool_od_mm": round(tool_od, 4),
+                        "max_tool_od_mm": round(max_od, 4),
+                        "message": (
+                            f"Fastener {fid!r} tool outer diameter {tool_od:.2f} mm exceeds pocket/neighbor "
+                            f"clearance envelope {max_od:.2f} mm."
+                        ),
+                    }
+                )
+        if it.get("tool_clearance_verified") is False:
+            findings.append(
+                {
+                    "code": "FASTENER_TOOL_CLEARANCE_UNVERIFIED",
+                    "severity": "warning",
+                    "item": fid,
+                    "message": f"Fastener {fid!r} tool entry envelope / sequence has not been B-Rep verified.",
+                }
+            )
+
+        item_reports.append(
+            {
+                "id": fid,
+                "qty": qty,
+                "role": "primary",
+                "pitch_mm": round(pitch_mm, 4) if pitch_mm is not None else None,
+                "engagement_mm": round(eng_mm, 4) if eng_mm is not None else None,
+                "engagement_turns": round(eng_turns, 3) if eng_turns is not None else None,
+            }
+        )
+
+    if declared_total is not None and declared_total != primary_total:
+        findings.insert(
+            0,
+            {
+                "code": "FASTENER_TOTAL_DRIFT",
+                "severity": "error",
+                "declared_total": declared_total,
+                "computed_primary_total": primary_total,
+                "delta": primary_total - declared_total,
+                "message": (
+                    f"Declared fastener total ({declared_total}) drifts from computed primary rigid "
+                    f"fastener count ({primary_total}; delta={primary_total - declared_total:+d})."
+                ),
+            },
+        )
+
+    err_count = sum(1 for f in findings if f["severity"] == "error")
+    warn_count = sum(1 for f in findings if f["severity"] == "warning")
+    return {
+        "ok": err_count == 0,
+        "declared_total": declared_total,
+        "computed_primary_total": primary_total,
+        "computed_auxiliary_total": auxiliary_total,
+        "item_count": len(item_reports),
+        "error_count": err_count,
+        "warning_count": warn_count,
+        "items": item_reports,
+        "findings": findings,
+    }
