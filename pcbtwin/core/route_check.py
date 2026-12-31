@@ -11,28 +11,56 @@ import re
 import sys
 import time
 
-POWER = ('+', 'VDD', 'VBUS', 'VCAP', 'VREF')      # 只用于把飞线长度分成信号/电源两项
+_POWER_CTRL_EXCLUDE_SRC = (
+    r"(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
+    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
+)
+_POWER_ADC_EXCLUDE_SRC = r"(?!.*(?:^|[_-])ADC(?:$|[_-]))"
+_GND_NET_BODY_SRC = (
+    r"(?:[A-Z0-9]+[_-])*(?:GND|PGND|AGND|DGND|HGND|HVGND|SGND|CGND|EARTH|CHASSIS|"
+    r"VSS|AVSS|DVSS|PVSS)"
+    r"(?:\d+V\d*|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+)*"
+    r"|(?:PE|FG)"
+    r"|(?:[A-Z0-9]+[_-])*SHIELD(?:[_-][A-Z0-9]+)*"
+)
+_POWER_RAIL_BODY_SRC = (
+    r"(?:[A-Z0-9]+[_-])*(?:VCC|VDD|VDDA|VBAT|VIN|VOUT|VBUS|VM|VMOT|VPWR|VSYS|VCORE|VCAP|"
+    r"AVCC|AVDD|DVDD|PVDD|PVCC|DVCC|VREF|VDDIO|VCCA|VCCD|"
+    r"VANA|VDIG|VIO|VAUX|VDRV|VREG|VSUP|DCBUS|PWR|POWER)"
+    r"(?:\d+V\d*|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+)*"
+    r"|(?:[A-Z0-9]+[_-])*(?:[ADPM+-]?\d+(?:\.\d+)?V\d*|V\d+P\d+)(?:[_-][A-Z0-9]+)*"
+    r"|[ADPM]\d+\.\d+(?:[_-][A-Z0-9]+)*"
+    r"|(?:(?:[A-Z0-9]+[_-])*(?:V?BAT\d*|VIN|VOUT|VBUS|VCC|VDD|AVDD|DVDD|VREF|VLED[_-]?P|AVDD[_-]?P|PWR|VSYS|SYS|LIPO|CELL|VBATT)|B)\+"
+)
 
 GND_PLANE_NET_RE = re.compile(
-    r"^(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
-    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
-    r"(?:[A-Z0-9]+[_-])*(?:GND[AD]?|PGND|AGND|DGND|HGND|HVGND|SGND|CGND|"
+    r"^"
+    + _POWER_CTRL_EXCLUDE_SRC
+    + r"(?:[A-Z0-9]+[_-])*(?:GND[AD]?|PGND|AGND|DGND|HGND|HVGND|SGND|CGND|"
     r"VSS[AD]?|AVSS|DVSS|PVSS|EARTH|CHASSIS)(?:[_-][A-Z0-9]+|\d+)*$",
     re.IGNORECASE,
 )
 
 POWER_RAIL_NET_RE = re.compile(
-    r"^(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
-    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
-    r"(?:"
-    r"(?:[A-Z0-9]+[_-])*(?:VCC|VDD|VDDA|VBAT|VIN|VOUT|VBUS|VM|VMOT|VPWR|VSYS|"
-    r"VCORE|VCAP|AVCC|AVDD|DVDD|PVDD|PVCC|DVCC|VREF|VDDIO|VCCA|VCCD|VANA|VDIG|"
-    r"VIO|VAUX|VDRV|VREG|VSUP|DCBUS|PWR|POWER)"
-    r"(?:\d+V\d*|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+)*"
-    r"|(?:[A-Z0-9]+[_-])*(?:[ADPM]?\d+V\d*|[+-]?\d+(?:\.\d+)?V\d*|V\d+P\d+)(?:[_-][A-Z0-9]+)*"
-    r"|[ADPM]\d+\.\d+(?:[_-][A-Z0-9]+)*"
-    r"|[A-Z0-9][A-Z0-9_.-]*\+"
-    r")$",
+    r"^"
+    + _POWER_CTRL_EXCLUDE_SRC
+    + _POWER_ADC_EXCLUDE_SRC
+    + r"(?:"
+    + _POWER_RAIL_BODY_SRC
+    + r")$",
+    re.IGNORECASE,
+)
+
+POWER_OR_GND_NET_RE = re.compile(
+    r"^"
+    + _POWER_CTRL_EXCLUDE_SRC
+    + r"(?:"
+    + _GND_NET_BODY_SRC
+    + r"|"
+    + _POWER_ADC_EXCLUDE_SRC
+    + r"(?:"
+    + _POWER_RAIL_BODY_SRC
+    + r"))$",
     re.IGNORECASE,
 )
 
@@ -46,7 +74,7 @@ def is_power(n):
     s = str(n or '').strip()
     if not s:
         return False
-    return is_gnd_plane_net(s) or s.upper().startswith(POWER) or bool(POWER_RAIL_NET_RE.match(s))
+    return is_gnd_plane_net(s) or bool(POWER_RAIL_NET_RE.match(s))
 
 
 def _seg_dist(p, a, b):

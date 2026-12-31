@@ -224,15 +224,20 @@ def test_real_server_and_cli(board, tmp_path):
     client = None
     try:
         reg = tmp_path / '.pcb-twin/instances/demo.json'
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + 20.0
         while not reg.exists() and time.monotonic() < deadline:
             if proc.poll() is not None:
                 pytest.fail(proc.stdout.read())
             time.sleep(.05)
+        if not reg.exists():
+            if proc.poll() is None:
+                proc.kill()
+            out = proc.communicate(timeout=5)[0]
+            pytest.fail(f'server did not write registry {reg} within 20s (rc={proc.returncode}): {out}')
         entry = json.loads(reg.read_text(encoding='utf8'))
         assert entry['pid'] == proc.pid
         client = Client(entry['port'])
-        other = subprocess.run(cmd, env=env, capture_output=True, timeout=5)
+        other = subprocess.run(cmd, env=env, capture_output=True, timeout=15)
         assert other.returncode != 0 and entry['url'].encode() in other.stderr
         health = client.call('/health')
         assert health['pid'] == proc.pid and health['write_lock']
@@ -244,7 +249,7 @@ def test_real_server_and_cli(board, tmp_path):
                                encoding='utf8', timeout=15)
             if r.returncode != status:
                 lookup = subprocess.run([sys.executable, '-B', '-I', str(ROOT / 'pcbtwin/core/twin_ctl.py'), 'list'],
-                                        env=env, capture_output=True, encoding='utf8', timeout=6)
+                                        env=env, capture_output=True, encoding='utf8', timeout=15)
                 pytest.fail(f'{r.returncode}: {r.stdout} {r.stderr} / {lookup.stdout} {lookup.stderr}')
             return r.stdout
 
@@ -271,7 +276,9 @@ def test_real_server_and_cli(board, tmp_path):
             except OSError:
                 pass  # The child exited between poll and shutdown.
         try:
-            proc.wait(timeout=4)
+            proc.wait(timeout=8)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()

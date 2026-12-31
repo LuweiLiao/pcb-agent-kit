@@ -118,7 +118,9 @@ _CONNECTOR_PKG_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:MMCX|MCX|BNC|TNC|U\.?FL|IPEX|IPX)(?![A-Za-z0-9])|"
     r"FPC|FFC|TERMINAL|"
     r"SOCKET|PLUG|JACK|XT30|XT60|JST|GH1\.25|SH1\.0|PH2\.0|XH2\.54|PIN.?HDR|"
-    r"SWITCH|TACT|PUSH.?BTN|KEY_|BATTERY|BAT.?HOLD|SD.?CARD|SIM.?CARD|EDGE.?CONN)",
+    r"SWITCH|TACT|PUSH.?BTN|KEY_|BATTERY|BAT.?HOLD|SD.?CARD|SIM.?CARD|"
+    r"(?<![A-Za-z0-9])(?:TF[-_ ]?(?:SMD|PUSH|CARD|SLOT|CONN|HOLDER|\d+P)|MICRO[-_ ]?SD)(?![A-Za-z0-9])|"
+    r"EDGE.?CONN)",
     re.IGNORECASE,
 )
 _CLOCK_REF_RE = re.compile(r"^(?:Y|XTAL|OSC)(?:\d|_|$)|^X(?:\d|_|$)", re.IGNORECASE)
@@ -160,6 +162,10 @@ _POWER_IC_META_RE = re.compile(
     r"GATE.?DRV|HALF.?BRIDGE|H.?BRIDGE|RECTIF)",
     re.IGNORECASE,
 )
+_SMPS_META_RE = re.compile(
+    r"(?:BUCK|BOOST|SMPS|PMIC|DCDC|DC.?DC|SWITCHER|RECTIF)",
+    re.IGNORECASE,
+)
 _SMALL_SIGNAL_FET_PKG_RE = re.compile(
     r"(?:SOT-?23|SOT-?323|SOT-?363|SOT-?523|SOT-?563|SOT-?666|SC-?70|SC-?89|"
     r"DFN1006|DFN1010|DFN1212|DFN1616|WDFN-?6)",
@@ -187,7 +193,7 @@ _BYPASS_EXCLUDE_NET_RE = re.compile(
     re.IGNORECASE,
 )
 _DISPLAY_META_RE = re.compile(
-    r"(?:SSD13\d\d|SH11\d\d|ST77\d\d|ILI9\d\d\d|GC9A\d\d|\bOLED\b|\bLCD\b|\bTFT\b|DISPLAY|EPAPER|E-?INK)",
+    r"(?:SSD13\d\d|SH11\d\d|ST77\d\d|ILI9\d\d\d|GC9A\d\d|(?<![A-Za-z])(?:OLED|LCD|TFT)(?![A-Za-z])|DISPLAY|EPAPER|E-?INK)",
     re.IGNORECASE,
 )
 _DISPLAY_REF_RE = re.compile(r"^(?:OLED|LCD|TFT|DISP|DSP|SCREEN)(?:\d|_|$)", re.IGNORECASE)
@@ -446,14 +452,32 @@ def _is_intentional_nested(
     return False
 
 
-def _collect_switching_topology(
+def _is_small_signal_u_fet(comp: dict[str, Any], net_set: set[str]) -> bool:
+    """Return True for 3-pin SOT-23/SC-70 U*-named small-signal MOSFETs without SMPS cues."""
+    pads = comp.get("pads") or []
+    if len(pads) > 3:
+        return False
+    pkg = str(comp.get("pkg") or "")
+    if not _SMALL_SIGNAL_FET_PKG_RE.search(pkg):
+        return False
+    meta = _comp_meta_text(comp)
+    if _SMPS_META_RE.search(meta):
+        return False
+    if any(_POWER_SW_NET_RE.search(n) and not _CTRL_SUFFIX_RE.search(n) for n in net_set):
+        return False
+    if any(_POWER_RAIL_INPUT_NET_RE.search(n) and not _CTRL_SUFFIX_RE.search(n) for n in net_set):
+        return False
+    return True
+
+
+def _collect_switching_topology_ex(
     comps_raw: dict[str, dict[str, Any]],
-) -> tuple[set[str], set[str], dict[str, set[str]]]:
-    """Identify switching-node nets, regulator ICs, and inductor-side output rails.
+) -> tuple[set[str], set[str], dict[str, set[str]], dict[str, list[str]]]:
+    """Identify switching-node nets, regulator ICs, inductor-side rails, and async Boost rectifiers.
 
     Combines regulator metadata matching with pure 2-pin inductor topology inference
-    so anonymous switching nodes (e.g. unnamed netlist tokens) are captured without
-    hardcoding specific IC part numbers.
+    so anonymous switching nodes and asynchronous diode-rectified Boost stages are
+    captured without hardcoding specific IC part numbers.
     """
     sw_nets: set[str] = set()
     net_to_comps: dict[str, list[str]] = collections.defaultdict(list)
@@ -470,6 +494,8 @@ def _collect_switching_topology(
         meta = _comp_meta_text(comp)
         if _LDO_META_RE.search(meta) or _ANALOG_META_RE.search(meta):
             continue
+        if _is_small_signal_u_fet(comp, nets):
+            continue
         if not _POWER_IC_META_RE.search(meta):
             continue
         for net in nets:
@@ -481,6 +507,7 @@ def _collect_switching_topology(
 
     topo_sw_ics: set[str] = set()
     ic_ind_pwr_nets: dict[str, set[str]] = collections.defaultdict(set)
+    async_boost_rectifiers: dict[str, set[str]] = collections.defaultdict(set)
     for sref in sorted(comps_raw.keys()):
         comp = comps_raw[sref]
         ref_s = str(sref or "").strip()
@@ -527,15 +554,59 @@ def _collect_switching_topology(
                 continue
             onets = {str(p.get("net") or "").strip() for p in opads if str(p.get("net") or "").strip()}
             has_gnd = any(is_gnd_plane_net(n) for n in onets)
+            if not has_gnd:
+                continue
             has_other_pwr = any(
                 is_power_or_gnd_net(n) and not is_gnd_plane_net(n) and n != pwr_net
                 for n in onets
             )
-            if has_gnd and has_other_pwr:
+            if has_other_pwr:
                 sw_nets.add(sw_net)
                 topo_sw_ics.add(oref)
                 ic_ind_pwr_nets[oref].add(pwr_net)
-    return sw_nets, topo_sw_ics, dict(ic_ind_pwr_nets)
+                continue
+            # Asynchronous diode-rectified Boost: SW node connects to a non-LED diode (2-3 pins)
+            # feeding a distinct output power rail while the IC itself only sees pwr_net and GND.
+            found_boost_diode = False
+            for dref in net_to_comps.get(sw_net, []):
+                if dref in (ref_s, oref) or not _DIODE_REF_RE.match(dref) or _LED_REF_RE.match(dref):
+                    continue
+                dc = comps_raw.get(dref)
+                if not isinstance(dc, dict) or is_component_dnp(dc):
+                    continue
+                dpads = dc.get("pads") or []
+                if not (2 <= len(dpads) <= 3):
+                    continue
+                dmeta = f"{dc.get('pkg') or ''} {dc.get('comment') or ''} {dc.get('mpn') or ''}".upper()
+                if "LED" in dmeta:
+                    continue
+                dnets = {str(p.get("net") or "").strip() for p in dpads if str(p.get("net") or "").strip()}
+                out_rails = sorted(
+                    dn for dn in dnets
+                    if is_power_or_gnd_net(dn) and not is_gnd_plane_net(dn) and dn != pwr_net
+                )
+                if out_rails:
+                    found_boost_diode = True
+                    for out_rail in out_rails:
+                        async_boost_rectifiers[out_rail].add(dref)
+            if found_boost_diode:
+                sw_nets.add(sw_net)
+                topo_sw_ics.add(oref)
+                ic_ind_pwr_nets[oref].add(pwr_net)
+    return (
+        sw_nets,
+        topo_sw_ics,
+        dict(ic_ind_pwr_nets),
+        {rail: sorted(drefs) for rail, drefs in async_boost_rectifiers.items()},
+    )
+
+
+def _collect_switching_topology(
+    comps_raw: dict[str, dict[str, Any]],
+) -> tuple[set[str], set[str], dict[str, set[str]]]:
+    """Identify switching-node nets, regulator ICs, and inductor-side output rails."""
+    sw_nets, topo_sw_ics, ic_ind_pwr_nets, _rectifiers = _collect_switching_topology_ex(comps_raw)
+    return sw_nets, topo_sw_ics, ic_ind_pwr_nets
 
 
 def _collect_switching_nets(comps_raw: dict[str, dict[str, Any]]) -> set[str]:
@@ -703,7 +774,14 @@ def classify_component_zone(
             return "POWER_SW"
         return "PASSIVE"
     if _IC_REF_RE.match(sref):
-        if _POWER_IC_META_RE.search(meta):
+        # Mirror Q* small-signal SOT-23/SC-70 MOSFET protection for U*-numbered 3-pin load switches
+        # without switching nodes, power-input rails, or explicit SMPS keywords.
+        is_small_signal_u_fet = (
+            not has_sw_net
+            and not has_pwr_in_net
+            and _is_small_signal_u_fet(comp, net_set)
+        )
+        if not is_small_signal_u_fet and _POWER_IC_META_RE.search(meta):
             return "POWER_SW"
         if has_sw_net and n_pads < 32:
             return "POWER_SW"
@@ -2049,6 +2127,10 @@ def _compute_fastener_envelope(
             same_side = (a["side"] == b["side"]) or a["side"] == "BOTH" or b["side"] == "BOTH"
             if not same_side:
                 continue
+            # Do not report mutual head-to-head overlaps when neither hole declares a fastener spec
+            # (avoids spurious overlaps on unannotated free pads, testpoints, locating pins, and alignment NPTHs).
+            if a.get("head_source") == "default" and b.get("head_source") == "default":
+                continue
             cdist = math.hypot(a["x"] - b["x"], a["y"] - b["y"])
             sum_r = float(a["keepout_r"]) + float(b["keepout_r"])
             gap = cdist - sum_r
@@ -2381,12 +2463,85 @@ def _compute_local_bypass_and_ic_decap(
     return bypass_summary, ic_decap_summary
 
 
+def _compute_display_th_intrusions(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    npth_holes: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Detect non-self through-hole pads falling inside a display mounting-hole envelope."""
+    if not npth_holes:
+        return []
+    holes_by_ref: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+    for nh in npth_holes:
+        if not isinstance(nh, dict):
+            continue
+        href = str(nh.get("ref") or "").strip()
+        if not href:
+            continue
+        try:
+            holes_by_ref[href].append((float(nh["x"]), float(nh["y"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    intrusions: list[dict[str, Any]] = []
+    for ref in sorted(comps_info.keys()):
+        info = comps_info[ref]
+        meta = _comp_meta_text(info["comp"])
+        if info["zone"] != "HMI_DISPLAY" and not _DISPLAY_META_RE.search(meta):
+            continue
+        pts = holes_by_ref.get(ref) or []
+        if len(pts) < 3:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        minx, maxx = min(xs), max(xs)
+        miny, maxy = min(ys), max(ys)
+        if (maxx - minx) * (maxy - miny) <= 1.0:
+            continue
+        env_poly = Polygon([(minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy)])
+        for oref in sorted(comps_info.keys()):
+            if oref == ref:
+                continue
+            other = comps_info[oref]
+            if other["zone"] == "MOUNTING":
+                continue
+            hit_pins: list[str] = []
+            hit_pts: list[tuple[float, float]] = []
+            for p in pads_by_ref.get(oref, []):
+                if not p.get("th"):
+                    continue
+                px, py = float(p["c"][0]), float(p["c"][1])
+                if env_poly.contains(Point(px, py)):
+                    hit_pins.append(str(p.get("pin") or ""))
+                    hit_pts.append((px, py))
+            if not hit_pts:
+                continue
+            cx = sum(pt[0] for pt in hit_pts) / len(hit_pts)
+            cy = sum(pt[1] for pt in hit_pts) / len(hit_pts)
+            intrusions.append(
+                {
+                    "display_ref": ref,
+                    "display_side": info["side"],
+                    "intruder_ref": oref,
+                    "intruder_side": other["side"],
+                    "pin_count": len(hit_pts),
+                    "pins": hit_pins,
+                    "envelope_bounds_mm": [_r4(minx), _r4(miny), _r4(maxx), _r4(maxy)],
+                    "x": _r4(cx),
+                    "y": _r4(cy),
+                }
+            )
+    intrusions.sort(key=lambda r: (r["display_ref"], -r["pin_count"], r["intruder_ref"]))
+    return intrusions
+
+
 def _compute_display_envelopes(
     comps_info: dict[str, dict[str, Any]],
     pads_by_ref: dict[str, list[dict[str, Any]]],
     outline_poly: Polygon | None,
+    npth_holes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Check bare-glass FPC display fold envelopes along both ±normal directions."""
+    """Check bare-glass FPC display fold envelopes and mounting-hole TH intrusions."""
     displays: list[dict[str, Any]] = []
     occlusions: list[dict[str, Any]] = []
 
@@ -2507,11 +2662,14 @@ def _compute_display_envelopes(
         if not any_valid:
             occlusions.append(rec)
 
+    th_intrusions = _compute_display_th_intrusions(comps_info, pads_by_ref, npth_holes)
     return {
         "display_count": len(displays),
         "occlusion_count": len(occlusions),
         "displays": displays,
         "occlusions": occlusions,
+        "th_intrusion_count": len(th_intrusions),
+        "th_intrusions": th_intrusions,
     }
 
 
@@ -3953,6 +4111,9 @@ def _compute_engineering(
     xtal_max_mm: float,
     rf_noise_min_mm: float,
     sw_ic_ind_pwr_nets: dict[str, set[str]] | None = None,
+    async_boost_rectifiers: dict[str, list[str]] | None = None,
+    npth_holes: list[dict[str, Any]] | None = None,
+    boost_out_cap_max_mm: float = 8.0,
 ) -> dict[str, Any]:
     """Evaluate connector ergonomics, decap/clock proximity, domain isolation, power flow, backside shadow, TP stubs, and board balance."""
     # IC pad lookup by net (for decap and crystal pairing)
@@ -4022,7 +4183,14 @@ def _compute_engineering(
             )
     connector_details.sort(key=lambda r: (-r["edge_dist_mm"], r["ref"]))
 
-    # 2. Decoupling capacitor proximity to nearest IC power pad on same rail
+    # 2. Decoupling capacitor proximity to nearest IC power pad (or async Boost rectifier diode) on same rail
+    rect_pads_by_rail: dict[str, list[tuple[str, tuple[float, float]]]] = collections.defaultdict(list)
+    for rail, drefs in (async_boost_rectifiers or {}).items():
+        for dref in drefs:
+            for p in pads_by_ref.get(dref, []):
+                if str(p.get("net") or "").strip() == rail:
+                    rect_pads_by_rail[rail].append((dref, (float(p["c"][0]), float(p["c"][1]))))
+
     decap_dists: list[float] = []
     decap_within = 0
     decap_violations: list[dict[str, Any]] = []
@@ -4044,6 +4212,10 @@ def _compute_engineering(
         best_ic = ""
         best_rail = ""
         best_xy = (info["cx"], info["cy"])
+        best_rect_dist: float | None = None
+        best_rect_ref = ""
+        best_rect_rail = ""
+        best_rect_xy = (info["cx"], info["cy"])
         for pp in pwr_pads:
             rail = str(pp["net"]).strip()
             px, py = float(pp["c"][0]), float(pp["c"][1])
@@ -4054,24 +4226,54 @@ def _compute_engineering(
                     best_ic = ic_ref
                     best_rail = rail
                     best_xy = (px, py)
+            for dref, (dx, dy) in rect_pads_by_rail.get(rail, []):
+                d = math.hypot(px - dx, py - dy)
+                if best_rect_dist is None or d < best_rect_dist:
+                    best_rect_dist = d
+                    best_rect_ref = dref
+                    best_rect_rail = rail
+                    best_rect_xy = (px, py)
+        if best_rect_dist is not None and best_rect_dist <= float(boost_out_cap_max_mm) + 1e-6:
+            # Valid asynchronous Boost output filter capacitor placed next to its rectifier diode.
+            decap_dists.append(best_rect_dist)
+            decap_within += 1
+            continue
         if best_dist is None:
-            decap_unpaired += 1
+            if best_rect_dist is None:
+                decap_unpaired += 1
+                continue
+            decap_dists.append(best_rect_dist)
+            decap_violations.append(
+                {
+                    "ref": info["ref"],
+                    "rail": best_rect_rail,
+                    "nearest_ic": best_rect_ref,
+                    "dist_mm": _r4(best_rect_dist),
+                    "limit_mm": _r4(boost_out_cap_max_mm),
+                    "x": _r4(best_rect_xy[0]),
+                    "y": _r4(best_rect_xy[1]),
+                    "paired_kind": "boost_rectifier",
+                }
+            )
             continue
         decap_dists.append(best_dist)
         if best_dist <= float(decap_max_mm) + 1e-6:
             decap_within += 1
         else:
-            decap_violations.append(
-                {
-                    "ref": info["ref"],
-                    "rail": best_rail,
-                    "nearest_ic": best_ic,
-                    "dist_mm": _r4(best_dist),
-                    "limit_mm": _r4(decap_max_mm),
-                    "x": _r4(best_xy[0]),
-                    "y": _r4(best_xy[1]),
-                }
-            )
+            vrec: dict[str, Any] = {
+                "ref": info["ref"],
+                "rail": best_rail,
+                "nearest_ic": best_ic,
+                "dist_mm": _r4(best_dist),
+                "limit_mm": _r4(decap_max_mm),
+                "x": _r4(best_xy[0]),
+                "y": _r4(best_xy[1]),
+            }
+            if best_rect_dist is not None:
+                vrec["nearest_rectifier"] = best_rect_ref
+                vrec["nearest_rectifier_dist_mm"] = _r4(best_rect_dist)
+                vrec["rectifier_limit_mm"] = _r4(boost_out_cap_max_mm)
+            decap_violations.append(vrec)
     decap_violations.sort(key=lambda r: (-r["dist_mm"], r["ref"]))
 
     # 3. Crystal / clock proximity, pair X-crossover, and load-cap proximity
@@ -4288,8 +4490,10 @@ def _compute_engineering(
         sw_ic_ind_pwr_nets=sw_ic_ind_pwr_nets,
     )
 
-    # 10. Bare-glass FPC display fold envelopes
-    display_envelopes = _compute_display_envelopes(comps_info, pads_by_ref, outline_poly)
+    # 10. Bare-glass FPC display fold envelopes and mounting-hole TH intrusions
+    display_envelopes = _compute_display_envelopes(
+        comps_info, pads_by_ref, outline_poly, npth_holes=npth_holes
+    )
 
     # 11. Rotary encoder / potentiometer knob pitch and local RC clustering
     rotary_encoders = _compute_rotary_encoders(comps_info, pads_by_ref)
@@ -4375,7 +4579,9 @@ def _audit_placement_core(
     skipped_dnp_refs: list[str] = []
     comps_info: dict[str, dict[str, Any]] = {}
     zones: dict[str, str] = {}
-    switching_nets, _topo_sw_ics, sw_ic_ind_pwr_nets = _collect_switching_topology(comps_raw)
+    switching_nets, _topo_sw_ics, sw_ic_ind_pwr_nets, async_boost_rectifiers = _collect_switching_topology_ex(
+        comps_raw
+    )
 
     for ref, comp in comps_raw.items():
         sref = str(ref)
@@ -4845,6 +5051,8 @@ def _audit_placement_core(
         xtal_max_mm,
         rf_noise_min_mm,
         sw_ic_ind_pwr_nets=sw_ic_ind_pwr_nets,
+        async_boost_rectifiers=async_boost_rectifiers,
+        npth_holes=board.get("npth_holes") or [],
     )
     for dv in engineering["decap_violations"]:
         info = comps_info.get(dv["ref"])
@@ -5022,6 +5230,17 @@ def _audit_placement_core(
             doc["y"],
             doc["side"],
             ref=doc["ref"],
+        )
+    for dti in engineering["display_envelopes"].get("th_intrusions", []):
+        _add_finding(
+            "high",
+            "DISPLAY_ENVELOPE_TH_INTRUSION",
+            f"Through-hole pad inside display mounting envelope: {dti['intruder_ref']} under {dti['display_ref']}",
+            f"{dti['pin_count']} TH pad(s) ({','.join(dti['pins'])}) of {dti['intruder_ref']} ({dti['intruder_side']}) lie inside {dti['display_ref']} mounting-hole envelope {dti['envelope_bounds_mm']}",
+            dti["x"],
+            dti["y"],
+            dti["intruder_side"],
+            ref=f"{dti['display_ref']},{dti['intruder_ref']}",
         )
     rot_enc = engineering["rotary_encoders"]
     for rc_col in rot_enc["pitch_collisions"]:
@@ -5260,6 +5479,7 @@ def _audit_placement_core(
     score -= min(12.0, 6.0 * engineering["clock_crossings"])
     score -= min(6.0, 1.5 * engineering["load_cap_far_count"])
     score -= min(16.0, 8.0 * engineering["display_envelopes"]["occlusion_count"])
+    score -= min(16.0, 8.0 * engineering["display_envelopes"].get("th_intrusion_count", 0))
     score -= min(16.0, 8.0 * rot_enc["pitch_collision_count"])
     score -= min(6.0, 3.0 * rot_enc["pitch_tight_count"])
     score -= min(8.0, 1.0 * rot_enc["rc_far_count"])
@@ -5839,30 +6059,16 @@ def _heat_color(t: float) -> tuple[int, int, int]:
     return stops[-1][1]
 
 
-def _render_heatmap_png(
+def _build_heatmap_grid(
     ctx: dict[str, Any],
-    report: dict[str, Any],
-    out_path: Path,
-    *,
-    px_per_mm: float = 24.0,
-) -> dict[str, Any]:
-    bounds = _scene_bounds(ctx)
+    bounds: tuple[float, float, float, float],
+    gw: int,
+    gh: int,
+) -> tuple[list[list[float]], float]:
+    """Rasterize and smooth weighted MST ratsnest density over ``bounds``."""
     minx, miny, maxx, maxy = bounds
     bw = max(maxx - minx, 1e-3)
     bh = max(maxy - miny, 1e-3)
-    scale = float(px_per_mm)
-    max_dim = max(bw * scale, bh * scale)
-    if max_dim > 1600.0:
-        scale *= 1600.0 / max_dim
-    elif max_dim < 480.0:
-        scale *= 480.0 / max_dim
-
-    header_h = 38
-    margin = 16
-    cw = max(480, int(round(bw * scale)) + 2 * margin)
-    ch = max(360, int(round(bh * scale)) + 2 * margin)
-    gw = max(64, min(220, cw // 4))
-    gh = max(48, min(180, ch // 4))
     grid = [[0.0] * gw for _ in range(gh)]
 
     def to_grid(x: float, y: float) -> tuple[float, float]:
@@ -5907,6 +6113,27 @@ def _render_heatmap_png(
         grid = nxt
 
     peak = max((max(row) for row in grid), default=0.0)
+    return grid, peak
+
+
+def _render_heatmap_panel(
+    ctx: dict[str, Any],
+    report: dict[str, Any],
+    *,
+    title: str,
+    bounds: tuple[float, float, float, float],
+    cw: int,
+    ch: int,
+    grid: list[list[float]],
+    peak: float,
+    header_h: int = 38,
+    font_size: int = 13,
+) -> Image.Image:
+    minx, miny, maxx, maxy = bounds
+    bw = max(maxx - minx, 1e-3)
+    bh = max(maxy - miny, 1e-3)
+    gh = len(grid)
+    gw = len(grid[0]) if gh else 1
     hm_small = Image.new("RGB", (gw, gh))
     px = hm_small.load()
     for y in range(gh):
@@ -5919,11 +6146,12 @@ def _render_heatmap_png(
     canvas.paste(hm_big.convert("RGBA"), (0, header_h))
     d = ImageDraw.Draw(canvas)
     d.rectangle([0, 0, cw, header_h], fill=(30, 41, 59, 255))
+    d.line([(0, header_h), (cw, header_h)], fill=(51, 65, 85, 255), width=1)
     d.text(
-        (14, 10),
-        f"Ratsnest Congestion Heatmap  |  Crossings {report['routability']['ratsnest_crossings']}  |  HPWL {report['routability']['total_hpwl_mm']:.1f} mm",
+        (12, max(6, (header_h - font_size) // 2 - 1)),
+        f"{title}  |  Crossings {report['routability']['ratsnest_crossings']}  |  HPWL {report['routability']['total_hpwl_mm']:.1f} mm",
         fill=(241, 245, 249, 255),
-        font=_load_font(14),
+        font=_load_font(font_size),
     )
 
     if ctx["outline_poly"] is not None:
@@ -5939,10 +6167,131 @@ def _render_heatmap_png(
             ]
             if len(pts) >= 3:
                 d.line(pts + [pts[0]], fill=(248, 250, 252, 220), width=2)
+    return canvas
+
+
+def _render_heatmap_png(
+    ctx: dict[str, Any],
+    report: dict[str, Any],
+    out_path: Path,
+    *,
+    px_per_mm: float = 24.0,
+    ref_ctx: dict[str, Any] | None = None,
+    ref_report: dict[str, Any] | None = None,
+    title_left: str = "Human Reference",
+    title_right: str = "Candidate",
+) -> dict[str, Any]:
+    bounds_r = _scene_bounds(ctx)
+    rw = max(bounds_r[2] - bounds_r[0], 1e-3)
+    rh = max(bounds_r[3] - bounds_r[1], 1e-3)
+    side_by_side = ref_ctx is not None and ref_report is not None
+
+    if side_by_side and ref_ctx is not None and ref_report is not None:
+        bounds_l = _scene_bounds(ref_ctx)
+        lw = max(bounds_l[2] - bounds_l[0], 1e-3)
+        lh = max(bounds_l[3] - bounds_l[1], 1e-3)
+        max_w_mm = max(lw, rw)
+        max_h_mm = max(lh, rh)
+    else:
+        bounds_l = bounds_r
+        max_w_mm = rw
+        max_h_mm = rh
+
+    scale = max(2.0, float(px_per_mm))
+    max_dim = max(max_w_mm * scale, max_h_mm * scale)
+    if max_dim > 1600.0:
+        scale *= 1600.0 / max_dim
+    elif max_dim < 480.0:
+        scale *= 480.0 / max_dim
+
+    header_h = 38
+    margin = 16
+    min_cw = 560 if side_by_side else 480
+    cw = max(min_cw, int(round(max_w_mm * scale)) + 2 * margin)
+    ch = max(360, int(round(max_h_mm * scale)) + 2 * margin)
+    gw = max(64, min(220, cw // 4))
+    gh = max(48, min(180, ch // 4))
+
+    def _fit_bounds(bounds: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+        bx0, by0, bx1, by1 = bounds
+        bw = max(bx1 - bx0, 1e-3)
+        bh = max(by1 - by0, 1e-3)
+        target_aspect = cw / max(ch, 1)
+        cur_aspect = bw / bh
+        if cur_aspect < target_aspect:
+            pad_x = 0.5 * (bh * target_aspect - bw)
+            return (bx0 - pad_x, by0, bx1 + pad_x, by1)
+        pad_y = 0.5 * (bw / target_aspect - bh)
+        return (bx0, by0 - pad_y, bx1, by1 + pad_y)
+
+    if side_by_side and ref_ctx is not None and ref_report is not None:
+        fit_l = _fit_bounds(bounds_l)
+        fit_r = _fit_bounds(bounds_r)
+        panel_bw = max(fit_l[2] - fit_l[0], fit_r[2] - fit_r[0])
+        panel_bh = max(fit_l[3] - fit_l[1], fit_r[3] - fit_r[1])
+
+        def _expand_centered(b: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+            cx_b = 0.5 * (b[0] + b[2])
+            cy_b = 0.5 * (b[1] + b[3])
+            return (cx_b - 0.5 * panel_bw, cy_b - 0.5 * panel_bh, cx_b + 0.5 * panel_bw, cy_b + 0.5 * panel_bh)
+
+        fit_l = _expand_centered(fit_l)
+        fit_r = _expand_centered(fit_r)
+        grid_l, peak_l = _build_heatmap_grid(ref_ctx, fit_l, gw, gh)
+        grid_r, peak_r = _build_heatmap_grid(ctx, fit_r, gw, gh)
+        shared_peak = max(peak_l, peak_r)
+        left_panel = _render_heatmap_panel(
+            ref_ctx,
+            ref_report,
+            title=title_left,
+            bounds=fit_l,
+            cw=cw,
+            ch=ch,
+            grid=grid_l,
+            peak=shared_peak,
+            header_h=header_h,
+            font_size=12,
+        )
+        right_panel = _render_heatmap_panel(
+            ctx,
+            report,
+            title=title_right,
+            bounds=fit_r,
+            cw=cw,
+            ch=ch,
+            grid=grid_r,
+            peak=shared_peak,
+            header_h=header_h,
+            font_size=12,
+        )
+        sep = 4
+        canvas = Image.new("RGBA", (cw * 2 + sep, ch + header_h), (51, 65, 85, 255))
+        canvas.paste(left_panel, (0, 0))
+        canvas.paste(right_panel, (cw + sep, 0))
+    else:
+        fit_r = _fit_bounds(bounds_r)
+        grid_r, peak_r = _build_heatmap_grid(ctx, fit_r, gw, gh)
+        canvas = _render_heatmap_panel(
+            ctx,
+            report,
+            title="Ratsnest Congestion Heatmap",
+            bounds=fit_r,
+            cw=cw,
+            ch=ch,
+            grid=grid_r,
+            peak=peak_r,
+            header_h=header_h,
+            font_size=14,
+        )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, format="PNG")
-    return {"path": str(out_path), "width": canvas.width, "height": canvas.height}
+    return {
+        "path": str(out_path),
+        "width": canvas.width,
+        "height": canvas.height,
+        "side_by_side": side_by_side,
+    }
 
 
 def render_placement_comparison(
@@ -6068,6 +6417,15 @@ def render_placement_comparison(
         "report": report,
     }
     if heatmap_path is not None:
-        hm_info = _render_heatmap_png(ctx, report, Path(heatmap_path), px_per_mm=px_per_mm)
+        hm_info = _render_heatmap_png(
+            ctx,
+            report,
+            Path(heatmap_path),
+            px_per_mm=px_per_mm,
+            ref_ctx=ref_ctx,
+            ref_report=ref_report,
+            title_left=title_left,
+            title_right=title_right,
+        )
         result["heatmap"] = hm_info
     return result

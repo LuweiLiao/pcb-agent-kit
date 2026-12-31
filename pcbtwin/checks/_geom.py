@@ -14,26 +14,9 @@ from shapely.affinity import rotate
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.strtree import STRtree
 
-DEFAULT_LAYERS: tuple[str, ...] = ("TOP", "BOT")
+from pcbtwin.core.route_check import POWER_OR_GND_NET_RE
 
-POWER_OR_GND_NET_RE = re.compile(
-    r"^(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
-    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
-    r"(?:"
-    r"(?:[A-Z0-9]+[_-])*(?:GND|PGND|AGND|DGND|HGND|HVGND|SGND|CGND|EARTH|CHASSIS|"
-    r"VSS|AVSS|DVSS|PVSS)"
-    r"(?:\d+V\d*|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+)*"
-    r"|(?:PE|FG)"
-    r"|(?:[A-Z0-9]+[_-])*SHIELD(?:[_-][A-Z0-9]+)*"
-    r"|(?!.*[_-]ADC(?:$|[_-]))(?:"
-    r"(?:[A-Z0-9]+[_-])*(?:VCC|VDD|VDDA|VBAT|VIN|VOUT|VBUS|VM|VMOT|VPWR|VSYS|VCORE|VCAP|"
-    r"AVCC|AVDD|DVDD|PVDD|PVCC|DVCC|VREF|VDDIO|VCCA|VCCD|"
-    r"VANA|VDIG|VIO|VAUX|VDRV|VREG|VSUP|DCBUS|PWR|POWER)"
-    r"(?:\d+V\d*|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+)*"
-    r"|(?:[A-Z0-9]+[_-])*(?:[ADPM+-]?\d+(?:\.\d+)?V\d*|V\d+P\d+)(?:[_-][A-Z0-9]+)*"
-    r"))$",
-    re.IGNORECASE,
-)
+DEFAULT_LAYERS: tuple[str, ...] = ("TOP", "BOT")
 
 
 def is_power_or_gnd_net(net: str) -> bool:

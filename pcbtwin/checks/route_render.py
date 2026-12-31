@@ -134,6 +134,35 @@ def _extract_npth_polys(board: dict[str, Any]) -> list[Polygon]:
     return polys
 
 
+def _pad_drill_key(pad: dict[str, Any]) -> tuple[Any, ...] | None:
+    """Return an unambiguous geometric dedup key for a plated through-hole pad drill."""
+    if not pad.get("th"):
+        return None
+    hole = float(pad.get("hole", 0.0) or 0.0)
+    if hole <= 1e-6:
+        return None
+    c = pad.get("c")
+    if not isinstance(c, (list, tuple)) or len(c) < 2:
+        return None
+    cx, cy = float(c[0]), float(c[1])
+    if str(pad.get("hole_shape") or "").lower() == "slot":
+        sl = float(pad.get("slot_length", 0.0) or 0.0)
+        sw = float(pad.get("slot_width", 0.0) or 0.0)
+        if sl > sw > 1e-6:
+            srot = float(pad.get("slot_rot", pad.get("arot", 0.0)) or 0.0)
+            srot_mod = round(srot % 180.0, 4) % 180.0
+            return (
+                round(cx, 6),
+                round(cy, 6),
+                round(hole, 6),
+                "slot",
+                round(sl, 6),
+                round(sw, 6),
+                srot_mod,
+            )
+    return (round(cx, 6), round(cy, 6), round(hole, 6), "round")
+
+
 def _pad_drill_poly(pad: dict[str, Any]) -> Polygon | None:
     """Build drill hole Shapely polygon for a plated through-hole pad (round or slot)."""
     from shapely.geometry import LineString, Point
@@ -435,7 +464,7 @@ def _draw_board_panel(
 
     # 2. Copper regions/polygons, tracks/arcs, and layer-filtered pads
     th_drill_verts: list[np.ndarray] = []
-    seen_th_pad_ids: set[str] = set()
+    seen_th_drills: set[tuple[Any, ...]] = set()
     for li, lay in enumerate(draw_layers):
         l_up = lay.upper()
         col = color_map.get(lay, _INNER_COLORS[li % len(_INNER_COLORS)])
@@ -502,9 +531,9 @@ def _draw_board_panel(
                 else:
                     smd_verts.append(coords)
             if pad.get("th"):
-                pid = str(pad.get("id") or "")
-                if pid not in seen_th_pad_ids:
-                    seen_th_pad_ids.add(pid)
+                dkey = _pad_drill_key(pad)
+                if dkey is not None and dkey not in seen_th_drills:
+                    seen_th_drills.add(dkey)
                     dpoly = _pad_drill_poly(pad)
                     for dp in _iter_polygons(dpoly):
                         th_drill_verts.append(np.asarray(dp.exterior.coords, dtype=float))
