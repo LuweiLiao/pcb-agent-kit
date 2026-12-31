@@ -58,6 +58,7 @@ ZONE_PALETTE: dict[str, str] = {
     "ANALOG_SENS": "#2DD4BF",
     "RF": "#E879F9",
     "CLOCK": "#FACC15",
+    "HMI_DISPLAY": "#22D3EE",
     "DECAP": "#4ADE80",
     "MOUNTING": "#94A3B8",
     "PASSIVE": "#CBD5E1",
@@ -70,6 +71,7 @@ ZONE_ORDER: tuple[str, ...] = (
     "ANALOG_SENS",
     "RF",
     "CLOCK",
+    "HMI_DISPLAY",
     "DECAP",
     "MOUNTING",
     "PASSIVE",
@@ -98,8 +100,23 @@ _CONNECTOR_REF_RE = re.compile(
     r"^(?:J|CN|CON|CONN|USB|HDMI|RJ|SMA|BT|BTN|KEY|SW|TYPEC|FPC|FFC|SD|TF|SIM)(?:\d|_|$)|^P(?:\d|_|$)",
     re.IGNORECASE,
 )
+_RF_COAX_PKG_RE = re.compile(
+    r"(?:(?:BW)?SMA[-_]?(?:SMD|TH|KE|JW|RP|RA|PCB|EDGE|JACK|PLUG|CONN)"
+    r"|(?:CONN|RF|COAX)[-_A-Z0-9]*SMA"
+    r"|(?<![A-Za-z0-9])(?:MMCX|MCX|BNC|TNC|U\.?FL|IPEX|IPX)(?![A-Za-z0-9]))",
+    re.IGNORECASE,
+)
+_DIODE_PKG_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:SMA[FJ]?|SMB[FJ]?|SMC[FJ]?|DO-?214[A-Z0-9]*|SOD-?\d+[A-Z]*|MELF|MINIMELF)(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_BARE_SMA_RE = re.compile(r"(?<![A-Za-z0-9])SMA(?![A-Za-z])", re.IGNORECASE)
 _CONNECTOR_PKG_RE = re.compile(
-    r"(?:CONN|HDR|HEADER|USB|TYPE.?C|HDMI|RJ45|RJ11|SMA|BNC|FPC|FFC|TERMINAL|"
+    r"(?:CONN|HDR|HEADER|USB|TYPE.?C|HDMI|RJ45|RJ11|"
+    r"(?:BW)?SMA[-_]?(?:SMD|TH|KE|JW|RP|RA|PCB|EDGE|JACK|PLUG|CONN)|"
+    r"(?:CONN|RF|COAX)[-_A-Z0-9]*SMA|"
+    r"(?<![A-Za-z0-9])(?:MMCX|MCX|BNC|TNC|U\.?FL|IPEX|IPX)(?![A-Za-z0-9])|"
+    r"FPC|FFC|TERMINAL|"
     r"SOCKET|PLUG|JACK|XT30|XT60|JST|GH1\.25|SH1\.0|PH2\.0|XH2\.54|PIN.?HDR|"
     r"SWITCH|TACT|PUSH.?BTN|KEY_|BATTERY|BAT.?HOLD|SD.?CARD|SIM.?CARD|EDGE.?CONN)",
     re.IGNORECASE,
@@ -129,7 +146,7 @@ _CTRL_SUFFIX_RE = re.compile(
 )
 
 _POWER_SW_NET_RE = re.compile(
-    r"(?:^|[_-])(?:SW|LX|PHASE|PH|BST|BOOT|VSW|GATE|DRV|PWMH|PWML|HDRV|LDRV|BUCK|BOOST)(?:$|[-_\d])",
+    r"(?:^|[_-])(?:SW|LX|PHASE|PH|BST|BOOT|VSW|SWITCH|DRVH|DRVL|ISW|GATE|DRV|PWMH|PWML|HDRV|LDRV|BUCK|BOOST)(?:$|[-_\d])",
     re.IGNORECASE,
 )
 _POWER_RAIL_INPUT_NET_RE = re.compile(
@@ -137,7 +154,8 @@ _POWER_RAIL_INPUT_NET_RE = re.compile(
     re.IGNORECASE,
 )
 _POWER_IC_META_RE = re.compile(
-    r"(?:BUCK|BOOST|SMPS|PMIC|DCDC|DC.?DC|SWITCHER|TPS5\d|TPS6\d|LM25|LM26|MP15|MP23|"
+    r"(?:BUCK|BOOST|SMPS|PMIC|DCDC|DC.?DC|SWITCHER|TPS5\d|TPS6\d|TPS8\d{4}|LTM\d{4}|"
+    r"(?<![A-Za-z0-9])USIP[-_ ]?8(?![A-Za-z0-9])|LM25|LM26|MP15|MP23|"
     r"SY8\d|XL4\d|MT36|RT8\d|SCT2\d|IP23|IP53|BQ2\d|DRV8\d|MOSFET|IRF\d|AO34|SI23|"
     r"GATE.?DRV|HALF.?BRIDGE|H.?BRIDGE|RECTIF)",
     re.IGNORECASE,
@@ -153,7 +171,77 @@ _POWER_FET_META_RE = re.compile(
     re.IGNORECASE,
 )
 _LDO_META_RE = re.compile(
-    r"(?:\bLDO\b|AMS1117|LM1117|NCP1117|ME6211|ME6206|RT9013|AP2112|TPS7\d|MIC52|XC62|SPX3819)",
+    r"(?:\bLDO\b|AMS1117|LM1117|LD1117|NCP1117|TLV1117|AZ1117|REG1117|"
+    r"LP2992|LP2985|LP5907|TPS7A|TPS7\d|TLV7\d|"
+    r"ME6211|ME6206|RT9013|RT9193|AP2112|AP7361|XC62\d\d|"
+    r"SPX3819|MIC52\d\d|SGM20\d\d|MCP170[023]|HT7[35]\d\d|LM2937)",
+    re.IGNORECASE,
+)
+_INTERNAL_REG_NET_RE = re.compile(
+    r"(?:^|[_-])(?:V3|VCAP|VREG|VLDO|VINT|VCORE|VDDC|VDD_?CORE|VDD_?INT|"
+    r"VREF_?BP|BYP|BYPASS|NR|NFB|CBP|REGOUT|AVDD_?INT|V18_?INT)(?:$|[-_\d])",
+    re.IGNORECASE,
+)
+_BYPASS_EXCLUDE_NET_RE = re.compile(
+    r"(?:^|[_-])(?:KEY|BTN|SW|LED|DAC|ADC|AIN|PWM|GPIO|IO|PA\d|PB\d|PC\d|PD\d|PE\d|PF\d|SDA|SCL|TX|RX|MOSI|MISO|SCK|CS)(?:$|[-_\d])",
+    re.IGNORECASE,
+)
+_DISPLAY_META_RE = re.compile(
+    r"(?:SSD13\d\d|SH11\d\d|ST77\d\d|ILI9\d\d\d|GC9A\d\d|\bOLED\b|\bLCD\b|\bTFT\b|DISPLAY|EPAPER|E-?INK)",
+    re.IGNORECASE,
+)
+_DISPLAY_REF_RE = re.compile(r"^(?:OLED|LCD|TFT|DISP|DSP|SCREEN)(?:\d|_|$)", re.IGNORECASE)
+_ROTARY_META_RE = re.compile(
+    r"(?:(?:^|[^A-Za-z0-9])EC1[12][A-Za-z0-9_-]*|ENCODER|ROTARY|\bPOT(?:ENTIOMETER)?\b|RK09|WH148|TRIMMER.?PANEL)",
+    re.IGNORECASE,
+)
+_ROTARY_EXCLUDE_META_RE = re.compile(
+    r"(?:VARISTOR|\bMOV\b|TYPE.?C|\bUSB\b|MAGNETIC|AS56\d\d|TLE50\d\d|MT68\d\d)",
+    re.IGNORECASE,
+)
+_ROTARY_REF_RE = re.compile(r"^(?:ENC|POT)(?:\d|_|$)", re.IGNORECASE)
+_TACTILE_BTN_REF_RE = re.compile(r"^(?:BOOT|RESET|RST|BTN|KEY)(?:\d|_|$)", re.IGNORECASE)
+_TACTILE_BTN_META_RE = re.compile(r"(?:TACT|PUSH.?BTN|SW-SMD|TS-?10\d\d|KEY_|BOOT|RESET)", re.IGNORECASE)
+_RF_CONN_META_RE = re.compile(
+    r"(?:(?:BW)?SMA[-_]?(?:SMD|TH|KE|JW|RP|RA|PCB|EDGE|JACK|PLUG|CONN)|"
+    r"\bSMA\b|\bBNC\b|\bMMCX\b|\bMCX\b|\bSMB\b|\bTNC\b|COAX|U\.?FL|IPEX|IPX)",
+    re.IGNORECASE,
+)
+_RF_CONN_REF_RE = re.compile(r"^(?:SMA|BNC|MMCX|MCX|TNC|RF)(?:\d|_|$)", re.IGNORECASE)
+_SIDE_ENTRY_CONN_RE = re.compile(
+    r"(?:TYPE.?C|USB.?C|MICRO.?USB|MINI.?USB|JST|SH1\.0|GH1\.25|PH2\.0|XH2\.54|WR-?S|R/A|RIGHT.?ANGLE|HORIZONTAL|卧贴|卧式)",
+    re.IGNORECASE,
+)
+_VERTICAL_MICRO_COAX_RE = re.compile(r"(?:IPEX|IPX|U\.?FL|MHF\d?|K501|W\.FL)", re.IGNORECASE)
+_EDGE_TAB_PKG_RE = re.compile(
+    r"(?:CARD.?EDGE|PCI.?E|M\.?2|GOLD.?FINGER|FINGER|CASTELL|HALF.?HOLE|STAMP)",
+    re.IGNORECASE,
+)
+_EDGE_TAB_REF_RE = re.compile(r"^(?:CARD|GF|FINGER)(?:\d|_|$)", re.IGNORECASE)
+_SINGLE_PAD_EDGE_PKG_RE = re.compile(r"(?:PAD_RECTANGLE_SMD|GOLD|FINGER|EDGE|TAB)", re.IGNORECASE)
+_ISO_XFMR_RE = re.compile(
+    r"(?:XFMR|TRANSF(?:ORMER)?|\bLAN\b|MAGNETIC|HR911|H1102|HX1188|B\d{4}LS|B0505|B1205|F0505|URB\d|VRB\d|WRB\d)",
+    re.IGNORECASE,
+)
+_ISO_OPTO_RE = re.compile(
+    r"(?:EL101\d|PC817|TLP\d|ADUM\d|AMC13\d|ISO\d{3,4}|CA-IS\d|OPTO|EL357|LTV-?\d|MOC\d|HCPL|SI8\d{3}|NSI\d{4}|6N13\d|PS25\d)",
+    re.IGNORECASE,
+)
+_ISO_EXCLUDE_RE = re.compile(r"(?:DFN2510|TVS|ESD|DIODE|FILTER-SMD_4P)", re.IGNORECASE)
+_ISO_T_REF_RE = re.compile(r"^T\d+$", re.IGNORECASE)
+_ISO_T_NON_XFMR_RE = re.compile(r"(?:TVS|ESD|DIODE|MOS|TRAN|SOT)", re.IGNORECASE)
+_HV_BRIDGE_CAP_RE = re.compile(r"(?:[1-9]\d*\s*kV|Y[12](?:[-_ ]?CAP)?|SAFETY|X[12](?:[-_ ]?CAP)?)", re.IGNORECASE)
+_LARGE_BRIDGE_PKG_RE = re.compile(r"(?:1206|1210|1808|1812|2010|2512)", re.IGNORECASE)
+_RES_VALUE_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*([kKmM]|[rR]|Ω|ohm)?(?=\s|Ω|ohm|/|%|$)", re.IGNORECASE)
+_RESISTOR_REF_RE = re.compile(r"^R(?:\d|_|$)", re.IGNORECASE)
+_ANALOG_DOMAIN_GND_RE = re.compile(r"^(?:AGND|AVSS|GND_?A|A_?GND)$", re.IGNORECASE)
+_DIGITAL_DOMAIN_GND_RE = re.compile(r"^(?:GND|DGND|DVSS|GND_?D|D_?GND|VSS)$", re.IGNORECASE)
+_ANALOG_DOMAIN_PWR_RE = re.compile(
+    r"^(?:A\d+(?:\.\d+)?V\d*|AVDD|AVCC|VDDA|VCCA|VAA|\d+(?:\.\d+)?V\d*_?A|VREF(?:_?\w+)?)$",
+    re.IGNORECASE,
+)
+_DIGITAL_DOMAIN_PWR_RE = re.compile(
+    r"^(?:D?\d+(?:\.\d+)?V\d*|VDD|DVDD|VCC|DVCC|VDD_?D|D_?VDD|\d+(?:\.\d+)?V\d*_?D)$",
     re.IGNORECASE,
 )
 _REGULATOR_REF_RE = re.compile(r"^(?:LDO|REG|VR|VREG|PMIC)(?:\d|_|$)", re.IGNORECASE)
@@ -189,16 +277,44 @@ _POWER_DIODE_META_RE = re.compile(
 )
 _LED_REF_RE = re.compile(r"^LED(?:\d|_|$)", re.IGNORECASE)
 _INDUCTOR_REF_RE = re.compile(r"^L(?:\d|_|$)", re.IGNORECASE)
+_INDUCTOR_EXCLUDE_RE = re.compile(
+    r"^(?:FB|BLM|MMZ|NFM|CMC|FILTER)|"
+    r"(?:FERRITE|BEAD|\bFB\b|\bBLM\d|\bMMZ\d|\bNFM\d|\bCMC\b|COMMON.?MODE|EMI.?FILTER)",
+    re.IGNORECASE,
+)
 _MOSFET_REF_RE = re.compile(r"^Q(?:\d|_|$)", re.IGNORECASE)
 _DIODE_REF_RE = re.compile(r"^D(?:\d|_|$)", re.IGNORECASE)
 _CAP_REF_RE = re.compile(r"^(?:C|EC|CP|CT)(?:\d|_|$)", re.IGNORECASE)
 _IC_REF_RE = re.compile(r"^(?:U|IC)(?:\d|_|$)", re.IGNORECASE)
 _PASSIVE_REF_RE = re.compile(r"^(?:R|RN|C|EC|CP|CT|FB|LED|TP|FID|MK|J|CN|P)(?:\d|_|$)", re.IGNORECASE)
+_IC_PKG_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:LGA|QFN|BGA|SOIC|TSSOP|MSOP|DFN|LQFP|WLCSP)(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_RES_ARRAY_RE = re.compile(r"(?:RES[-_ ]?ARRAY|RN[-_ ]?\d|RESISTOR[-_ ]?NETWORK|R[-_ ]?NET)", re.IGNORECASE)
+_FUSE_PKG_META_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:F(?:0402|0603|0805|1206|1812|2512)|FUSE(?:[-_ ]?(?:SMD|TH))?|BSMD\d*|PPTC)(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_SHUNT_PKG_META_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:R(?:0402|0603|0805|1206|2010|2512)|RES[-_ ]?SMD|SHUNT)(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_CHIP_IND_PKG_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:IND[-_ ]?SMD|L(?:0402|0603|0805|1206))(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_COIN_BATTERY_PKG_META_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:BAT[-_ ]?SMD|CR1220|CR2032|MS621[A-Z0-9-]*)(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
 
 _ANALOG_META_RE = re.compile(
     r"(?:INA\d|OPA\d|ADS\d|AMC\d|AD\d{3,4}|LM358|LM324|MCP60|TLV\d{3}|OP.?AMP|"
     r"VREF|REF\d{2,4}|\bADC\b|\bDAC\b|HALL|IMU|GYRO|ACCEL|BMP\d|BME\d|SHT\d|"
-    r"TMP\d|MIC|MEMS.?MIC|AUDIO|CODEC|PCM\d|WM89|ES83|TAS5|CURRENT.?SENSE)",
+    r"TMP\d|MIC|MEMS.?MIC|AUDIO|CODEC|PCM\d|WM89|ES83|TAS5|CURRENT.?SENSE|"
+    r"IST83\d\d|QMC5883|HMC5883|MMC5983|MMC56\d\d|AK0991\d|RM3100|LIS3MDL|BMM150|BMM350|"
+    r"ICM-?\d{4,5}|BMI\d{3}|MPU-?\d{4}|LSM\d[A-Z0-9]{2,}|KX\d{3}|ADX[LR]\d)",
     re.IGNORECASE,
 )
 _ANALOG_NET_RE = re.compile(
@@ -330,15 +446,119 @@ def _is_intentional_nested(
     return False
 
 
+def _collect_switching_topology(
+    comps_raw: dict[str, dict[str, Any]],
+) -> tuple[set[str], set[str], dict[str, set[str]]]:
+    """Identify switching-node nets, regulator ICs, and inductor-side output rails.
+
+    Combines regulator metadata matching with pure 2-pin inductor topology inference
+    so anonymous switching nodes (e.g. unnamed netlist tokens) are captured without
+    hardcoding specific IC part numbers.
+    """
+    sw_nets: set[str] = set()
+    net_to_comps: dict[str, list[str]] = collections.defaultdict(list)
+    for sref, comp in comps_raw.items():
+        if not sref or str(sref).startswith("_") or is_component_dnp(comp):
+            continue
+        ref_s = str(sref)
+        pads = comp.get("pads") or []
+        nets = {str(p.get("net") or "").strip() for p in pads if str(p.get("net") or "").strip()}
+        for net in nets:
+            net_to_comps[net].append(ref_s)
+        if not _IC_REF_RE.match(ref_s):
+            continue
+        meta = _comp_meta_text(comp)
+        if _LDO_META_RE.search(meta) or _ANALOG_META_RE.search(meta):
+            continue
+        if not _POWER_IC_META_RE.search(meta):
+            continue
+        for net in nets:
+            if _NC_NET_RE.match(net) or is_gnd_plane_net(net) or is_power_or_gnd_net(net):
+                continue
+            if _CTRL_SUFFIX_RE.search(net):
+                continue
+            sw_nets.add(net)
+
+    topo_sw_ics: set[str] = set()
+    ic_ind_pwr_nets: dict[str, set[str]] = collections.defaultdict(set)
+    for sref in sorted(comps_raw.keys()):
+        comp = comps_raw[sref]
+        ref_s = str(sref or "").strip()
+        if not ref_s or ref_s.startswith("_") or is_component_dnp(comp):
+            continue
+        if not _INDUCTOR_REF_RE.match(ref_s) or _LED_REF_RE.match(ref_s):
+            continue
+        meta = _comp_meta_text(comp)
+        if _INDUCTOR_EXCLUDE_RE.search(ref_s) or _INDUCTOR_EXCLUDE_RE.search(meta):
+            continue
+        pads = comp.get("pads") or []
+        if len(pads) != 2:
+            continue
+        pad_nets = [str(p.get("net") or "").strip() for p in pads]
+        if not all(pad_nets) or len(set(pad_nets)) != 2:
+            continue
+        n0, n1 = pad_nets
+        if _NC_NET_RE.match(n0) or _NC_NET_RE.match(n1):
+            continue
+        if is_gnd_plane_net(n0) or is_gnd_plane_net(n1):
+            continue
+        p0 = is_power_or_gnd_net(n0)
+        p1 = is_power_or_gnd_net(n1)
+        # Exclude dual-power DC filter inductors (p0 & p1) and signal/RF inductors (not p0 & not p1)
+        if p0 == p1:
+            continue
+        pwr_net, sw_net = (n0, n1) if p0 else (n1, n0)
+        if _CTRL_SUFFIX_RE.search(sw_net):
+            continue
+        for oref in net_to_comps.get(sw_net, []):
+            if oref == ref_s or not (_IC_REF_RE.match(oref) or _REGULATOR_REF_RE.match(oref)):
+                continue
+            oc = comps_raw.get(oref)
+            if not isinstance(oc, dict):
+                continue
+            opkg = str(oc.get("pkg") or "")
+            if _CONNECTOR_REF_RE.match(oref) or _CONNECTOR_PKG_RE.search(opkg):
+                continue
+            ometa = _comp_meta_text(oc)
+            if _LDO_META_RE.search(ometa) or _ANALOG_META_RE.search(ometa):
+                continue
+            opads = oc.get("pads") or []
+            if not (3 <= len(opads) <= 28):
+                continue
+            onets = {str(p.get("net") or "").strip() for p in opads if str(p.get("net") or "").strip()}
+            has_gnd = any(is_gnd_plane_net(n) for n in onets)
+            has_other_pwr = any(
+                is_power_or_gnd_net(n) and not is_gnd_plane_net(n) and n != pwr_net
+                for n in onets
+            )
+            if has_gnd and has_other_pwr:
+                sw_nets.add(sw_net)
+                topo_sw_ics.add(oref)
+                ic_ind_pwr_nets[oref].add(pwr_net)
+    return sw_nets, topo_sw_ics, dict(ic_ind_pwr_nets)
+
+
+def _collect_switching_nets(comps_raw: dict[str, dict[str, Any]]) -> set[str]:
+    """Identify nets directly driven by switching regulator ICs (including anonymous nets)."""
+    sw_nets, _topo_ics, _ic_ind_pwr = _collect_switching_topology(comps_raw)
+    return sw_nets
+
+
+def _is_smd_diode_pkg(pkg: str, n_pads: int) -> bool:
+    """Return True for 2-pad SMD diode/TVS packages (SMA/SMAF/SMB/SMC/DO-214/SOD)."""
+    return n_pads <= 2 and not _RF_COAX_PKG_RE.search(pkg) and bool(_DIODE_PKG_RE.search(pkg))
+
+
 def classify_component_zone(
     ref: str,
     comp: dict[str, Any],
     net_roles: dict[str, str] | None = None,
+    switching_nets: set[str] | None = None,
 ) -> str:
     """Classify a component into one of the canonical functional placement zones.
 
     Zones: ``CONNECTOR``, ``MOUNTING``, ``CLOCK``, ``RF``, ``POWER_SW``,
-    ``ANALOG_SENS``, ``DECAP``, ``MCU_DIG``, ``PASSIVE``.
+    ``ANALOG_SENS``, ``HMI_DISPLAY``, ``DECAP``, ``MCU_DIG``, ``PASSIVE``.
     """
     sref = str(ref or "").strip()
     pads = comp.get("pads") or []
@@ -363,10 +583,64 @@ def classify_component_zone(
     if n_pads <= 1 and max_drill >= 2.0 and not _CONNECTOR_REF_RE.match(sref):
         return "MOUNTING"
 
-    # 2. CONNECTOR (including edge-mounted connectors, switches, battery holders, SMA)
-    if _CONNECTOR_REF_RE.match(sref) or _CONNECTOR_PKG_RE.search(pkg):
+    # 1b. HMI_DISPLAY (OLED/LCD/TFT display modules & FPC headers, kept out of MCU_DIG)
+    if (
+        n_pads >= 3
+        and not _CAP_REF_RE.match(sref)
+        and not re.match(r"^(?:R|RN|L|D|FB|LED)(?:\d|_|$)", sref, re.IGNORECASE)
+        and (_DISPLAY_META_RE.search(meta) or _DISPLAY_REF_RE.match(sref))
+        and not (_CONNECTOR_REF_RE.match(sref) and n_pads <= 6)
+    ):
+        return "HMI_DISPLAY"
+
+    # 2. CONNECTOR (including edge-mounted connectors, switches, battery holders, RF coax)
+    # Guard 2-pad SMD diode packages (SMA/SMAF/SMB/DO-214/SOD) against RF SMA collision,
+    # and treat U*-named coin/backup battery cells (without HOLD) as PASSIVE below.
+    is_smd_diode = _is_smd_diode_pkg(pkg, n_pads)
+    is_bare_sma_conn = (
+        not is_smd_diode
+        and bool(_BARE_SMA_RE.search(pkg))
+        and (
+            n_pads >= 3
+            or bool(_RF_CONN_REF_RE.match(sref))
+            or (bool(_CONNECTOR_REF_RE.match(sref)) and not _DIODE_REF_RE.match(sref))
+        )
+    )
+    is_coin_battery = (
+        n_pads <= 2
+        and (
+            bool(_COIN_BATTERY_PKG_META_RE.search(pkg))
+            or bool(_COIN_BATTERY_PKG_META_RE.search(meta))
+            or (
+                bool(_IC_REF_RE.match(sref))
+                and "BATTERY" in meta.upper()
+                and "HOLD" not in meta.upper()
+            )
+        )
+    )
+    if is_coin_battery and not _CONNECTOR_REF_RE.match(sref):
+        return "PASSIVE"
+    if not is_smd_diode and (_CONNECTOR_REF_RE.match(sref) or _CONNECTOR_PKG_RE.search(pkg) or is_bare_sma_conn):
         return "CONNECTOR"
     # Note: pure PCB antennas named ANT* are classified under RF below unless tagged connector above
+
+    # 2b. Package/metadata-first non-IC U* passives (fuses, Kelvin shunts, 2-pad chip inductors)
+    if _IC_REF_RE.match(sref):
+        if n_pads == 2 and (_FUSE_PKG_META_RE.search(pkg) or _FUSE_PKG_META_RE.search(meta)):
+            return "PASSIVE"
+        if (
+            n_pads in (2, 4)
+            and not _IC_PKG_RE.search(pkg)
+            and (_SHUNT_PKG_META_RE.search(pkg) or _SHUNT_PKG_META_RE.search(meta))
+        ):
+            return "PASSIVE"
+        if n_pads == 2 and _CHIP_IND_PKG_RE.search(pkg):
+            has_sw_ind = _has_role("power_sw") or any(
+                _POWER_SW_NET_RE.search(n) and not _CTRL_SUFFIX_RE.search(n) for n in net_set
+            )
+            if not has_sw_ind and switching_nets:
+                has_sw_ind = any(n in switching_nets for n in net_set)
+            return "POWER_SW" if has_sw_ind else "PASSIVE"
 
     # 3. CLOCK
     if _CLOCK_REF_RE.match(sref) or _CLOCK_META_RE.search(meta):
@@ -402,12 +676,19 @@ def classify_component_zone(
     has_sw_net = _has_role("power_sw") or any(
         _POWER_SW_NET_RE.search(n) and not _CTRL_SUFFIX_RE.search(n) for n in net_set
     )
+    if not has_sw_net and switching_nets:
+        has_sw_net = any(n in switching_nets for n in net_set)
     has_pwr_in_net = any(
         _POWER_RAIL_INPUT_NET_RE.search(n) and not _CTRL_SUFFIX_RE.search(n) for n in net_set
     )
+    # Only inductors on genuine switching nodes (or wired to a switching regulator's switch net)
+    # are noisy POWER_SW sources; ferrite beads and DC/analog filter inductors stay PASSIVE.
     if _INDUCTOR_REF_RE.match(sref) and not _LED_REF_RE.match(sref):
-        if has_sw_net or any(is_power_or_gnd_net(n) for n in net_set):
+        if _INDUCTOR_EXCLUDE_RE.search(sref) or _INDUCTOR_EXCLUDE_RE.search(meta):
+            return "PASSIVE"
+        if has_sw_net:
             return "POWER_SW"
+        return "PASSIVE"
     if _MOSFET_REF_RE.match(sref):
         # Tiny small-signal/CC-switch MOSFETs (SOT-23/SOT-363/SOT-563/SC-70) without
         # switching-node or power-input nets should NOT be misclassified as noisy SMPS switchers.
@@ -435,6 +716,14 @@ def classify_component_zone(
             return "POWER_SW"
 
     # 6. ANALOG_SENS
+    is_r_named_sensor_ic = (
+        bool(re.match(r"^R(?:\d|_|$)", sref, re.IGNORECASE))
+        and not bool(re.match(r"^RN(?:\d|_|$)", sref, re.IGNORECASE))
+        and n_pads >= 6
+        and bool(_IC_PKG_RE.search(pkg))
+        and not bool(_RES_ARRAY_RE.search(meta))
+        and bool(_ANALOG_META_RE.search(meta))
+    )
     if _IC_REF_RE.match(sref):
         if _ANALOG_META_RE.search(meta):
             return "ANALOG_SENS"
@@ -444,6 +733,8 @@ def classify_component_zone(
         if has_analog_net and n_pads < 32 and not _LDO_META_RE.search(meta):
             return "ANALOG_SENS"
     elif re.match(r"^(?:MIC|SEN|SNS|OPA|INA|ADS|AMC)(?:\d|_|$)", sref, re.IGNORECASE):
+        return "ANALOG_SENS"
+    elif is_r_named_sensor_ic:
         return "ANALOG_SENS"
     elif _ANALOG_META_RE.search(meta) and not _CAP_REF_RE.match(sref) and not re.match(r"^R\d", sref, re.IGNORECASE):
         return "ANALOG_SENS"
@@ -1046,7 +1337,10 @@ def _compute_routability(
         if min_gap is None:
             for i, a in enumerate(items):
                 try:
-                    raw_res = tree.query_nearest(a["poly"], all_matches=True)
+                    try:
+                        raw_res = tree.query_nearest(a["poly"], all_matches=True, exclusive=True)
+                    except TypeError:
+                        raw_res = tree.query_nearest(a["poly"], all_matches=True)
                     cand_idxs = [int(v) for v in raw_res.tolist() if int(v) != i]
                 except Exception:
                     cand_idxs = [k for k in range(len(items)) if k != i]
@@ -1096,7 +1390,7 @@ def _is_active_ic_or_regulator(info: dict[str, Any], comp_pads: list[dict[str, A
     # Small 2-pin discrete protection/ESD/Schottky diodes are allowed behind connectors if clear of TH slots
     if _DIODE_REF_RE.match(ref) and len(comp_pads) <= 2 and float(info["poly"].area) <= 4.0:
         return False
-    if zone in ("MCU_DIG", "POWER_SW", "ANALOG_SENS", "RF", "CLOCK", "CONNECTOR"):
+    if zone in ("MCU_DIG", "POWER_SW", "ANALOG_SENS", "RF", "CLOCK", "CONNECTOR", "HMI_DISPLAY"):
         return True
     if _IC_REF_RE.match(ref) or _REGULATOR_REF_RE.match(ref):
         return True
@@ -1853,6 +2147,1800 @@ def _compute_fastener_envelope(
     }
 
 
+def _is_tactile_switch(ref: str, comp: dict[str, Any]) -> bool:
+    sref = str(ref or "").strip()
+    meta = _comp_meta_text(comp)
+    if _ROTARY_META_RE.search(meta) or _ROTARY_REF_RE.match(sref):
+        return False
+    if _PASSIVE_REF_RE.match(sref) or _IC_REF_RE.match(sref) or _CAP_REF_RE.match(sref):
+        return False
+    if _TACTILE_BTN_REF_RE.match(sref):
+        return True
+    if _TACTILE_BTN_META_RE.search(meta) and len(comp.get("pads") or []) <= 6:
+        return True
+    return False
+
+
+def _is_rotary_encoder(ref: str, comp: dict[str, Any], body_area: float) -> bool:
+    sref = str(ref or "").strip()
+    meta = _comp_meta_text(comp)
+    if _IC_REF_RE.match(sref) or _CAP_REF_RE.match(sref) or re.match(r"^(?:R|RN|L|D|FB|LED)(?:\d|_|$)", sref, re.IGNORECASE):
+        return False
+    if _ROTARY_EXCLUDE_META_RE.search(meta):
+        return False
+    if not (_ROTARY_META_RE.search(meta) or _ROTARY_REF_RE.match(sref)):
+        return False
+    has_th = any(bool(p.get("th")) or float(p.get("hole", 0.0) or 0.0) > 1e-6 for p in (comp.get("pads") or []))
+    return has_th or body_area >= 40.0
+
+
+def _is_rf_coax_connector(ref: str, comp: dict[str, Any]) -> bool:
+    sref = str(ref or "").strip()
+    pkg = str(comp.get("pkg") or "")
+    meta = _comp_meta_text(comp)
+    n_pads = len(comp.get("pads") or [])
+    if _CAP_REF_RE.match(sref) or re.match(r"^(?:R|RN|L|D|FB|LED|C)(?:\d|_|$)", sref, re.IGNORECASE):
+        return False
+    if _is_smd_diode_pkg(pkg, n_pads):
+        return False
+    if _RF_COAX_PKG_RE.search(pkg):
+        return True
+    if _RF_CONN_META_RE.search(pkg) or _RF_CONN_REF_RE.match(sref):
+        if _IC_REF_RE.match(sref) and not _RF_CONN_META_RE.search(pkg):
+            return False
+        return True
+    if _RF_CONN_META_RE.search(meta) and not _IC_REF_RE.match(sref):
+        return True
+    return False
+
+
+def _compute_local_bypass_and_ic_decap(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    all_pads: list[dict[str, Any]],
+    ic_refs: set[str],
+    *,
+    bypass_max_mm: float = 3.0,
+    ic_pin_decap_max_mm: float = 10.0,
+    sw_input_decap_max_mm: float = 7.0,
+    sw_ic_ind_pwr_nets: dict[str, set[str]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Audit internal-regulator/VREF local bypass caps and per-IC power-pin decap coverage."""
+    # Index all active component pads by net
+    net_to_pads: dict[str, list[tuple[str, str, float, float]]] = collections.defaultdict(list)
+    decap_pads_by_rail: dict[str, list[tuple[str, float, float]]] = collections.defaultdict(list)
+    for info in comps_info.values():
+        ref = info["ref"]
+        cpads = pads_by_ref.get(ref, [])
+        for p in cpads:
+            net = str(p.get("net") or "").strip()
+            if not net or _NC_NET_RE.match(net):
+                continue
+            net_to_pads[net].append((ref, str(p.get("pin") or ""), float(p["c"][0]), float(p["c"][1])))
+        if info["zone"] == "DECAP":
+            for p in cpads:
+                net = str(p.get("net") or "").strip()
+                if net and is_power_or_gnd_net(net) and not is_gnd_plane_net(net):
+                    decap_pads_by_rail[net].append((ref, float(p["c"][0]), float(p["c"][1])))
+
+    # 1. Local internal-regulator (V3/VCAP/VREG/...) and private 2-pad IC NR/bypass caps
+    bypass_details: list[dict[str, Any]] = []
+    bypass_violations: list[dict[str, Any]] = []
+    bypass_within = 0
+    for ref in sorted(comps_info.keys()):
+        info = comps_info[ref]
+        if not _CAP_REF_RE.match(ref) or info["zone"] == "DECAP":
+            continue
+        cpads = pads_by_ref.get(ref, [])
+        if len(cpads) != 2:
+            continue
+        nets = [str(p.get("net") or "").strip() for p in cpads]
+        if not all(nets) or len(set(nets)) != 2:
+            continue
+        gnd_idx = [i for i, n in enumerate(nets) if is_gnd_plane_net(n)]
+        if len(gnd_idx) != 1:
+            continue
+        sig_idx = 1 - gnd_idx[0]
+        sig_net = nets[sig_idx]
+        if _NC_NET_RE.match(sig_net) or _CLOCK_NET_RE.search(sig_net) or is_power_or_gnd_net(sig_net):
+            continue
+        peers = [rec for rec in net_to_pads.get(sig_net, []) if rec[0] != ref]
+        if not peers:
+            continue
+        ic_peers = [rec for rec in peers if rec[0] in ic_refs]
+        if not ic_peers:
+            continue
+        all_on_net = len(peers) + 1
+        is_named_int_reg = bool(_INTERNAL_REG_NET_RE.search(sig_net)) and all_on_net <= 4
+        is_private_nr_cap = (
+            all_on_net == 2
+            and len(ic_peers) == 1
+            and not _CTRL_SUFFIX_RE.search(sig_net)
+            and not _BYPASS_EXCLUDE_NET_RE.search(sig_net)
+            and not _RF_NET_RE.search(sig_net)
+        )
+        if not (is_named_int_reg or is_private_nr_cap):
+            continue
+        cx, cy = float(cpads[sig_idx]["c"][0]), float(cpads[sig_idx]["c"][1])
+        best_d: float | None = None
+        best_ic = ""
+        best_pin = ""
+        for iref, ipin, ix, iy in ic_peers:
+            d = math.hypot(cx - ix, cy - iy)
+            if best_d is None or d < best_d:
+                best_d = d
+                best_ic = iref
+                best_pin = ipin
+        if best_d is None:
+            continue
+        ok = best_d <= float(bypass_max_mm) + 1e-6
+        if ok:
+            bypass_within += 1
+        rec = {
+            "ref": ref,
+            "net": sig_net,
+            "kind": "internal_reg" if is_named_int_reg else "vref_nr_bypass",
+            "nearest_ic": best_ic,
+            "nearest_pin": best_pin,
+            "dist_mm": _r4(best_d),
+            "limit_mm": _r4(bypass_max_mm),
+            "within_limit": ok,
+            "x": _r4(cx),
+            "y": _r4(cy),
+        }
+        bypass_details.append(rec)
+        if not ok:
+            bypass_violations.append(rec)
+    bypass_violations.sort(key=lambda r: (-r["dist_mm"], r["ref"]))
+
+    # 2. Per-IC power-pin coverage (only on rails that actually HAVE decap(s) in the BOM)
+    ic_pin_max: float | None = None
+    ic_pin_checked = 0
+    ic_pin_far_count = 0
+    ic_rail_worst: list[dict[str, Any]] = []
+    ic_rail_violations: list[dict[str, Any]] = []
+
+    ind_pwr_map = sw_ic_ind_pwr_nets or {}
+    for ref in sorted(ic_refs):
+        info = comps_info[ref]
+        zone = info["zone"]
+        cpads = pads_by_ref.get(ref, [])
+        if zone == "HMI_DISPLAY":
+            continue
+        if zone not in ("MCU_DIG", "ANALOG_SENS", "RF", "POWER_SW") and len(cpads) < 8:
+            continue
+        ind_rails = ind_pwr_map.get(ref) if zone == "POWER_SW" else None
+        worst_by_rail: dict[str, dict[str, Any]] = {}
+        for p in cpads:
+            rail = str(p.get("net") or "").strip()
+            if not rail or not is_power_or_gnd_net(rail) or is_gnd_plane_net(rail):
+                continue
+            caps = decap_pads_by_rail.get(rail)
+            if not caps:
+                continue
+            px, py = float(p["c"][0]), float(p["c"][1])
+            best_d = None
+            best_cap = ""
+            for cref, dx, dy in caps:
+                d = math.hypot(px - dx, py - dy)
+                if best_d is None or d < best_d:
+                    best_d = d
+                    best_cap = cref
+            if best_d is None:
+                continue
+            is_sw_input_rail = bool(ind_rails) and rail not in ind_rails
+            rail_limit = (
+                min(float(ic_pin_decap_max_mm), float(sw_input_decap_max_mm))
+                if is_sw_input_rail
+                else float(ic_pin_decap_max_mm)
+            )
+            ic_pin_checked += 1
+            if ic_pin_max is None or best_d > ic_pin_max:
+                ic_pin_max = best_d
+            is_far = best_d > rail_limit + 1e-6
+            if is_far:
+                ic_pin_far_count += 1
+            prev = worst_by_rail.get(rail)
+            if prev is None or best_d > prev["dist_mm"]:
+                worst_by_rail[rail] = {
+                    "ic_ref": ref,
+                    "zone": zone,
+                    "rail": rail,
+                    "pin": str(p.get("pin") or ""),
+                    "nearest_decap": best_cap,
+                    "dist_mm": _r4(best_d),
+                    "limit_mm": _r4(rail_limit),
+                    "far": is_far,
+                    "x": _r4(px),
+                    "y": _r4(py),
+                }
+        for rail in sorted(worst_by_rail.keys()):
+            row = worst_by_rail[rail]
+            ic_rail_worst.append(row)
+            if row["far"]:
+                ic_rail_violations.append(row)
+    ic_rail_violations.sort(key=lambda r: (-r["dist_mm"], r["ic_ref"], r["rail"]))
+
+    bypass_summary = {
+        "total": len(bypass_details),
+        "within_limit": bypass_within,
+        "far_count": len(bypass_violations),
+        "limit_mm": _r4(bypass_max_mm),
+        "details": bypass_details,
+        "violations": bypass_violations,
+    }
+    ic_decap_summary = {
+        "pins_checked": ic_pin_checked,
+        "max_mm": _r4(ic_pin_max) if ic_pin_max is not None else None,
+        "far_pin_count": ic_pin_far_count,
+        "far_rail_count": len(ic_rail_violations),
+        "limit_mm": _r4(ic_pin_decap_max_mm),
+        "details": ic_rail_worst,
+        "violations": ic_rail_violations,
+    }
+    return bypass_summary, ic_decap_summary
+
+
+def _compute_display_envelopes(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    outline_poly: Polygon | None,
+) -> dict[str, Any]:
+    """Check bare-glass FPC display fold envelopes along both ±normal directions."""
+    displays: list[dict[str, Any]] = []
+    occlusions: list[dict[str, Any]] = []
+
+    for ref in sorted(comps_info.keys()):
+        info = comps_info[ref]
+        meta = _comp_meta_text(info["comp"])
+        if info["zone"] != "HMI_DISPLAY" and not _DISPLAY_META_RE.search(meta):
+            continue
+        cpads = pads_by_ref.get(ref, [])
+        if len(cpads) < 10:
+            continue
+        body = info["poly"]
+        mrr = body.minimum_rotated_rectangle
+        coords = list(mrr.exterior.coords)[:-1] if isinstance(mrr, Polygon) else []
+        if len(coords) != 4:
+            continue
+        e0 = (coords[1][0] - coords[0][0], coords[1][1] - coords[0][1])
+        e1 = (coords[2][0] - coords[1][0], coords[2][1] - coords[1][1])
+        l0 = math.hypot(e0[0], e0[1])
+        l1 = math.hypot(e1[0], e1[1])
+        if l0 >= l1:
+            long_len, short_len = l0, l1
+            ux, uy = e0[0] / max(l0, 1e-9), e0[1] / max(l0, 1e-9)
+        else:
+            long_len, short_len = l1, l0
+            ux, uy = e1[0] / max(l1, 1e-9), e1[1] / max(l1, 1e-9)
+        if not (14.0 <= long_len <= 35.0 and short_len <= 5.5 and short_len > 0.1 and (long_len / short_len) >= 3.0):
+            continue
+        # Canonicalize axis direction for deterministic ±normal labeling
+        if ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0):
+            ux, uy = -ux, -uy
+        nx, ny = -uy, ux
+
+        exp_sz = info["comp"].get("display_size_mm")
+        if isinstance(exp_sz, (list, tuple)) and len(exp_sz) >= 2:
+            try:
+                glass_w = max(float(exp_sz[0]), long_len)
+                glass_h = max(float(exp_sz[1]), 5.0)
+            except (TypeError, ValueError):
+                glass_w, glass_h = max(27.3, long_len + 1.0), 19.26
+        else:
+            glass_w, glass_h = max(27.3, long_len + 1.0), 19.26
+
+        bcoords = list(body.exterior.coords) if isinstance(body, Polygon) else coords
+        us = [px * ux + py * uy for px, py in bcoords]
+        ns = [px * nx + py * ny for px, py in bcoords]
+        u_mid = 0.5 * (min(us) + max(us))
+        n_min, n_max = min(ns), max(ns)
+
+        def _rect_un(u0: float, u1: float, n0: float, n1: float) -> Polygon:
+            return Polygon([
+                (u0 * ux + n0 * nx, u0 * uy + n0 * ny),
+                (u1 * ux + n0 * nx, u1 * uy + n0 * ny),
+                (u1 * ux + n1 * nx, u1 * uy + n1 * ny),
+                (u0 * ux + n1 * nx, u0 * uy + n1 * ny),
+            ])
+
+        dir_results: list[dict[str, Any]] = []
+        for label, poly in (
+            ("pos_normal", _rect_un(u_mid - 0.5 * glass_w, u_mid + 0.5 * glass_w, n_max, n_max + glass_h)),
+            ("neg_normal", _rect_un(u_mid - 0.5 * glass_w, u_mid + 0.5 * glass_w, n_min - glass_h, n_min)),
+        ):
+            overhang_mm = 0.0
+            if outline_poly is not None:
+                outside = poly.difference(outline_poly)
+                if not outside.is_empty and float(outside.area) > 1e-3:
+                    out_pts = _iter_geom_coords(outside)
+                    if out_pts:
+                        overhang_mm = max(float(outline_poly.distance(Point(px, py))) for px, py in out_pts)
+            blockers: list[str] = []
+            for oref in sorted(comps_info.keys()):
+                if oref == ref:
+                    continue
+                other = comps_info[oref]
+                if other["side"] != info["side"] or other["zone"] == "MOUNTING":
+                    continue
+                opads = pads_by_ref.get(oref, [])
+                has_th = any(bool(p.get("th")) or float(p.get("hole", 0.0) or 0.0) > 1e-6 for p in opads)
+                height_raw = other["comp"].get("height_mm")
+                try:
+                    is_tall = height_raw is not None and float(height_raw) >= 3.0
+                except (TypeError, ValueError):
+                    is_tall = False
+                is_blocker = (
+                    _is_tactile_switch(oref, other["comp"])
+                    or _is_rotary_encoder(oref, other["comp"], float(other["poly"].area))
+                    or (other["zone"] == "CONNECTOR" and has_th)
+                    or is_tall
+                )
+                if not is_blocker:
+                    continue
+                if poly.intersects(other["poly"]):
+                    inter = poly.intersection(other["poly"])
+                    if not inter.is_empty and float(inter.area) > 0.05:
+                        blockers.append(oref)
+            valid = (overhang_mm <= 0.5) and (len(blockers) == 0)
+            dir_results.append(
+                {
+                    "direction": label,
+                    "overhang_mm": _r4(overhang_mm),
+                    "blockers": blockers,
+                    "valid": valid,
+                }
+            )
+
+        any_valid = any(d["valid"] for d in dir_results)
+        rec = {
+            "ref": ref,
+            "side": info["side"],
+            "fpc_size_mm": [_r4(long_len), _r4(short_len)],
+            "glass_envelope_mm": [_r4(glass_w), _r4(glass_h)],
+            "directions": dir_results,
+            "valid": any_valid,
+            "x": _r4(info["cx"]),
+            "y": _r4(info["cy"]),
+        }
+        displays.append(rec)
+        if not any_valid:
+            occlusions.append(rec)
+
+    return {
+        "display_count": len(displays),
+        "occlusion_count": len(occlusions),
+        "displays": displays,
+        "occlusions": occlusions,
+    }
+
+
+def _compute_rotary_encoders(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    *,
+    knob_collision_mm: float = 20.0,
+    knob_tight_mm: float = 24.0,
+    rc_max_mm: float = 12.0,
+) -> dict[str, Any]:
+    """Audit pairwise rotary encoder/potentiometer knob pitch and local RC clustering."""
+    encoders = [
+        comps_info[r]
+        for r in sorted(comps_info.keys())
+        if _is_rotary_encoder(r, comps_info[r]["comp"], float(comps_info[r]["poly"].area))
+    ]
+    pitch_collisions: list[dict[str, Any]] = []
+    pitch_tight: list[dict[str, Any]] = []
+    for i in range(len(encoders)):
+        a = encoders[i]
+        for j in range(i + 1, len(encoders)):
+            b = encoders[j]
+            if a["side"] != b["side"]:
+                continue
+            pitch = math.hypot(a["cx"] - b["cx"], a["cy"] - b["cy"])
+            rec = {
+                "ref_a": a["ref"],
+                "ref_b": b["ref"],
+                "side": a["side"],
+                "pitch_mm": _r4(pitch),
+                "x": _r4(0.5 * (a["cx"] + b["cx"])),
+                "y": _r4(0.5 * (a["cy"] + b["cy"])),
+            }
+            if pitch < float(knob_collision_mm) - 1e-6:
+                pitch_collisions.append(rec)
+            elif pitch < float(knob_tight_mm) - 1e-6:
+                pitch_tight.append(rec)
+
+    # Local RC pull-up/debounce passives wired directly to each encoder's signal net
+    rc_far: list[dict[str, Any]] = []
+    rc_checked = 0
+    net_to_passives: dict[str, list[tuple[str, float, float, str]]] = collections.defaultdict(list)
+    for ref in sorted(comps_info.keys()):
+        if not re.match(r"^(?:R|C)(?:\d|_|$)", ref, re.IGNORECASE):
+            continue
+        cpads = pads_by_ref.get(ref, [])
+        if len(cpads) != 2:
+            continue
+        nets = [str(p.get("net") or "").strip() for p in cpads]
+        if not all(nets) or len(set(nets)) != 2:
+            continue
+        pwr_gnd = [i for i, n in enumerate(nets) if is_power_or_gnd_net(n)]
+        if len(pwr_gnd) != 1:
+            continue
+        sig_idx = 1 - pwr_gnd[0]
+        sig_net = nets[sig_idx]
+        if _NC_NET_RE.match(sig_net):
+            continue
+        net_to_passives[sig_net].append((ref, float(cpads[sig_idx]["c"][0]), float(cpads[sig_idx]["c"][1]), comps_info[ref]["side"]))
+
+    for enc in encoders:
+        eref = enc["ref"]
+        epads = pads_by_ref.get(eref, [])
+        sig_pads_by_net: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+        for p in epads:
+            net = str(p.get("net") or "").strip()
+            if not net or _NC_NET_RE.match(net) or is_power_or_gnd_net(net):
+                continue
+            sig_pads_by_net[net].append((float(p["c"][0]), float(p["c"][1])))
+        for net in sorted(sig_pads_by_net.keys()):
+            epts = sig_pads_by_net[net]
+            for pref, px, py, pside in net_to_passives.get(net, []):
+                # Distance to encoder's matching signal pad (fall back to closest encoder pad)
+                dist = min(math.hypot(px - ex, py - ey) for ex, ey in epts)
+                rc_checked += 1
+                if dist > float(rc_max_mm) + 1e-6:
+                    rc_far.append(
+                        {
+                            "encoder_ref": eref,
+                            "passive_ref": pref,
+                            "net": net,
+                            "side": pside,
+                            "dist_mm": _r4(dist),
+                            "limit_mm": _r4(rc_max_mm),
+                            "x": _r4(px),
+                            "y": _r4(py),
+                        }
+                    )
+    rc_far.sort(key=lambda r: (-r["dist_mm"], r["encoder_ref"], r["passive_ref"]))
+    return {
+        "encoder_count": len(encoders),
+        "encoder_refs": [e["ref"] for e in encoders],
+        "pitch_collision_count": len(pitch_collisions),
+        "pitch_tight_count": len(pitch_tight),
+        "pitch_collisions": pitch_collisions,
+        "pitch_tight": pitch_tight,
+        "rc_checked": rc_checked,
+        "rc_far_count": len(rc_far),
+        "rc_far": rc_far,
+    }
+
+
+def _outward_normal_on_poly(outline_poly: Polygon, cx: float, cy: float) -> tuple[tuple[float, float], str]:
+    """Return outward unit normal and nearest cardinal edge label on ``outline_poly.exterior``."""
+    coords = list(outline_poly.exterior.coords)
+    best_n = (0.0, 0.0)
+    best_d = float("inf")
+    for i in range(len(coords) - 1):
+        x1, y1 = float(coords[i][0]), float(coords[i][1])
+        x2, y2 = float(coords[i + 1][0]), float(coords[i + 1][1])
+        dx, dy = x2 - x1, y2 - y1
+        seg_l = math.hypot(dx, dy)
+        if seg_l < 1e-9:
+            continue
+        t = max(0.0, min(1.0, ((cx - x1) * dx + (cy - y1) * dy) / (seg_l * seg_l)))
+        px, py = x1 + t * dx, y1 + t * dy
+        dist = math.hypot(cx - px, cy - py)
+        if dist < best_d:
+            best_d = dist
+            nx, ny = -dy / seg_l, dx / seg_l
+            mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+            eps = min(0.05, max(0.001, seg_l * 0.1))
+            if outline_poly.contains(Point(mx + nx * eps, my + ny * eps)):
+                nx, ny = -nx, -ny
+            best_n = (nx, ny)
+    if best_n == (0.0, 0.0):
+        bminx, bminy, bmaxx, bmaxy = outline_poly.bounds
+        gaps = {"W": abs(cx - bminx), "E": abs(bmaxx - cx), "S": abs(cy - bminy), "N": abs(bmaxy - cy)}
+        edge = min(gaps, key=lambda k: gaps[k])
+        return {"W": (-1.0, 0.0), "E": (1.0, 0.0), "S": (0.0, -1.0), "N": (0.0, 1.0)}[edge], edge
+    cardinal = {
+        "W": -best_n[0],
+        "E": best_n[0],
+        "S": -best_n[1],
+        "N": best_n[1],
+    }
+    return best_n, max(cardinal, key=lambda k: cardinal[k])
+
+
+def _infer_pad_asymmetry_vec(cpads: list[dict[str, Any]]) -> tuple[float, float] | None:
+    """Infer signed mating axis from larger shell/anchor pads vs smaller signal pads."""
+    if len(cpads) < 3:
+        return None
+    areas: list[float] = []
+    for p in cpads:
+        g = p.get("g")
+        if g is None or g.is_empty:
+            return None
+        areas.append(float(g.area))
+    amin = min(areas)
+    if amin <= 1e-6 or max(areas) < 1.5 * amin:
+        return None
+    big = [(float(p["c"][0]), float(p["c"][1])) for p, a in zip(cpads, areas) if a >= 1.5 * amin]
+    sml = [(float(p["c"][0]), float(p["c"][1])) for p, a in zip(cpads, areas) if a < 1.5 * amin]
+    if not big or not sml:
+        return None
+    bx = sum(x for x, _ in big) / len(big) - sum(x for x, _ in sml) / len(sml)
+    by = sum(y for _, y in big) / len(big) - sum(y for _, y in sml) / len(sml)
+    bl = math.hypot(bx, by)
+    if bl < 0.5:
+        return None
+    return (bx / bl, by / bl)
+
+
+def _pad_pca_axis(cpads: list[dict[str, Any]]) -> tuple[float, float, tuple[float, float] | None]:
+    """Return ``(eig_major, eig_minor, major_unit_vec)`` for distinct pad centers."""
+    pts: list[tuple[float, float]] = []
+    seen: set[tuple[int, int]] = set()
+    for p in cpads:
+        x, y = float(p["c"][0]), float(p["c"][1])
+        key = (int(round(x * 1000.0)), int(round(y * 1000.0)))
+        if key not in seen:
+            seen.add(key)
+            pts.append((x, y))
+    if len(pts) < 2:
+        return 0.0, 0.0, None
+    mx = sum(x for x, _ in pts) / len(pts)
+    my = sum(y for _, y in pts) / len(pts)
+    cxx = sum((x - mx) ** 2 for x, _ in pts) / len(pts)
+    cyy = sum((y - my) ** 2 for _, y in pts) / len(pts)
+    cxy = sum((x - mx) * (y - my) for x, y in pts) / len(pts)
+    tr = cxx + cyy
+    det = cxx * cyy - cxy * cxy
+    disc = max(0.0, tr * tr * 0.25 - det)
+    l1 = tr * 0.5 + math.sqrt(disc)
+    l2 = max(0.0, tr * 0.5 - math.sqrt(disc))
+    if abs(cxy) > 1e-9:
+        vx, vy = l1 - cyy, cxy
+    elif cxx >= cyy:
+        vx, vy = 1.0, 0.0
+    else:
+        vx, vy = 0.0, 1.0
+    vl = math.hypot(vx, vy)
+    return l1, l2, (vx / vl, vy / vl) if vl > 1e-9 else None
+
+
+def _resolve_connector_launch_vec(
+    conn: dict[str, Any],
+    cpads: list[dict[str, Any]],
+    body_db: dict[str, list[Any]] | None,
+    placements: dict[str, Any],
+    *,
+    allow_unsigned_row: bool = False,
+) -> tuple[tuple[float, float] | None, str, bool]:
+    """Return ``(unit_vec, source, is_signed)`` for a connector mating/launch axis."""
+    ref = conn["ref"]
+    comp = conn["comp"]
+    cx, cy = float(conn["cx"]), float(conn["cy"])
+    ov = placements.get(ref)
+
+    # 1. Explicit launch vector
+    lv = comp.get("launch_vec")
+    if isinstance(lv, (list, tuple)) and len(lv) >= 2:
+        try:
+            pts_w = transform_local_points(comp, [(0.0, 0.0), (float(lv[0]), float(lv[1]))], placement=ov)
+            vx, vy = pts_w[1][0] - pts_w[0][0], pts_w[1][1] - pts_w[0][1]
+            vl = math.hypot(vx, vy)
+            if vl > 1e-4:
+                return (vx / vl, vy / vl), "explicit_launch_vec", True
+        except (TypeError, ValueError):
+            pass
+
+    # 2. EasyEDA 3D Model Transform horizontal offset (fields 6,7 in mil)
+    params = comp.get("params")
+    if isinstance(params, dict):
+        tf = params.get("3D Model Transform") or params.get("3d_model_transform")
+        if isinstance(tf, str) and "," in tf:
+            toks = [t.strip() for t in tf.split(",")]
+            if len(toks) >= 8:
+                try:
+                    tx_mil = float(toks[6])
+                    ty_mil = float(toks[7])
+                    if math.hypot(tx_mil, ty_mil) >= 50.0:
+                        dx_mm = tx_mil * 0.0254
+                        dy_mm = ty_mil * 0.0254
+                        loc_pt = (-dx_mm, -dy_mm) if conn["side"] == "BOT" else (dx_mm, dy_mm)
+                        pts_w = transform_local_points(comp, [(0.0, 0.0), loc_pt], placement=ov)
+                        vx, vy = pts_w[1][0] - pts_w[0][0], pts_w[1][1] - pts_w[0][1]
+                        vl = math.hypot(vx, vy)
+                        if vl > 1e-4:
+                            return (vx / vl, vy / vl), "3d_model_transform", True
+                except (TypeError, ValueError):
+                    pass
+
+    # 3. body_db 3D footprint centroid offset relative to 2D body center
+    if body_db:
+        pkg = str(comp.get("pkg") or "")
+        if pkg and pkg in body_db:
+            p3s: list[Polygon] = []
+            for raw_entry in body_db.get(pkg) or []:
+                norm = _normalize_body_entry(raw_entry)
+                if norm is None:
+                    continue
+                pts = transform_body_to_board(comp, norm["pts"], placement=ov)
+                try:
+                    p3 = Polygon(pts)
+                    if not p3.is_valid:
+                        p3 = p3.buffer(0)
+                    if not p3.is_empty and float(p3.area) > 1e-6:
+                        p3s.append(p3)
+                except Exception:
+                    continue
+            if p3s:
+                c3 = unary_union(p3s).centroid
+                vx, vy = float(c3.x) - cx, float(c3.y) - cy
+                vl = math.hypot(vx, vy)
+                if vl >= 1.0:
+                    return (vx / vl, vy / vl), "body_3d_centroid", True
+
+    # 4. Geometry-based shell/anchor pad vs signal-pin asymmetry fallback
+    asym_vec = _infer_pad_asymmetry_vec(cpads)
+    if asym_vec is not None:
+        return asym_vec, "pad_asymmetry", True
+
+    # 5. Unsigned collinear pad-row normal fallback (catches 90-degree sideways mounting)
+    if allow_unsigned_row:
+        eig_major, eig_minor, major_u = _pad_pca_axis(cpads)
+        if major_u is not None and eig_major >= 1.5 and (eig_minor / eig_major) < 0.05:
+            return (-major_u[1], major_u[0]), "pad_row_axis_unsigned", False
+
+    return None, "unknown", False
+
+
+def _compute_rf_connectors(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    outline_poly: Polygon | None,
+    body_db: dict[str, list[Any]] | None,
+    placements: dict[str, Any],
+    *,
+    min_co_edge_pitch_mm: float = 10.0,
+    min_outward_dot: float = 0.7,
+    edge_check_dist_mm: float = 3.0,
+) -> dict[str, Any]:
+    """Audit edge-launch RF/coaxial connectors for co-edge wrench pitch, outward orientation, and unknown orientation."""
+    rf_conns = [
+        comps_info[r]
+        for r in sorted(comps_info.keys())
+        if _is_rf_coax_connector(r, comps_info[r]["comp"])
+    ]
+    pitch_tight: list[dict[str, Any]] = []
+    inward_violations: list[dict[str, Any]] = []
+    unknown_orientations: list[dict[str, Any]] = []
+    details: list[dict[str, Any]] = []
+
+    if not rf_conns or outline_poly is None:
+        return {
+            "connector_count": len(rf_conns),
+            "pitch_tight_count": 0,
+            "inward_count": 0,
+            "unknown_orientation_count": 0,
+            "min_outward_dot": _r4(min_outward_dot),
+            "details": [],
+            "pitch_tight": [],
+            "inward_violations": [],
+            "unknown_orientations": [],
+        }
+
+    by_edge: dict[tuple[str, str], list[dict[str, Any]]] = collections.defaultdict(list)
+    for conn in rf_conns:
+        ref = conn["ref"]
+        comp = conn["comp"]
+        cx, cy = float(conn["cx"]), float(conn["cy"])
+        (out_nx, out_ny), nearest_edge = _outward_normal_on_poly(outline_poly, cx, cy)
+        edge_dist = float(conn["poly"].distance(outline_poly.exterior))
+        if edge_dist <= 8.0:
+            by_edge[(conn["side"], nearest_edge)].append(conn)
+
+        params = comp.get("params") if isinstance(comp.get("params"), dict) else {}
+        meta_ext = f"{_comp_meta_text(comp)} {params.get('3D Model Title') or ''}"
+        is_vertical_micro = bool(_VERTICAL_MICRO_COAX_RE.search(meta_ext))
+        if is_vertical_micro and not comp.get("launch_vec"):
+            details.append(
+                {
+                    "ref": ref,
+                    "side": conn["side"],
+                    "nearest_edge": nearest_edge,
+                    "edge_dist_mm": _r4(edge_dist),
+                    "orientation_source": "vertical_micro_coax_exempt",
+                    "outward_dot": None,
+                    "inward": False,
+                    "orientation_unknown": False,
+                }
+            )
+            continue
+
+        bvec, ori_src, is_signed = _resolve_connector_launch_vec(
+            conn,
+            pads_by_ref.get(ref, []),
+            body_db,
+            placements,
+            allow_unsigned_row=True,
+        )
+
+        outward_dot: float | None = None
+        inward = False
+        unknown_ori = False
+        if bvec is not None:
+            raw_dot = bvec[0] * out_nx + bvec[1] * out_ny
+            if is_signed:
+                outward_dot = raw_dot
+                if outward_dot < float(min_outward_dot) - 1e-6:
+                    inward = True
+                    inward_violations.append(
+                        {
+                            "ref": ref,
+                            "side": conn["side"],
+                            "nearest_edge": nearest_edge,
+                            "orientation_source": ori_src,
+                            "outward_dot": _r4(outward_dot),
+                            "min_required_dot": _r4(min_outward_dot),
+                            "sideways_detected": False,
+                            "launch_vec": [_r4(bvec[0]), _r4(bvec[1])],
+                            "x": _r4(cx),
+                            "y": _r4(cy),
+                        }
+                    )
+            else:
+                unsigned_dot = abs(raw_dot)
+                if unsigned_dot < float(min_outward_dot) - 1e-6:
+                    outward_dot = unsigned_dot
+                    inward = True
+                    inward_violations.append(
+                        {
+                            "ref": ref,
+                            "side": conn["side"],
+                            "nearest_edge": nearest_edge,
+                            "orientation_source": ori_src,
+                            "outward_dot": _r4(unsigned_dot),
+                            "min_required_dot": _r4(min_outward_dot),
+                            "sideways_detected": True,
+                            "launch_vec": [_r4(bvec[0]), _r4(bvec[1])],
+                            "x": _r4(cx),
+                            "y": _r4(cy),
+                        }
+                    )
+                elif edge_dist <= float(edge_check_dist_mm) and not is_vertical_micro:
+                    unknown_ori = True
+                    unknown_orientations.append(
+                        {
+                            "ref": ref,
+                            "side": conn["side"],
+                            "nearest_edge": nearest_edge,
+                            "edge_dist_mm": _r4(edge_dist),
+                            "orientation_source": ori_src,
+                            "reason": "unsigned_axis_aligned_sign_ambiguous",
+                            "x": _r4(cx),
+                            "y": _r4(cy),
+                        }
+                    )
+        elif edge_dist <= float(edge_check_dist_mm) and not is_vertical_micro:
+            unknown_ori = True
+            unknown_orientations.append(
+                {
+                    "ref": ref,
+                    "side": conn["side"],
+                    "nearest_edge": nearest_edge,
+                    "edge_dist_mm": _r4(edge_dist),
+                    "orientation_source": ori_src,
+                    "reason": "no_launch_vector_metadata",
+                    "x": _r4(cx),
+                    "y": _r4(cy),
+                }
+            )
+
+        details.append(
+            {
+                "ref": ref,
+                "side": conn["side"],
+                "nearest_edge": nearest_edge,
+                "edge_dist_mm": _r4(edge_dist),
+                "orientation_source": ori_src,
+                "outward_dot": _r4(outward_dot) if outward_dot is not None else None,
+                "inward": inward,
+                "orientation_unknown": unknown_ori,
+            }
+        )
+
+    for (_side, edge), items in sorted(by_edge.items()):
+        if len(items) < 2:
+            continue
+        coord_idx = 1 if edge in ("W", "E") else 0
+        ordered = sorted(items, key=lambda it: (it["cy"] if coord_idx == 1 else it["cx"], it["ref"]))
+        for i in range(len(ordered) - 1):
+            a, b = ordered[i], ordered[i + 1]
+            pitch = math.hypot(a["cx"] - b["cx"], a["cy"] - b["cy"])
+            if pitch < float(min_co_edge_pitch_mm) - 1e-6:
+                pitch_tight.append(
+                    {
+                        "ref_a": min(a["ref"], b["ref"]),
+                        "ref_b": max(a["ref"], b["ref"]),
+                        "edge": edge,
+                        "side": a["side"],
+                        "pitch_mm": _r4(pitch),
+                        "min_required_mm": _r4(min_co_edge_pitch_mm),
+                        "x": _r4(0.5 * (a["cx"] + b["cx"])),
+                        "y": _r4(0.5 * (a["cy"] + b["cy"])),
+                    }
+                )
+
+    return {
+        "connector_count": len(rf_conns),
+        "pitch_tight_count": len(pitch_tight),
+        "inward_count": len(inward_violations),
+        "unknown_orientation_count": len(unknown_orientations),
+        "min_outward_dot": _r4(min_outward_dot),
+        "details": details,
+        "pitch_tight": pitch_tight,
+        "inward_violations": inward_violations,
+        "unknown_orientations": unknown_orientations,
+    }
+
+
+def _compute_edge_connectors_orientation(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    outline_poly: Polygon | None,
+    body_db: dict[str, list[Any]] | None,
+    placements: dict[str, Any],
+    *,
+    min_outward_dot: float = 0.7,
+    edge_check_dist_mm: float = 3.0,
+) -> dict[str, Any]:
+    """Audit non-RF side-entry board-edge connectors whose mating axis is inferable."""
+    checked: list[dict[str, Any]] = []
+    misoriented: list[dict[str, Any]] = []
+    if outline_poly is None:
+        return {
+            "checked_count": 0,
+            "misoriented_count": 0,
+            "min_outward_dot": _r4(min_outward_dot),
+            "details": [],
+            "misoriented": [],
+        }
+
+    for ref in sorted(comps_info.keys()):
+        conn = comps_info[ref]
+        if _is_rf_coax_connector(ref, conn["comp"]):
+            continue
+        pkg = str(conn["comp"].get("pkg") or "")
+        meta = _comp_meta_text(conn["comp"])
+        if not (_SIDE_ENTRY_CONN_RE.search(pkg) or _SIDE_ENTRY_CONN_RE.search(meta)):
+            continue
+        edge_dist = float(conn["poly"].distance(outline_poly.exterior))
+        if edge_dist > float(edge_check_dist_mm):
+            continue
+        bvec, ori_src, is_signed = _resolve_connector_launch_vec(
+            conn,
+            pads_by_ref.get(ref, []),
+            body_db,
+            placements,
+            allow_unsigned_row=False,
+        )
+        if bvec is None or not is_signed:
+            continue
+        cx, cy = float(conn["cx"]), float(conn["cy"])
+        (out_nx, out_ny), nearest_edge = _outward_normal_on_poly(outline_poly, cx, cy)
+        outward_dot = bvec[0] * out_nx + bvec[1] * out_ny
+        bad = outward_dot < float(min_outward_dot) - 1e-6
+        rec = {
+            "ref": ref,
+            "side": conn["side"],
+            "nearest_edge": nearest_edge,
+            "edge_dist_mm": _r4(edge_dist),
+            "orientation_source": ori_src,
+            "outward_dot": _r4(outward_dot),
+            "min_required_dot": _r4(min_outward_dot),
+            "misoriented": bad,
+            "x": _r4(cx),
+            "y": _r4(cy),
+        }
+        checked.append(rec)
+        if bad:
+            misoriented.append(rec)
+
+    return {
+        "checked_count": len(checked),
+        "misoriented_count": len(misoriented),
+        "min_outward_dot": _r4(min_outward_dot),
+        "details": checked,
+        "misoriented": misoriented,
+    }
+
+
+def _compute_pre_freeze_fab_clearance(
+    board_norm: dict[str, Any],
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    all_pads: list[dict[str, Any]],
+    outline_poly: Polygon | None,
+    *,
+    pad_edge_high_mm: float = 0.20,
+    pad_edge_med_mm: float = 0.25,
+    default_mask_exp_mm: float = 0.05,
+    mh_mask_high_mm: float = 0.10,
+    mh_mask_med_mm: float = 0.20,
+    mounting_drill_min_mm: float = 1.8,
+) -> dict[str, Any]:
+    """Phase 1 pre-freeze DFM checks: pad-to-outline clearance and mounting-hole solder-mask clearance."""
+    pad_edge_viols: list[dict[str, Any]] = []
+    if outline_poly is not None:
+        bnd = outline_poly.boundary
+        for ref in sorted(comps_info.keys()):
+            info = comps_info[ref]
+            if info["zone"] == "MOUNTING":
+                continue
+            comp = info["comp"]
+            pkg = str(comp.get("pkg") or "")
+            cpads = pads_by_ref.get(ref, [])
+            is_edge_tab_comp = bool(_EDGE_TAB_PKG_RE.search(pkg) or _EDGE_TAB_REF_RE.match(ref))
+            is_single_pad_tab = len(cpads) == 1 and bool(_SINGLE_PAD_EDGE_PKG_RE.search(pkg))
+            for p in cpads:
+                pg = p.get("g")
+                if pg is None or pg.is_empty:
+                    continue
+                straddles = bool(pg.intersects(bnd) or not outline_poly.contains(Point(p["c"])))
+                dist = 0.0 if straddles else float(pg.distance(bnd))
+                # Exempt intentional edge-straddling / castellated / card-edge / single-pad edge fingers
+                if dist <= 0.01:
+                    continue
+                if is_single_pad_tab and dist <= 0.05:
+                    continue
+                if is_edge_tab_comp and dist <= 0.15:
+                    continue
+                if dist < float(pad_edge_high_mm) - 1e-6:
+                    sev = "high"
+                elif dist < float(pad_edge_med_mm) - 1e-6:
+                    sev = "medium"
+                else:
+                    continue
+                pad_edge_viols.append(
+                    {
+                        "severity": sev,
+                        "pad_id": str(p.get("id") or f"{ref}.{p.get('pin', '')}"),
+                        "ref": ref,
+                        "pin": str(p.get("pin") or ""),
+                        "net": str(p.get("net") or ""),
+                        "side": info["side"],
+                        "dist_mm": _r4(dist),
+                        "required_mm": _r4(pad_edge_high_mm if sev == "high" else pad_edge_med_mm),
+                        "x": _r4(float(p["c"][0])),
+                        "y": _r4(float(p["c"][1])),
+                    }
+                )
+    pad_edge_viols.sort(key=lambda r: (0 if r["severity"] == "high" else 1, r["dist_mm"], r["pad_id"]))
+
+    # Index raw per-pad solder-mask expansion if provided
+    raw_mask_exp: dict[tuple[str, str, int], float] = {}
+    for rref, rcomp in _board_comps(board_norm).items():
+        if not isinstance(rcomp, dict):
+            continue
+        for pidx, rpad in enumerate(rcomp.get("pads") or []):
+            if isinstance(rpad, dict) and rpad.get("mask_exp") is not None:
+                try:
+                    raw_mask_exp[(str(rref), str(rpad.get("pin") or ""), pidx)] = float(rpad["mask_exp"])
+                except (TypeError, ValueError):
+                    pass
+
+    def _mask_exp(p: dict[str, Any]) -> float:
+        if "mask_exp" in p and p["mask_exp"] is not None:
+            try:
+                return float(p["mask_exp"])
+            except (TypeError, ValueError):
+                pass
+        rref = str(p.get("ref") or "")
+        rpin = str(p.get("pin") or "")
+        for (kr, kp, _ki), val in raw_mask_exp.items():
+            if kr == rref and kp == rpin:
+                return val
+        return float(default_mask_exp_mm)
+
+    mh_pads: list[dict[str, Any]] = []
+    for p in all_pads:
+        hole = float(p.get("hole", 0.0) or 0.0)
+        if bool(p.get("th")) and hole >= float(mounting_drill_min_mm) - 1e-6:
+            mh_pads.append(p)
+
+    mh_mask_viols: list[dict[str, Any]] = []
+    if mh_pads:
+        for ref in sorted(comps_info.keys()):
+            if ref.startswith("_"):
+                continue
+            info = comps_info[ref]
+            if info["zone"] == "MOUNTING":
+                continue
+            for p in pads_by_ref.get(ref, []):
+                pg = p.get("g")
+                if pg is None or pg.is_empty:
+                    continue
+                p_layers = {str(l) for l in (p.get("layers") or [])} & {"TOP", "BOT"}
+                if not p_layers:
+                    continue
+                p_net = str(p.get("net") or "").strip()
+                exp_p = _mask_exp(p)
+                for mp in mh_pads:
+                    if str(mp.get("ref") or "") == ref:
+                        continue
+                    m_layers = {str(l) for l in (mp.get("layers") or [])} & {"TOP", "BOT"}
+                    shared = p_layers & m_layers
+                    if not shared:
+                        continue
+                    m_net = str(mp.get("net") or "").strip()
+                    if p_net and m_net and p_net == m_net:
+                        continue
+                    cu_gap = float(pg.distance(mp["g"]))
+                    edge_gap = cu_gap - (exp_p + _mask_exp(mp))
+                    if edge_gap < float(mh_mask_high_mm) - 1e-6:
+                        sev = "high"
+                    elif edge_gap < float(mh_mask_med_mm) - 1e-6:
+                        sev = "medium"
+                    else:
+                        continue
+                    layer_lbl = sorted(shared)[0]
+                    mh_mask_viols.append(
+                        {
+                            "severity": sev,
+                            "pad_id": str(p.get("id") or f"{ref}.{p.get('pin', '')}"),
+                            "mounting_pad_id": str(mp.get("id") or f"{mp.get('ref', '')}.{mp.get('pin', '')}"),
+                            "ref": ref,
+                            "net": p_net,
+                            "mounting_net": m_net,
+                            "layer": layer_lbl,
+                            "copper_gap_mm": _r4(cu_gap),
+                            "mask_edge_gap_mm": _r4(edge_gap),
+                            "required_mm": _r4(mh_mask_high_mm if sev == "high" else mh_mask_med_mm),
+                            "x": _r4(0.5 * (float(p["c"][0]) + float(mp["c"][0]))),
+                            "y": _r4(0.5 * (float(p["c"][1]) + float(mp["c"][1]))),
+                        }
+                    )
+    mh_mask_viols.sort(key=lambda r: (0 if r["severity"] == "high" else 1, r["mask_edge_gap_mm"], r["pad_id"]))
+
+    pe_high = sum(1 for v in pad_edge_viols if v["severity"] == "high")
+    pe_med = len(pad_edge_viols) - pe_high
+    mh_high = sum(1 for v in mh_mask_viols if v["severity"] == "high")
+    mh_med = len(mh_mask_viols) - mh_high
+    high_total = pe_high + mh_high
+    med_total = pe_med + mh_med
+    return {
+        "passed": high_total == 0,
+        "high_count": high_total,
+        "medium_count": med_total,
+        "pad_edge_high_count": pe_high,
+        "pad_edge_medium_count": pe_med,
+        "pad_edge_violations": pad_edge_viols,
+        "mounting_mask_high_count": mh_high,
+        "mounting_mask_medium_count": mh_med,
+        "mounting_mask_violations": mh_mask_viols,
+        "thresholds": {
+            "pad_edge_high_mm": _r4(pad_edge_high_mm),
+            "pad_edge_med_mm": _r4(pad_edge_med_mm),
+            "mask_exp_default_mm": _r4(default_mask_exp_mm),
+            "mh_mask_high_mm": _r4(mh_mask_high_mm),
+            "mh_mask_med_mm": _r4(mh_mask_med_mm),
+            "mounting_drill_min_mm": _r4(mounting_drill_min_mm),
+        },
+    }
+
+
+def _compute_escape_congestion(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    mst_edges: list[dict[str, Any]],
+    outline_poly: Polygon | None,
+    *,
+    min_pads: int = 16,
+    max_pitch_mm: float = 0.80,
+    neighbor_margin_mm: float = 0.60,
+    probe_depth_mm: float = 1.50,
+) -> dict[str, Any]:
+    """Evaluate free escape corridor margins and local ratsnest crossing density around fine-pitch ICs."""
+    details: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = []
+    mst_lines = [LineString([e["a"], e["b"]]) for e in mst_edges]
+
+    for ref in sorted(comps_info.keys()):
+        info = comps_info[ref]
+        if info["zone"] in ("CONNECTOR", "HMI_DISPLAY", "MOUNTING"):
+            continue
+        cpads = pads_by_ref.get(ref, [])
+        if len(cpads) < int(min_pads):
+            continue
+        distinct_pts = sorted({(round(float(p["c"][0]), 3), round(float(p["c"][1]), 3)) for p in cpads})
+        if len(distinct_pts) < int(min_pads):
+            continue
+        min_pitch = float("inf")
+        for i in range(len(distinct_pts)):
+            xi, yi = distinct_pts[i]
+            for j in range(i + 1, len(distinct_pts)):
+                d = math.hypot(xi - distinct_pts[j][0], yi - distinct_pts[j][1])
+                if 0.05 < d < min_pitch:
+                    min_pitch = d
+        if not math.isfinite(min_pitch) or min_pitch > float(max_pitch_mm) + 1e-6:
+            continue
+
+        body = info["poly"]
+        bx0, by0, bx1, by1 = body.bounds
+        side = info["side"]
+        probes = {
+            "W": box(bx0 - probe_depth_mm, by0, bx0, by1),
+            "E": box(bx1, by0, bx1 + probe_depth_mm, by1),
+            "S": box(bx0, by0 - probe_depth_mm, bx1, by0),
+            "N": box(bx0, by1, bx1, by1 + probe_depth_mm),
+        }
+        side_min_gap: dict[str, float] = {k: float(probe_depth_mm) for k in ("N", "S", "E", "W")}
+        for oref, other in comps_info.items():
+            if oref == ref or other["side"] != side or other["zone"] == "MOUNTING":
+                continue
+            opoly = other["poly"]
+            for sname, pbox in probes.items():
+                if not opoly.intersects(pbox):
+                    continue
+                inter = opoly.intersection(pbox)
+                if inter.is_empty:
+                    continue
+                d_edge = float(body.distance(inter))
+                if d_edge < side_min_gap[sname]:
+                    side_min_gap[sname] = d_edge
+
+        if outline_poly is not None:
+            ext = outline_poly.exterior
+            for sname, pbox in probes.items():
+                if ext.intersects(pbox):
+                    edge_seg = ext.intersection(pbox)
+                    if not edge_seg.is_empty:
+                        d_b = float(body.distance(edge_seg))
+                        if d_b < side_min_gap[sname]:
+                            side_min_gap[sname] = d_b
+
+        crowded_labels = [s for s in ("N", "S", "E", "W") if side_min_gap[s] < float(neighbor_margin_mm) - 1e-6]
+        free_margin_min = min(side_min_gap.values())
+
+        halo = body.buffer(2.0)
+        local_idxs = [idx for idx, ls in enumerate(mst_lines) if ls.intersects(halo)]
+        local_nets = {mst_edges[idx]["net"] for idx in local_idxs}
+        local_crossings = 0
+        if len(local_idxs) >= 2:
+            sub_lines = [mst_lines[idx] for idx in local_idxs]
+            sub_nets = [mst_edges[idx]["net"] for idx in local_idxs]
+            sub_tree = STRtree(sub_lines)
+            for li in range(len(sub_lines)):
+                for ri_raw in sub_tree.query(sub_lines[li], predicate="crosses"):
+                    ri = int(ri_raw)
+                    if ri > li and sub_nets[li] != sub_nets[ri]:
+                        local_crossings += 1
+        cross_density = local_crossings / max(1, len(local_nets))
+        congested = (len(crowded_labels) >= 3) or (
+            len(crowded_labels) >= 2 and local_crossings >= 30 and cross_density >= 3.0
+        )
+
+        rec = {
+            "ref": ref,
+            "side": side,
+            "pad_count": len(cpads),
+            "min_pitch_mm": _r4(min_pitch),
+            "crowded_sides": len(crowded_labels),
+            "crowded_side_labels": crowded_labels,
+            "side_min_gap_mm": {k: _r4(v) for k, v in side_min_gap.items()},
+            "free_margin_min_mm": _r4(free_margin_min),
+            "local_ratsnest_crossings": local_crossings,
+            "local_nets_count": len(local_nets),
+            "local_crossing_density": _r4(cross_density),
+            "congested": congested,
+            "x": _r4(info["cx"]),
+            "y": _r4(info["cy"]),
+        }
+        details.append(rec)
+        if congested:
+            violations.append(rec)
+
+    violations.sort(key=lambda r: (-r["crowded_sides"], -r["local_ratsnest_crossings"], r["ref"]))
+    return {
+        "ics_checked": len(details),
+        "congested_count": len(violations),
+        "max_crowded_sides": max((d["crowded_sides"] for d in details), default=0),
+        "max_local_crossings": max((d["local_ratsnest_crossings"] for d in details), default=0),
+        "neighbor_margin_mm": _r4(neighbor_margin_mm),
+        "details": details,
+        "violations": violations,
+    }
+
+
+def _compute_fine_pitch_bot_choke(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    escape_congestion: dict[str, Any],
+    *,
+    min_pads: int = 24,
+    max_pitch_mm: float = 0.50,
+    halo_mm: float = 2.0,
+    min_halo_overlaps: int = 12,
+    min_body_overlaps: int = 10,
+    min_halo_coverage: float = 0.45,
+    min_local_crossings: int = 50,
+) -> dict[str, Any]:
+    """Detect fine-pitch multi-pin ICs choked on the opposite side by dense passive clusters."""
+    esc_by_ref = {str(d["ref"]): d for d in (escape_congestion.get("details") or [])}
+    details: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = []
+
+    for ref in sorted(comps_info.keys()):
+        info = comps_info[ref]
+        if info["zone"] in ("CONNECTOR", "HMI_DISPLAY", "MOUNTING"):
+            continue
+        cpads = pads_by_ref.get(ref, [])
+        if len(cpads) < int(min_pads):
+            continue
+        ed = esc_by_ref.get(ref)
+        if ed is None:
+            continue
+        min_pitch = float(ed["min_pitch_mm"])
+        if min_pitch > float(max_pitch_mm) + 1e-6:
+            continue
+
+        body = info["poly"]
+        halo = body.buffer(float(halo_mm))
+        halo_area = max(float(halo.area), 1e-6)
+        body_area = max(float(body.area), 1e-6)
+
+        opp_halo: list[dict[str, Any]] = []
+        opp_body: list[dict[str, Any]] = []
+        for oref in sorted(comps_info.keys()):
+            other = comps_info[oref]
+            if oref == ref or other["side"] == info["side"] or other["zone"] == "MOUNTING":
+                continue
+            if not other["poly"].intersects(halo):
+                continue
+            inter_h = other["poly"].intersection(halo)
+            if inter_h.is_empty or float(inter_h.area) <= 0.01:
+                continue
+            opp_halo.append(other)
+            if other["poly"].intersects(body):
+                inter_b = other["poly"].intersection(body)
+                if not inter_b.is_empty and float(inter_b.area) > 0.01:
+                    opp_body.append(other)
+
+        h_cnt = len(opp_halo)
+        b_cnt = len(opp_body)
+        h_cov = 0.0
+        b_cov = 0.0
+        if opp_halo:
+            try:
+                h_cov = float(unary_union([o["poly"].intersection(halo) for o in opp_halo]).area) / halo_area
+            except Exception:
+                h_cov = min(1.0, sum(float(o["poly"].intersection(halo).area) for o in opp_halo) / halo_area)
+        if opp_body:
+            try:
+                b_cov = float(unary_union([o["poly"].intersection(body) for o in opp_body]).area) / body_area
+            except Exception:
+                b_cov = min(1.0, sum(float(o["poly"].intersection(body).area) for o in opp_body) / body_area)
+
+        local_x = int(ed.get("local_ratsnest_crossings", 0))
+        choked = (
+            h_cnt >= int(min_halo_overlaps)
+            and b_cnt >= int(min_body_overlaps)
+            and h_cov >= float(min_halo_coverage) - 1e-6
+            and local_x >= int(min_local_crossings)
+        )
+        ed["ic_bot_overlap_count"] = h_cnt
+        ed["ic_body_bot_overlap_count"] = b_cnt
+        ed["ic_bot_halo_coverage_ratio"] = _r4(h_cov)
+
+        rec = {
+            "ref": ref,
+            "side": info["side"],
+            "pad_count": len(cpads),
+            "min_pitch_mm": _r4(min_pitch),
+            "ic_bot_overlap_count": h_cnt,
+            "ic_body_bot_overlap_count": b_cnt,
+            "halo_coverage_ratio": _r4(h_cov),
+            "body_coverage_ratio": _r4(b_cov),
+            "local_ratsnest_crossings": local_x,
+            "overlapping_refs": [o["ref"] for o in opp_halo],
+            "choked": choked,
+            "x": _r4(info["cx"]),
+            "y": _r4(info["cy"]),
+        }
+        details.append(rec)
+        if choked:
+            violations.append(rec)
+
+    violations.sort(key=lambda r: (-r["ic_bot_overlap_count"], -r["local_ratsnest_crossings"], r["ref"]))
+    return {
+        "passed": len(violations) == 0,
+        "ics_checked": len(details),
+        "choke_count": len(violations),
+        "details": details,
+        "violations": violations,
+        "thresholds": {
+            "min_pads": int(min_pads),
+            "max_pitch_mm": _r4(max_pitch_mm),
+            "halo_mm": _r4(halo_mm),
+            "min_halo_overlaps": int(min_halo_overlaps),
+            "min_body_overlaps": int(min_body_overlaps),
+            "min_halo_coverage": _r4(min_halo_coverage),
+            "min_local_crossings": int(min_local_crossings),
+        },
+    }
+
+
+def _compute_th_backside_clearance(
+    comps_info: dict[str, dict[str, Any]],
+    all_pads: list[dict[str, Any]],
+    *,
+    min_drill_mm: float = 0.60,
+    fillet_high_mm: float = 0.15,
+    fillet_med_mm: float = 0.25,
+) -> dict[str, Any]:
+    """Check opposite-side SMD copper pads against through-hole solder-fillet clearance envelopes."""
+    smd_by_side: dict[str, list[dict[str, Any]]] = {"TOP": [], "BOT": []}
+    for p in all_pads:
+        pref = str(p.get("ref") or "")
+        info = comps_info.get(pref)
+        if info is None or info["zone"] == "MOUNTING":
+            continue
+        if bool(p.get("th")) or float(p.get("hole", 0.0) or 0.0) > 1e-6:
+            continue
+        pg = p.get("g")
+        if pg is None or pg.is_empty:
+            continue
+        smd_by_side.setdefault(info["side"], []).append(p)
+
+    trees = {s: STRtree([p["g"] for p in ps]) for s, ps in smd_by_side.items() if ps}
+    th_checked = 0
+    violations: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str, str, str]] = set()
+
+    for p in all_pads:
+        hole = float(p.get("hole", 0.0) or 0.0)
+        if not bool(p.get("th")) or hole < float(min_drill_mm) - 1e-6:
+            continue
+        pref = str(p.get("ref") or "")
+        pinfo = comps_info.get(pref)
+        if pinfo is None or pinfo["zone"] == "MOUNTING":
+            continue
+        pg = p.get("g")
+        if pg is None or pg.is_empty:
+            continue
+        th_checked += 1
+        opp_side = "BOT" if pinfo["side"] == "TOP" else "TOP"
+        tree = trees.get(opp_side)
+        if tree is None:
+            continue
+        cand_list = smd_by_side[opp_side]
+        probe = pg.buffer(float(fillet_med_mm) + 0.02)
+        for idx_raw in tree.query(probe):
+            op = cand_list[int(idx_raw)]
+            oref = str(op.get("ref") or "")
+            if oref == pref:
+                continue
+            gap = float(pg.distance(op["g"]))
+            if gap >= float(fillet_med_mm) - 1e-6:
+                continue
+            sev = "high" if gap < float(fillet_high_mm) - 1e-6 else "medium"
+            ppin = str(p.get("pin") or "")
+            opin = str(op.get("pin") or "")
+            key = (pref, ppin, oref, opin)
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            violations.append(
+                {
+                    "severity": sev,
+                    "th_ref": pref,
+                    "th_pin": ppin,
+                    "th_drill_mm": _r4(hole),
+                    "th_side": pinfo["side"],
+                    "smd_ref": oref,
+                    "smd_pin": opin,
+                    "smd_side": opp_side,
+                    "gap_mm": _r4(gap),
+                    "required_mm": _r4(fillet_high_mm if sev == "high" else fillet_med_mm),
+                    "x": _r4(0.5 * (float(p["c"][0]) + float(op["c"][0]))),
+                    "y": _r4(0.5 * (float(p["c"][1]) + float(op["c"][1]))),
+                }
+            )
+
+    violations.sort(key=lambda r: (0 if r["severity"] == "high" else 1, r["gap_mm"], r["th_ref"], r["smd_ref"]))
+    high_cnt = sum(1 for v in violations if v["severity"] == "high")
+    med_cnt = len(violations) - high_cnt
+    return {
+        "passed": high_cnt == 0,
+        "th_pads_checked": th_checked,
+        "overlap_count": len(violations),
+        "high_count": high_cnt,
+        "medium_count": med_cnt,
+        "violations": violations,
+        "thresholds": {
+            "min_drill_mm": _r4(min_drill_mm),
+            "fillet_high_mm": _r4(fillet_high_mm),
+            "fillet_med_mm": _r4(fillet_med_mm),
+        },
+    }
+
+
+def _parse_passive_ohms(comp: dict[str, Any]) -> float | None:
+    """Parse resistance in ohms from passive value/comment fields only (never package/MPN)."""
+    txt = " ".join(str(comp.get(k) or "") for k in ("val", "comment")).strip()
+    if not txt:
+        return None
+    m = _RES_VALUE_RE.search(txt)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    unit = (m.group(2) or "").lower()
+    if unit == "k":
+        return val * 1e3
+    if unit == "m":
+        return val * 1e6
+    return val
+
+
+def _compute_galvanic_isolation_moat(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    all_pads: list[dict[str, Any]],
+    *,
+    moat_high_mm: float = 1.50,
+    moat_med_mm: float = 2.00,
+) -> dict[str, Any]:
+    """Graph-partitioned same-layer galvanic isolation moat clearance audit (zero hardcoded net names)."""
+    barriers: set[str] = set()
+    for ref in sorted(comps_info.keys()):
+        info = comps_info[ref]
+        if info["zone"] == "MOUNTING":
+            continue
+        comp = info["comp"]
+        pkg = str(comp.get("pkg") or "")
+        meta = _comp_meta_text(comp)
+        n_pads = len(pads_by_ref.get(ref, []))
+        if n_pads < 4 or _ISO_EXCLUDE_RE.search(pkg) or _ISO_EXCLUDE_RE.search(meta):
+            continue
+        # Connectors are excluded unless integrated-magnetics jack packages
+        if info["zone"] == "CONNECTOR" and not re.search(r"HR911", meta, re.IGNORECASE):
+            continue
+        if _ISO_XFMR_RE.search(meta) or _ISO_OPTO_RE.search(meta):
+            barriers.add(ref)
+        elif _ISO_T_REF_RE.match(ref) and not _ISO_T_NON_XFMR_RE.search(meta):
+            barriers.add(ref)
+
+    if not barriers:
+        return {
+            "passed": True,
+            "barriers_detected": [],
+            "bridges_excluded": [],
+            "partition_pairs_checked": 0,
+            "min_moat_clearance_mm": None,
+            "high_count": 0,
+            "medium_count": 0,
+            "violations": [],
+            "thresholds": {"moat_high_mm": _r4(moat_high_mm), "moat_med_mm": _r4(moat_med_mm)},
+        }
+
+    # Intentional high-voltage isolation bridges (Y/kV caps, large gnd-domain bleeder resistors)
+    bridges: set[str] = set()
+    for ref in sorted(comps_info.keys()):
+        if ref in barriers:
+            continue
+        cpads = pads_by_ref.get(ref, [])
+        if len(cpads) != 2:
+            continue
+        nets = sorted({str(p.get("net") or "").strip() for p in cpads if str(p.get("net") or "").strip()})
+        if len(nets) != 2:
+            continue
+        gnd_flags = [is_gnd_plane_net(n) for n in nets]
+        comp = comps_info[ref]["comp"]
+        pkg = str(comp.get("pkg") or "")
+        meta = _comp_meta_text(comp)
+        if _CAP_REF_RE.match(ref) or re.match(r"^C[XY](?:\d|_|$)", ref, re.IGNORECASE):
+            if _HV_BRIDGE_CAP_RE.search(meta) or (_LARGE_BRIDGE_PKG_RE.search(pkg) and any(gnd_flags)):
+                bridges.add(ref)
+        elif _RESISTOR_REF_RE.match(ref):
+            ohms = _parse_passive_ohms(comp)
+            if all(gnd_flags) and (_LARGE_BRIDGE_PKG_RE.search(pkg) or (ohms is not None and ohms >= 1000.0)):
+                bridges.add(ref)
+
+    # Union-Find over nets across non-barrier, non-bridge, non-connector components
+    parent: dict[str, str] = {}
+
+    def _find(x: str) -> str:
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x])
+            x = parent[x]
+        return x
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    for ref in sorted(comps_info.keys()):
+        info = comps_info[ref]
+        if ref in barriers or ref in bridges or info["zone"] in ("CONNECTOR", "MOUNTING"):
+            continue
+        nets = sorted({str(p.get("net") or "").strip() for p in pads_by_ref.get(ref, []) if str(p.get("net") or "").strip()})
+        for i, n in enumerate(nets):
+            parent.setdefault(n, n)
+            if i > 0:
+                _union(nets[0], n)
+
+    part_pad_count: dict[str, int] = collections.Counter()
+    for p in all_pads:
+        n = str(p.get("net") or "").strip()
+        if n:
+            parent.setdefault(n, n)
+            part_pad_count[_find(n)] += 1
+
+    # Compare each barrier's largest (primary/logic) partition against its isolated secondary partition(s).
+    # Secondary sub-branches on the same isolated side are intentionally NOT compared against each other.
+    active_barriers: list[str] = []
+    pair_to_barriers: dict[tuple[str, str], list[str]] = collections.defaultdict(list)
+    for bref in sorted(barriers):
+        b_nets = sorted({str(p.get("net") or "").strip() for p in pads_by_ref.get(bref, []) if str(p.get("net") or "").strip()})
+        b_parts = sorted({_find(n) for n in b_nets}, key=lambda pt: (-part_pad_count[pt], pt))
+        if len(b_parts) < 2:
+            continue
+        primary = b_parts[0]
+        added = False
+        for sec in b_parts[1:]:
+            if part_pad_count[primary] >= 2 and part_pad_count[sec] >= 2:
+                pkey = tuple(sorted((primary, sec)))
+                pair_to_barriers[pkey].append(bref)
+                added = True
+        if added:
+            active_barriers.append(bref)
+
+    if not pair_to_barriers:
+        return {
+            "passed": True,
+            "barriers_detected": [],
+            "bridges_excluded": sorted(bridges),
+            "partition_pairs_checked": 0,
+            "min_moat_clearance_mm": None,
+            "high_count": 0,
+            "medium_count": 0,
+            "violations": [],
+            "thresholds": {"moat_high_mm": _r4(moat_high_mm), "moat_med_mm": _r4(moat_med_mm)},
+        }
+
+    excluded_refs = barriers | bridges
+    by_layer: dict[str, dict[str, list[dict[str, Any]]]] = {"TOP": collections.defaultdict(list), "BOT": collections.defaultdict(list)}
+    for p in all_pads:
+        pref = str(p.get("ref") or "")
+        if pref in excluded_refs:
+            continue
+        if pref not in comps_info and not pref.startswith("_"):
+            continue
+        if pref in comps_info and comps_info[pref]["zone"] == "MOUNTING":
+            continue
+        pg = p.get("g")
+        if pg is None or pg.is_empty:
+            continue
+        net = str(p.get("net") or "").strip()
+        if not net:
+            continue
+        pt = _find(net)
+        for lay in (set(p.get("layers") or []) & {"TOP", "BOT"}):
+            by_layer[lay][pt].append(p)
+
+    # Deduplicate to worst violating pair per (ref_a, ref_b, layer)
+    worst_comp_pair: dict[tuple[str, str, str], dict[str, Any]] = {}
+    min_moat: float | None = None
+    probe_r = float(moat_med_mm) + 0.05
+
+    for (pa, pb), brefs in sorted(pair_to_barriers.items()):
+        for lay in ("TOP", "BOT"):
+            ps_a = by_layer[lay].get(pa) or []
+            ps_b = by_layer[lay].get(pb) or []
+            if not ps_a or not ps_b:
+                continue
+            tb = STRtree([p["g"] for p in ps_b])
+            found_close = False
+            for p1 in ps_a:
+                r1 = str(p1["ref"])
+                for idx_raw in tb.query(p1["g"].buffer(probe_r)):
+                    p2 = ps_b[int(idx_raw)]
+                    r2 = str(p2["ref"])
+                    if r1 == r2:
+                        continue
+                    d = float(p1["g"].distance(p2["g"]))
+                    if min_moat is None or d < min_moat:
+                        min_moat = d
+                    if d >= float(moat_med_mm) - 1e-6:
+                        continue
+                    found_close = True
+                    sev = "high" if d < float(moat_high_mm) - 1e-6 else "medium"
+                    ra, rb = (r1, r2) if r1 < r2 else (r2, r1)
+                    ckey = (ra, rb, lay)
+                    prev = worst_comp_pair.get(ckey)
+                    if prev is None or d < prev["gap_mm"]:
+                        worst_comp_pair[ckey] = {
+                            "severity": sev,
+                            "layer": lay,
+                            "ref_a": r1,
+                            "pin_a": str(p1.get("pin") or ""),
+                            "net_a": str(p1.get("net") or ""),
+                            "ref_b": r2,
+                            "pin_b": str(p2.get("pin") or ""),
+                            "net_b": str(p2.get("net") or ""),
+                            "gap_mm": _r4(d),
+                            "required_mm": _r4(moat_high_mm if sev == "high" else moat_med_mm),
+                            "barrier_refs": sorted(set(brefs)),
+                            "x": _r4(0.5 * (float(p1["c"][0]) + float(p2["c"][0]))),
+                            "y": _r4(0.5 * (float(p1["c"][1]) + float(p2["c"][1]))),
+                        }
+            # When no pads are within probe_r, still track exact cross-component minimum clearance
+            if not found_close:
+                for p1 in ps_a:
+                    r1 = str(p1["ref"])
+                    try:
+                        raw_res = tb.query_nearest(p1["g"], all_matches=True)
+                        cands = [int(v) for v in raw_res.tolist()]
+                    except Exception:
+                        cands = []
+                    cross_cands = [idx_c for idx_c in cands if str(ps_b[idx_c]["ref"]) != r1]
+                    if not cross_cands:
+                        # A same-component pad (e.g. integrated-LED connector pin) can mask the true nearest cross-component pad
+                        cross_cands = [idx_c for idx_c, p2 in enumerate(ps_b) if str(p2["ref"]) != r1]
+                    for idx_c in cross_cands:
+                        p2 = ps_b[idx_c]
+                        d = float(p1["g"].distance(p2["g"]))
+                        if min_moat is None or d < min_moat:
+                            min_moat = d
+
+    violations = sorted(
+        worst_comp_pair.values(),
+        key=lambda r: (0 if r["severity"] == "high" else 1, r["gap_mm"], r["ref_a"], r["ref_b"]),
+    )
+    high_cnt = sum(1 for v in violations if v["severity"] == "high")
+    med_cnt = len(violations) - high_cnt
+    return {
+        "passed": high_cnt == 0,
+        "barriers_detected": active_barriers,
+        "bridges_excluded": sorted(bridges),
+        "partition_pairs_checked": len(pair_to_barriers),
+        "min_moat_clearance_mm": _r4(min_moat) if min_moat is not None else None,
+        "high_count": high_cnt,
+        "medium_count": med_cnt,
+        "violations": violations,
+        "thresholds": {
+            "moat_high_mm": _r4(moat_high_mm),
+            "moat_med_mm": _r4(moat_med_mm),
+        },
+    }
+
+
+def _compute_domain_boundary(
+    comps_info: dict[str, dict[str, Any]],
+    pads_by_ref: dict[str, list[dict[str, Any]]],
+    *,
+    bridge_max_mm: float = 15.0,
+) -> dict[str, Any]:
+    """Audit split Analog/Digital domain hull overlap and star-bridge passive placement."""
+    all_nets: set[str] = set()
+    comp_nets: dict[str, set[str]] = {}
+    for ref, info in comps_info.items():
+        if info["zone"] == "MOUNTING":
+            continue
+        ns = {str(p.get("net") or "").strip() for p in pads_by_ref.get(ref, []) if str(p.get("net") or "").strip()}
+        comp_nets[ref] = ns
+        all_nets.update(ns)
+
+    agnd_nets = {n for n in all_nets if _ANALOG_DOMAIN_GND_RE.match(n)}
+    dgnd_nets = {n for n in all_nets if _DIGITAL_DOMAIN_GND_RE.match(n)}
+    apwr_nets = {n for n in all_nets if _ANALOG_DOMAIN_PWR_RE.match(n)}
+    dpwr_cands = {n for n in all_nets if _DIGITAL_DOMAIN_PWR_RE.match(n) and n not in apwr_nets}
+
+    # Only treat a rail as digital if it connects to at least one component referencing DGND (and no AGND)
+    dpwr_nets: set[str] = set()
+    if dgnd_nets:
+        for ref, ns in comp_nets.items():
+            if (ns & dgnd_nets) and not (ns & agnd_nets):
+                dpwr_nets.update(ns & dpwr_cands)
+    else:
+        dpwr_nets = dpwr_cands
+
+    has_split = bool((agnd_nets and dgnd_nets) or (apwr_nets and dpwr_nets))
+    if not has_split:
+        return {
+            "split_detected": False,
+            "pure_analog_count": 0,
+            "pure_digital_count": 0,
+            "hull_overlap_area_mm2": None,
+            "bridge_details": [],
+            "stranded_bridges": [],
+            "stranded_count": 0,
+        }
+
+    analog_domain_nets = agnd_nets | apwr_nets
+    digital_domain_nets = dgnd_nets | dpwr_nets
+
+    pure_analog: list[dict[str, Any]] = []
+    pure_digital: list[dict[str, Any]] = []
+    bridge_passives: list[dict[str, Any]] = []
+
+    for ref in sorted(comp_nets.keys()):
+        ns = comp_nets[ref]
+        has_a = bool(ns & analog_domain_nets)
+        has_d = bool(ns & digital_domain_nets)
+        info = comps_info[ref]
+        if has_a and not has_d:
+            pure_analog.append(info)
+        elif has_d and not has_a:
+            pure_digital.append(info)
+        elif has_a and has_d:
+            cpads = pads_by_ref.get(ref, [])
+            is_bridge_passive = (
+                len(cpads) == 2
+                and bool(re.match(r"^(?:R|L|FB|NT|JP)(?:\d|_|$)", ref, re.IGNORECASE))
+                and ((bool(ns & agnd_nets) and bool(ns & dgnd_nets)) or (bool(ns & apwr_nets) and bool(ns & dpwr_nets)))
+            )
+            if is_bridge_passive:
+                bridge_passives.append(info)
+
+    if len(pure_analog) < 3 or len(pure_digital) < 3:
+        return {
+            "split_detected": False,
+            "pure_analog_count": len(pure_analog),
+            "pure_digital_count": len(pure_digital),
+            "hull_overlap_area_mm2": None,
+            "bridge_details": [],
+            "stranded_bridges": [],
+            "stranded_count": 0,
+        }
+
+    analog_hull = unary_union([c["poly"] for c in pure_analog]).convex_hull
+    digital_hull = unary_union([c["poly"] for c in pure_digital]).convex_hull
+    inter = analog_hull.intersection(digital_hull)
+    overlap_area = float(inter.area) if not inter.is_empty else 0.0
+
+    bridge_details: list[dict[str, Any]] = []
+    stranded: list[dict[str, Any]] = []
+    for br in bridge_passives:
+        ref = br["ref"]
+        d_a = float(br["poly"].distance(analog_hull))
+        d_d = float(br["poly"].distance(digital_hull))
+        bridged = sorted(comp_nets[ref] & (analog_domain_nets | digital_domain_nets))
+        is_stranded = d_a > float(bridge_max_mm) + 1e-6
+        rec = {
+            "ref": ref,
+            "nets": bridged,
+            "dist_to_analog_hull_mm": _r4(d_a),
+            "dist_to_digital_hull_mm": _r4(d_d),
+            "limit_mm": _r4(bridge_max_mm),
+            "stranded": is_stranded,
+            "x": _r4(br["cx"]),
+            "y": _r4(br["cy"]),
+        }
+        bridge_details.append(rec)
+        if is_stranded:
+            stranded.append(rec)
+    stranded.sort(key=lambda r: (-r["dist_to_analog_hull_mm"], r["ref"]))
+
+    return {
+        "split_detected": True,
+        "pure_analog_count": len(pure_analog),
+        "pure_digital_count": len(pure_digital),
+        "analog_hull_area_mm2": _r4(float(analog_hull.area)),
+        "digital_hull_area_mm2": _r4(float(digital_hull.area)),
+        "hull_overlap_area_mm2": _r4(overlap_area),
+        "bridge_details": bridge_details,
+        "stranded_bridges": stranded,
+        "stranded_count": len(stranded),
+    }
+
+
 def _compute_engineering(
     comps_info: dict[str, dict[str, Any]],
     pads_by_ref: dict[str, list[dict[str, Any]]],
@@ -1864,6 +3952,7 @@ def _compute_engineering(
     decap_max_mm: float,
     xtal_max_mm: float,
     rf_noise_min_mm: float,
+    sw_ic_ind_pwr_nets: dict[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate connector ergonomics, decap/clock proximity, domain isolation, power flow, backside shadow, TP stubs, and board balance."""
     # IC pad lookup by net (for decap and crystal pairing)
@@ -1985,11 +4074,15 @@ def _compute_engineering(
             )
     decap_violations.sort(key=lambda r: (-r["dist_mm"], r["ref"]))
 
-    # 3. Crystal / clock proximity to paired IC, board edge, and POWER_SW
+    # 3. Crystal / clock proximity, pair X-crossover, and load-cap proximity
     power_sw_comps = [info for info in comps_info.values() if info["zone"] == "POWER_SW"]
     clock_details: list[dict[str, Any]] = []
     clock_within = 0
     clock_paired_total = 0
+    clock_crossings = 0
+    load_cap_details: list[dict[str, Any]] = []
+    load_cap_violations: list[dict[str, Any]] = []
+    xtal_load_cap_max_mm = 3.0
     for info in comps_info.values():
         if info["zone"] != "CLOCK":
             continue
@@ -2015,6 +4108,72 @@ def _compute_engineering(
                 if best_dist is None or d < best_dist:
                     best_dist = d
                     best_ic = ic_ref
+
+        # Pairwise segment X-crossover check between crystal signal pads and paired IC pads
+        pair_crossing = False
+        crossing_nets: list[str] = []
+        if best_ic:
+            ic_segs: list[tuple[str, LineString]] = []
+            seen_seg_nets: set[str] = set()
+            for sp in sig_pads:
+                net = str(sp["net"]).strip()
+                if net in seen_seg_nets:
+                    continue
+                cands = [(ix, iy) for iref, (ix, iy) in ic_pads_by_net.get(net, []) if iref == best_ic]
+                if not cands:
+                    continue
+                seen_seg_nets.add(net)
+                sx, sy = float(sp["c"][0]), float(sp["c"][1])
+                tx, ty = min(cands, key=lambda pt: math.hypot(sx - pt[0], sy - pt[1]))
+                if math.hypot(tx - sx, ty - sy) > 1e-4:
+                    ic_segs.append((net, LineString([(sx, sy), (tx, ty)])))
+            for i_s in range(len(ic_segs)):
+                for j_s in range(i_s + 1, len(ic_segs)):
+                    if ic_segs[i_s][1].crosses(ic_segs[j_s][1]):
+                        pair_crossing = True
+                        crossing_nets = sorted((ic_segs[i_s][0], ic_segs[j_s][0]))
+                        break
+                if pair_crossing:
+                    break
+        if pair_crossing:
+            clock_crossings += 1
+
+        # Crystal load capacitors (2-pin C* bridging a crystal signal net and GND)
+        xtal_sig_coords: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+        for sp in sig_pads:
+            xtal_sig_coords[str(sp["net"]).strip()].append((float(sp["c"][0]), float(sp["c"][1])))
+        if xtal_sig_coords:
+            for cref in sorted(comps_info.keys()):
+                if not _CAP_REF_RE.match(cref):
+                    continue
+                cap_pads = pads_by_ref.get(cref, [])
+                if len(cap_pads) != 2:
+                    continue
+                cnets = [str(p.get("net") or "").strip() for p in cap_pads]
+                gnd_idx = [i for i, n in enumerate(cnets) if is_gnd_plane_net(n)]
+                if len(gnd_idx) != 1:
+                    continue
+                sidx = 1 - gnd_idx[0]
+                snet = cnets[sidx]
+                if snet not in xtal_sig_coords:
+                    continue
+                cx_p, cy_p = float(cap_pads[sidx]["c"][0]), float(cap_pads[sidx]["c"][1])
+                ld_dist = min(math.hypot(cx_p - xx, cy_p - xy) for xx, xy in xtal_sig_coords[snet])
+                lc_ok = ld_dist <= xtal_load_cap_max_mm + 1e-6
+                lc_rec = {
+                    "xtal_ref": info["ref"],
+                    "cap_ref": cref,
+                    "net": snet,
+                    "dist_mm": _r4(ld_dist),
+                    "limit_mm": _r4(xtal_load_cap_max_mm),
+                    "within_limit": lc_ok,
+                    "x": _r4(cx_p),
+                    "y": _r4(cy_p),
+                }
+                load_cap_details.append(lc_rec)
+                if not lc_ok:
+                    load_cap_violations.append(lc_rec)
+
         edge_d = float(info["poly"].distance(outline_poly.exterior)) if outline_poly is not None else None
         pwr_d = min((float(info["poly"].distance(sw["poly"])) for sw in power_sw_comps), default=None)
         within_limit = True
@@ -2030,12 +4189,15 @@ def _compute_engineering(
                 "dist_to_ic_mm": _r4(best_dist) if best_dist is not None else None,
                 "limit_mm": _r4(xtal_max_mm),
                 "shared_nets": sorted(shared_nets),
+                "pair_crossing": pair_crossing,
+                "crossing_nets": crossing_nets,
                 "edge_dist_mm": _r4(edge_d) if edge_d is not None else None,
                 "power_sw_dist_mm": _r4(pwr_d) if pwr_d is not None else None,
                 "within_limit": within_limit,
             }
         )
-    clock_details.sort(key=lambda r: (r["within_limit"], -(r["dist_to_ic_mm"] or 0.0), r["ref"]))
+    clock_details.sort(key=lambda r: (r["within_limit"], not r["pair_crossing"], -(r["dist_to_ic_mm"] or 0.0), r["ref"]))
+    load_cap_violations.sort(key=lambda r: (-r["dist_mm"], r["xtal_ref"], r["cap_ref"]))
 
     # 4. RF / Analog vs switching-power isolation
     sens_comps = [info for info in comps_info.values() if info["zone"] in ("RF", "ANALOG_SENS")]
@@ -2116,6 +4278,33 @@ def _compute_engineering(
     # 8. Board spatial balance & unnecessary double-sided stacking
     board_balance = _compute_board_balance(comps_info, pads_by_ref, outline_poly, edge_aligned_conn_refs)
 
+    # 9. Internal-regulator/VREF local bypass caps and per-IC power-pin coverage
+    local_bypass_caps, ic_power_pin_decap = _compute_local_bypass_and_ic_decap(
+        comps_info,
+        pads_by_ref,
+        all_pads,
+        ic_refs,
+        bypass_max_mm=decap_max_mm,
+        sw_ic_ind_pwr_nets=sw_ic_ind_pwr_nets,
+    )
+
+    # 10. Bare-glass FPC display fold envelopes
+    display_envelopes = _compute_display_envelopes(comps_info, pads_by_ref, outline_poly)
+
+    # 11. Rotary encoder / potentiometer knob pitch and local RC clustering
+    rotary_encoders = _compute_rotary_encoders(comps_info, pads_by_ref)
+
+    # 12. Edge-launch RF / coaxial connector wrench pitch and outward orientation
+    rf_connectors = _compute_rf_connectors(comps_info, pads_by_ref, outline_poly, body_db, placements)
+
+    # 12b. Non-RF side-entry board-edge connector outward orientation (when inferable)
+    edge_connectors_orientation = _compute_edge_connectors_orientation(
+        comps_info, pads_by_ref, outline_poly, body_db, placements
+    )
+
+    # 13. Analog / Digital domain boundary & star-bridge passive audit
+    domain_boundary = _compute_domain_boundary(comps_info, pads_by_ref)
+
     return {
         "edge_connectors_total": len(connectors),
         "edge_aligned_count": edge_aligned,
@@ -2128,11 +4317,19 @@ def _compute_engineering(
         "decap_max_mm": _r4(max(decap_dists)) if decap_dists else None,
         "decap_avg_mm": _r4(sum(decap_dists) / len(decap_dists)) if decap_dists else None,
         "decap_violations": decap_violations,
+        "local_bypass_caps": local_bypass_caps,
+        "ic_power_pin_decap_max_mm": ic_power_pin_decap["max_mm"],
+        "ic_power_pin_far_count": ic_power_pin_decap["far_pin_count"],
+        "ic_power_pin_decap": ic_power_pin_decap,
         "clock_total": clock_paired_total,
         "clock_comp_count": len(clock_details),
         "clock_within_limit": clock_within,
+        "clock_crossings": clock_crossings,
         "clock_limit_mm": _r4(xtal_max_mm),
         "clock_details": clock_details,
+        "load_cap_far_count": len(load_cap_violations),
+        "load_cap_details": load_cap_details,
+        "load_cap_violations": load_cap_violations,
         "rf_analog_to_power_min_mm": _r4(rf_analog_min) if rf_analog_min is not None else None,
         "rf_noise_min_mm": _r4(rf_noise_min_mm),
         "isolation_ok": len(isolation_violations) == 0,
@@ -2142,6 +4339,11 @@ def _compute_engineering(
         "connector_backside_shadow": connector_backside_shadow,
         "fixed_tp_stubs": fixed_tp_stubs,
         "board_balance": board_balance,
+        "display_envelopes": display_envelopes,
+        "rotary_encoders": rotary_encoders,
+        "rf_connectors": rf_connectors,
+        "edge_connectors_orientation": edge_connectors_orientation,
+        "domain_boundary": domain_boundary,
     }
 
 
@@ -2173,6 +4375,7 @@ def _audit_placement_core(
     skipped_dnp_refs: list[str] = []
     comps_info: dict[str, dict[str, Any]] = {}
     zones: dict[str, str] = {}
+    switching_nets, _topo_sw_ics, sw_ic_ind_pwr_nets = _collect_switching_topology(comps_raw)
 
     for ref, comp in comps_raw.items():
         sref = str(ref)
@@ -2184,7 +4387,7 @@ def _audit_placement_core(
         ov = pl.get(sref)
         cpads = pads_by_ref.get(sref, [])
         body_poly, (cx, cy), side = _compute_comp_body_poly(comp, ov, cpads)
-        zone = classify_component_zone(sref, comp)
+        zone = classify_component_zone(sref, comp, switching_nets=switching_nets)
         zones[sref] = zone
         comps_info[sref] = {
             "ref": sref,
@@ -2641,6 +4844,7 @@ def _audit_placement_core(
         decap_max_mm,
         xtal_max_mm,
         rf_noise_min_mm,
+        sw_ic_ind_pwr_nets=sw_ic_ind_pwr_nets,
     )
     for dv in engineering["decap_violations"]:
         info = comps_info.get(dv["ref"])
@@ -2750,6 +4954,269 @@ def _audit_placement_core(
             "TOP",
         )
 
+    # New local-bypass, per-IC power-pin decap, XTAL crossing/load-cap, display, rotary, RF, domain findings
+    for lbv in engineering["local_bypass_caps"]["violations"]:
+        info = comps_info.get(lbv["ref"])
+        _add_finding(
+            "warning",
+            "LOCAL_BYPASS_CAP_FAR",
+            f"Local bypass/VREG cap far from IC: {lbv['ref']} ({lbv['net']})",
+            f"{lbv['dist_mm']:.2f} mm from {lbv['nearest_ic']}.{lbv['nearest_pin']} (> {lbv['limit_mm']:.2f} mm)",
+            lbv["x"],
+            lbv["y"],
+            info["side"] if info else "TOP",
+            ref=lbv["ref"],
+            net=lbv["net"],
+        )
+    for icv in engineering["ic_power_pin_decap"]["violations"]:
+        info = comps_info.get(icv["ic_ref"])
+        _add_finding(
+            "warning",
+            "IC_POWER_PIN_DECAP_FAR",
+            f"IC power pin far from decoupling cap: {icv['ic_ref']}.{icv['pin']} ({icv['rail']})",
+            f"Nearest same-net decap {icv['nearest_decap']} is {icv['dist_mm']:.2f} mm away (> {icv['limit_mm']:.2f} mm)",
+            icv["x"],
+            icv["y"],
+            info["side"] if info else "TOP",
+            ref=icv["ic_ref"],
+            net=icv["rail"],
+        )
+    for cd in engineering["clock_details"]:
+        if cd.get("pair_crossing"):
+            info = comps_info.get(cd["ref"])
+            _add_finding(
+                "high",
+                "XTAL_PAIR_CROSSING",
+                f"Crystal pair X-crossover: {cd['ref']} <-> {cd['nearest_ic']}",
+                f"Clock pair segments ({', '.join(cd['crossing_nets'])}) cross between {cd['ref']} and {cd['nearest_ic']}",
+                info["cx"] if info else 0.0,
+                info["cy"] if info else 0.0,
+                info["side"] if info else "TOP",
+                ref=cd["ref"],
+                net=",".join(cd["crossing_nets"]),
+            )
+    for lcv in engineering["load_cap_violations"]:
+        info = comps_info.get(lcv["cap_ref"])
+        _add_finding(
+            "warning",
+            "XTAL_LOAD_CAP_FAR",
+            f"Crystal load cap far from {lcv['xtal_ref']}: {lcv['cap_ref']} ({lcv['net']})",
+            f"{lcv['dist_mm']:.2f} mm from {lcv['xtal_ref']} pad (> {lcv['limit_mm']:.2f} mm)",
+            lcv["x"],
+            lcv["y"],
+            info["side"] if info else "TOP",
+            ref=lcv["cap_ref"],
+            net=lcv["net"],
+        )
+    for doc in engineering["display_envelopes"]["occlusions"]:
+        d_desc = "; ".join(
+            f"{d['direction']}: overhang {d['overhang_mm']:.2f} mm, blockers={d['blockers']}"
+            for d in doc["directions"]
+        )
+        _add_finding(
+            "high",
+            "DISPLAY_ENVELOPE_OCCLUSION",
+            f"Display fold envelope occluded or overhangs: {doc['ref']}",
+            f"Neither fold direction fits cleanly inside board without blocking switches/TH/tall parts ({d_desc})",
+            doc["x"],
+            doc["y"],
+            doc["side"],
+            ref=doc["ref"],
+        )
+    rot_enc = engineering["rotary_encoders"]
+    for rc_col in rot_enc["pitch_collisions"]:
+        _add_finding(
+            "high",
+            "ROTARY_KNOB_COLLISION",
+            f"Rotary knob collision: {rc_col['ref_a']} & {rc_col['ref_b']}",
+            f"Center-to-center pitch {rc_col['pitch_mm']:.2f} mm < 20.00 mm (knob interference)",
+            rc_col["x"],
+            rc_col["y"],
+            rc_col["side"],
+            ref=f"{rc_col['ref_a']},{rc_col['ref_b']}",
+        )
+    for rc_t in rot_enc["pitch_tight"]:
+        _add_finding(
+            "medium",
+            "ROTARY_KNOB_PITCH_TIGHT",
+            f"Tight rotary knob pitch: {rc_t['ref_a']} & {rc_t['ref_b']}",
+            f"Center-to-center pitch {rc_t['pitch_mm']:.2f} mm in [20.00, 24.00) mm",
+            rc_t["x"],
+            rc_t["y"],
+            rc_t["side"],
+            ref=f"{rc_t['ref_a']},{rc_t['ref_b']}",
+        )
+    for rc_f in rot_enc["rc_far"]:
+        _add_finding(
+            "warning",
+            "ENCODER_RC_FAR",
+            f"Encoder RC passive stranded: {rc_f['passive_ref']} -> {rc_f['encoder_ref']} ({rc_f['net']})",
+            f"{rc_f['dist_mm']:.2f} mm from {rc_f['encoder_ref']} signal pad (> {rc_f['limit_mm']:.2f} mm)",
+            rc_f["x"],
+            rc_f["y"],
+            rc_f["side"],
+            ref=f"{rc_f['passive_ref']},{rc_f['encoder_ref']}",
+            net=rc_f["net"],
+        )
+    rf_con = engineering["rf_connectors"]
+    for rp in rf_con["pitch_tight"]:
+        _add_finding(
+            "warning",
+            "RF_CONNECTOR_PITCH_TIGHT",
+            f"Tight co-edge RF connector pitch: {rp['ref_a']} & {rp['ref_b']}",
+            f"Adjacent {rp['edge']}-edge pitch {rp['pitch_mm']:.2f} mm < {rp['min_required_mm']:.2f} mm",
+            rp["x"],
+            rp["y"],
+            rp["side"],
+            ref=f"{rp['ref_a']},{rp['ref_b']}",
+        )
+    for ri in rf_con["inward_violations"]:
+        mode_lbl = "sideways" if ri.get("sideways_detected") else "inward/misoriented"
+        _add_finding(
+            "high",
+            "RF_CONNECTOR_INWARD",
+            f"RF connector {mode_lbl}: {ri['ref']}",
+            f"Launch axis ({ri['orientation_source']}) misaligned against {ri['nearest_edge']} edge (dot={ri['outward_dot']:.2f} < {ri['min_required_dot']:.2f})",
+            ri["x"],
+            ri["y"],
+            ri["side"],
+            ref=ri["ref"],
+        )
+    for ru in rf_con.get("unknown_orientations", []):
+        _add_finding(
+            "info",
+            "CONNECTOR_ORIENTATION_UNKNOWN",
+            f"Board-edge RF connector orientation unknown: {ru['ref']}",
+            f"No signed mating vector metadata ({ru['orientation_source']}, {ru['reason']}) near {ru['nearest_edge']} edge ({ru['edge_dist_mm']:.2f} mm)",
+            ru["x"],
+            ru["y"],
+            ru["side"],
+            ref=ru["ref"],
+        )
+    edge_ori = engineering["edge_connectors_orientation"]
+    for em in edge_ori.get("misoriented", []):
+        _add_finding(
+            "high",
+            "CONNECTOR_MISORIENTED",
+            f"Side-entry connector misoriented: {em['ref']}",
+            f"Mating axis ({em['orientation_source']}) misaligned against {em['nearest_edge']} edge (dot={em['outward_dot']:.2f} < {em['min_required_dot']:.2f})",
+            em["x"],
+            em["y"],
+            em["side"],
+            ref=em["ref"],
+        )
+
+    # Pre-freeze Phase 1 fab clearance gate (pad-to-edge & mounting-hole mask overlap)
+    pre_freeze_fab = _compute_pre_freeze_fab_clearance(
+        board_norm, comps_info, pads_by_ref, all_pads, outline_poly
+    )
+    engineering["pre_freeze_fab"] = pre_freeze_fab
+    for pev in pre_freeze_fab["pad_edge_violations"]:
+        _add_finding(
+            pev["severity"],
+            "PAD_EDGE_CLEARANCE_TIGHT",
+            f"Tight pad-to-edge clearance: {pev['pad_id']}",
+            f"Pad {pev['pad_id']} ({pev['net']}) is {pev['dist_mm']:.4f} mm from board outline (< {pev['required_mm']:.2f} mm)",
+            pev["x"],
+            pev["y"],
+            pev["side"],
+            ref=pev["ref"],
+            net=pev["net"],
+        )
+    for mhv in pre_freeze_fab["mounting_mask_violations"]:
+        _add_finding(
+            mhv["severity"],
+            "MOUNTING_PAD_MASK_OVERLAP",
+            f"Mounting-hole solder-mask clearance: {mhv['pad_id']} vs {mhv['mounting_pad_id']}",
+            f"Mask-ring gap {mhv['mask_edge_gap_mm']:.4f} mm (copper gap {mhv['copper_gap_mm']:.4f} mm) < {mhv['required_mm']:.2f} mm on {mhv['layer']}",
+            mhv["x"],
+            mhv["y"],
+            mhv["layer"],
+            ref=mhv["ref"],
+            net=mhv["net"],
+        )
+
+    # Placement-to-routing fine-pitch IC escape corridor congestion pre-check
+    escape_congestion = _compute_escape_congestion(
+        comps_info, pads_by_ref, mst_edges, outline_poly
+    )
+    engineering["escape_congestion"] = escape_congestion
+    for ec in escape_congestion["violations"]:
+        _add_finding(
+            "warning",
+            "IC_ESCAPE_CONGESTED",
+            f"Fine-pitch IC escape congested: {ec['ref']}",
+            f"{ec['crowded_sides']}/4 sides crowded (< {escape_congestion['neighbor_margin_mm']:.2f} mm: {ec['crowded_side_labels']}), local crossings={ec['local_ratsnest_crossings']} (density={ec['local_crossing_density']:.2f})",
+            ec["x"],
+            ec["y"],
+            ec["side"],
+            ref=ec["ref"],
+        )
+
+    # Fine-pitch IC opposite-side passive choking & TH pad backside solder-fillet clearance
+    fine_pitch_bot_choke = _compute_fine_pitch_bot_choke(
+        comps_info, pads_by_ref, escape_congestion
+    )
+    engineering["fine_pitch_bot_choke"] = fine_pitch_bot_choke
+    for fc in fine_pitch_bot_choke["violations"]:
+        _add_finding(
+            "high",
+            "FINE_PITCH_IC_BOT_CHOKE",
+            f"Fine-pitch IC choked on opposite side: {fc['ref']}",
+            f"{fc['ic_bot_overlap_count']} opposite-side parts in 2.0 mm halo ({fc['ic_body_bot_overlap_count']} under body, halo coverage {fc['halo_coverage_ratio'] * 100:.1f}%), local crossings={fc['local_ratsnest_crossings']}",
+            fc["x"],
+            fc["y"],
+            fc["side"],
+            ref=fc["ref"],
+        )
+
+    th_backside_clearance = _compute_th_backside_clearance(comps_info, all_pads)
+    engineering["th_backside_clearance"] = th_backside_clearance
+    for tbv in th_backside_clearance["violations"]:
+        _add_finding(
+            tbv["severity"],
+            "TH_BACKSIDE_PAD_OVERLAP",
+            f"TH backside solder-fillet clearance tight: {tbv['th_ref']}.{tbv['th_pin']} vs {tbv['smd_ref']}.{tbv['smd_pin']}",
+            f"Opposite-side SMD pad ({tbv['smd_side']}) is {tbv['gap_mm']:.4f} mm from Ø{tbv['th_drill_mm']:.2f} mm TH pad (< {tbv['required_mm']:.2f} mm)",
+            tbv["x"],
+            tbv["y"],
+            tbv["smd_side"],
+            ref=f"{tbv['th_ref']},{tbv['smd_ref']}",
+        )
+
+    # Graph-partitioned galvanic isolation moat clearance (zero hardcoded net names)
+    galvanic_isolation_moat = _compute_galvanic_isolation_moat(
+        comps_info, pads_by_ref, all_pads
+    )
+    engineering["galvanic_isolation_moat"] = galvanic_isolation_moat
+    for mv in galvanic_isolation_moat["violations"]:
+        _add_finding(
+            mv["severity"],
+            "GALVANIC_ISOLATION_MOAT_TIGHT",
+            f"Galvanic isolation moat tight: {mv['ref_a']}.{mv['pin_a']} ({mv['net_a']}) <-> {mv['ref_b']}.{mv['pin_b']} ({mv['net_b']})",
+            f"Same-layer ({mv['layer']}) cross-barrier pad gap {mv['gap_mm']:.4f} mm < {mv['required_mm']:.2f} mm (barriers={mv['barrier_refs']})",
+            mv["x"],
+            mv["y"],
+            mv["layer"],
+            ref=f"{mv['ref_a']},{mv['ref_b']}",
+            net=f"{mv['net_a']},{mv['net_b']}",
+        )
+
+    dom = engineering["domain_boundary"]
+    for sb in dom["stranded_bridges"]:
+        info = comps_info.get(sb["ref"])
+        _add_finding(
+            "high",
+            "DOMAIN_BRIDGE_STRANDED",
+            f"Domain bridge stranded from analog hull: {sb['ref']} ({'/'.join(sb['nets'])})",
+            f"Bridge component sits {sb['dist_to_analog_hull_mm']:.2f} mm from analog domain hull (> {sb['limit_mm']:.2f} mm)",
+            sb["x"],
+            sb["y"],
+            info["side"] if info else "TOP",
+            ref=sb["ref"],
+            net=",".join(sb["nets"]),
+        )
+
     # ------------------------------------------------------------------
     # Composite Score (0 - 100)
     # ------------------------------------------------------------------
@@ -2771,7 +5238,8 @@ def _audit_placement_core(
     if pf_score is not None and pf_score < 0.5:
         score -= (0.5 - pf_score) * 8.0
     if routability["ratsnest_crossings"] > 0 and routability["multipin_net_count"] > 0:
-        score -= min(6.0, (routability["ratsnest_crossings"] / routability["multipin_net_count"]) * 1.5)
+        cross_ratio = routability["ratsnest_crossings"] / routability["multipin_net_count"]
+        score -= min(16.0, cross_ratio * 3.5)
     # New V2 blind-spot penalties
     score -= min(18.0, 6.0 * len(shadow["active_violations"]))
     score -= min(6.0, 2.0 * len(shadow["th_clearance_violations"]))
@@ -2786,6 +5254,30 @@ def _audit_placement_core(
         + 2.0 * len(fastener_envelope["connector_clearances"])
     )
     score -= min(10.0, fe_pen)
+    # Additional mixed-signal / HMI / crystal / domain-boundary penalties
+    score -= min(6.0, 2.0 * engineering["local_bypass_caps"]["far_count"])
+    score -= min(8.0, 2.0 * engineering["ic_power_pin_decap"]["far_rail_count"])
+    score -= min(12.0, 6.0 * engineering["clock_crossings"])
+    score -= min(6.0, 1.5 * engineering["load_cap_far_count"])
+    score -= min(16.0, 8.0 * engineering["display_envelopes"]["occlusion_count"])
+    score -= min(16.0, 8.0 * rot_enc["pitch_collision_count"])
+    score -= min(6.0, 3.0 * rot_enc["pitch_tight_count"])
+    score -= min(8.0, 1.0 * rot_enc["rc_far_count"])
+    score -= min(6.0, 3.0 * rf_con["pitch_tight_count"])
+    score -= min(10.0, 5.0 * rf_con["inward_count"])
+    # CONNECTOR_ORIENTATION_UNKNOWN is diagnostic INFO only (0 score penalty)
+    score -= min(10.0, 5.0 * edge_ori.get("misoriented_count", 0))
+    score -= min(12.0, 3.0 * pre_freeze_fab["pad_edge_high_count"])
+    score -= min(3.0, 0.5 * pre_freeze_fab["pad_edge_medium_count"])
+    score -= min(16.0, 4.0 * pre_freeze_fab["mounting_mask_high_count"])
+    score -= min(2.0, 0.5 * pre_freeze_fab["mounting_mask_medium_count"])
+    score -= min(8.0, 2.0 * escape_congestion["congested_count"])
+    score -= min(16.0, 8.0 * fine_pitch_bot_choke["choke_count"])
+    score -= min(12.0, 4.0 * th_backside_clearance["high_count"])
+    score -= min(4.0, 1.0 * th_backside_clearance["medium_count"])
+    score -= min(20.0, 10.0 * galvanic_isolation_moat["high_count"])
+    score -= min(6.0, 2.0 * galvanic_isolation_moat["medium_count"])
+    score -= min(12.0, 6.0 * dom["stranded_count"])
     score_100 = round(max(0.0, min(100.0, score)), 2)
 
     # ------------------------------------------------------------------

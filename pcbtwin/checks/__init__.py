@@ -23,6 +23,7 @@ from pcbtwin.checks.clearance import check_clearance
 from pcbtwin.checks.cutout import check_cutouts
 from pcbtwin.checks.diff_pair import auto_detect_diff_pairs, check_diff_pairs
 from pcbtwin.checks.fab_dfm import check_fab_dfm
+from pcbtwin.checks.freeze_verify import verify_placement_freeze
 from pcbtwin.checks.gerber_audit import (
     audit_gerber_dir,
     audit_gerber_geometry,
@@ -91,6 +92,7 @@ from pcbtwin.checks.placement_audit import (
     classify_component_zone,
     render_placement_comparison,
 )
+from pcbtwin.checks.route_render import render_route_layers
 from pcbtwin.checks.toolchain_sync import audit_portfolio, audit_toolchain
 
 __all__ = [
@@ -153,4 +155,6 @@ __all__ = [
     "classify_component_zone",
     "audit_placement",
     "render_placement_comparison",
+    "render_route_layers",
+    "verify_placement_freeze",
 ]

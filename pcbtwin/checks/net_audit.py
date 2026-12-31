@@ -2512,18 +2512,24 @@ def _classify_parallel_power_bus(
     u_turns: list[dict[str, Any]],
     pretzels: list[dict[str, Any]],
     *,
+    via_count: int = 0,
     actual: float,
     mst: float,
     min_ratio: float,
     min_extra_mm: float,
 ) -> dict[str, Any] | None:
-    """Identify legitimate multi-branch parallel high-current power buses (not single-wire detours)."""
+    """Identify legitimate multi-branch parallel high-current power buses (not star fanouts or detours)."""
     if not _is_power_net_name(net) or u_turns or pretzels or pad_count < 4 or mst <= 1e-6:
         return None
     branches = _extract_layer_carrier_branches(tracks, arcs)
     if len(branches) < 2:
         return None
 
+    max_ep_cluster_mm = 2.5
+    max_lat_sep_mm = 2.5
+    max_ep_len_ratio = 0.35
+
+    pair_overlaps: dict[tuple[int, int], float] = {}
     parallel_idxs: set[int] = set()
     for i in range(len(branches)):
         bi = branches[i]
@@ -2552,43 +2558,107 @@ def _classify_parallel_power_bus(
             min_span = min(pi1 - pi0, pj1 - pj0)
             if overlap < max(2.0, 0.50 * min_span):
                 continue
-            if bi["layer"] == bj["layer"]:
-                nx, ny = -uy, ux
-                lat_sep = abs(
-                    (bj["mid"][0] - bi["mid"][0]) * nx
-                    + (bj["mid"][1] - bi["mid"][1]) * ny
-                )
-                if lat_sep < 0.15:
-                    continue
+
+            nx, ny = -uy, ux
+            lat_sep = abs(
+                (bj["mid"][0] - bi["mid"][0]) * nx
+                + (bj["mid"][1] - bi["mid"][1]) * ny
+            )
+            same_layer = bi["layer"] == bj["layer"]
+            if same_layer and lat_sep < 0.15:
+                continue
+            if lat_sep > max_lat_sep_mm:
+                continue
+
+            # Require both endpoints to share redundant source/sink clusters.
+            d0_dir = math.dist(bi["p0"], bj["p0"])
+            d1_dir = math.dist(bi["p1"], bj["p1"])
+            d0_flp = math.dist(bi["p0"], bj["p1"])
+            d1_flp = math.dist(bi["p1"], bj["p0"])
+            d0, d1 = (d0_dir, d1_dir) if (d0_dir + d1_dir) <= (d0_flp + d1_flp) else (d0_flp, d1_flp)
+            min_len = min(bi["length"], bj["length"])
+            if d0 > max_ep_cluster_mm or d1 > max_ep_cluster_mm:
+                continue
+            if min_len <= 1e-6 or max(d0, d1) > max_ep_len_ratio * min_len:
+                continue
+            # Reject same-layer V-shaped star fanout sharing a single hub vertex.
+            if same_layer and min(d0, d1) < 0.15 and max(d0, d1) > 0.50:
+                continue
+
+            ov_eff = min(overlap, bi["length"], bj["length"])
+            pair_overlaps[(i, j)] = ov_eff
+            pair_overlaps[(j, i)] = ov_eff
             parallel_idxs.add(i)
             parallel_idxs.add(j)
 
     if len(parallel_idxs) < 2:
         return None
 
-    p_branches = [branches[i] for i in sorted(parallel_idxs)]
-    p_total_len = sum(b["length"] for b in p_branches)
-    longest_branch = max(b["length"] for b in p_branches)
-    eff_single_len = max(0.0, actual - (p_total_len - longest_branch))
+    parallel_layers = sorted({branches[i]["layer"] for i in parallel_idxs})
+    # Never exempt single-layer zero-via star fanouts.
+    if len(parallel_layers) < 2 and via_count <= 0:
+        return None
+
+    # Group genuinely paired redundant trunks and deduct only direct redundant overlap.
+    parent = {i: i for i in parallel_idxs}
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for (i, j) in pair_overlaps:
+        if i < j:
+            ri, rj = _find(i), _find(j)
+            if ri != rj:
+                parent[rj] = ri
+
+    comps: dict[int, list[int]] = collections.defaultdict(list)
+    for i in sorted(parallel_idxs):
+        comps[_find(i)].append(i)
+
+    redundant_len = 0.0
+    for members in comps.values():
+        if len(members) < 2:
+            continue
+        members_sorted = sorted(members, key=lambda idx: (-branches[idx]["length"], idx))
+        kept = [members_sorted[0]]
+        for idx in members_sorted[1:]:
+            best_ov = max(
+                (pair_overlaps[(idx, k)] for k in kept if (idx, k) in pair_overlaps),
+                default=0.0,
+            )
+            redundant_len += min(best_ov, branches[idx]["length"])
+            kept.append(idx)
+
+    if redundant_len <= 1e-6:
+        return None
+
+    # Enforce MST lower-bound invariant so effective_detour_ratio is never < 1.0.
+    eff_single_len = max(mst, actual - redundant_len)
     eff_extra = max(0.0, eff_single_len - mst)
     eff_ratio = eff_single_len / mst
     if eff_ratio >= min_ratio and eff_extra >= min_extra_mm:
         return None
 
+    p_branches = [branches[i] for i in sorted(parallel_idxs)]
     return {
         "net": net,
         "kind": "PARALLEL_POWER_BUS",
         "severity": "INFO",
         "parallel_branches": len(p_branches),
-        "parallel_layers": sorted({b["layer"] for b in p_branches}),
+        "parallel_pair_count": len(pair_overlaps) // 2,
+        "parallel_layers": parallel_layers,
         "actual_length_mm": round(actual, 3),
         "pad_mst_mm": round(mst, 3),
         "detour_ratio": round(actual / mst, 3),
+        "redundant_overlap_mm": round(redundant_len, 3),
         "effective_single_length_mm": round(eff_single_len, 3),
         "effective_detour_ratio": round(eff_ratio, 3),
         "note": (
             f"Multi-branch parallel high-current power bus ({len(p_branches)} parallel trunks "
-            f"across {','.join(sorted({b['layer'] for b in p_branches}))}); exempt from DETOUR_RATIO failure"
+            f"across {','.join(parallel_layers)}); exempt from DETOUR_RATIO failure"
         ),
     }
 
@@ -3007,6 +3077,7 @@ def scan_detour_audit(
                 net_arcs[net],
                 u_turns,
                 pretzels,
+                via_count=vcnt,
                 actual=actual,
                 mst=mst,
                 min_ratio=min_ratio,

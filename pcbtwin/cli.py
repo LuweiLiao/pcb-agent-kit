@@ -33,6 +33,16 @@ def _parse_xy(raw: str) -> tuple[float, float]:
     return (float(parts[0]), float(parts[1]))
 
 
+def _parse_bbox(raw: str) -> tuple[float, float, float, float]:
+    parts = [s.strip() for s in raw.split(",")]
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError(f"Expected 'x0,y0,x1,y1' zoom box, got {raw!r}")
+    x0, y0, x1, y1 = (float(p) for p in parts)
+    if not (x1 > x0 and y1 > y0):
+        raise argparse.ArgumentTypeError(f"Expected x1 > x0 and y1 > y0, got {raw!r}")
+    return (x0, y0, x1, y1)
+
+
 def _unwrap_scenario(data: dict) -> tuple[dict, dict | None, bool]:
     """Return (route_dict, placements_or_none, was_wrapped_scenario)."""
     if "route" in data and isinstance(data["route"], dict):
@@ -406,6 +416,7 @@ def _cmd_diff_check(args: argparse.Namespace) -> int:
         max_median_gap_mm=args.max_median_gap,
         gap_ratio=args.gap_ratio,
         coupling_window_mm=args.coupling_window,
+        return_via_max_mm=args.return_via_max_mm,
     )
     if args.output:
         _save_json(args.output, report)
@@ -1441,6 +1452,15 @@ def _cmd_place_check(args: argparse.Namespace) -> int:
         "tight_gap_count": rout["tight_gap_count"],
         "decap_within_limit": eng["decap_within_limit"],
         "decap_total": eng["decap_total"],
+        "pre_freeze_fab_passed": (eng.get("pre_freeze_fab") or {}).get("passed", True),
+        "pre_freeze_fab_high_count": (eng.get("pre_freeze_fab") or {}).get("high_count", 0),
+        "escape_congested_count": (eng.get("escape_congestion") or {}).get("congested_count", 0),
+        "connector_orientation_unknown_count": (eng.get("rf_connectors") or {}).get("unknown_orientation_count", 0),
+        "side_entry_misoriented_count": (eng.get("edge_connectors_orientation") or {}).get("misoriented_count", 0),
+        "fine_pitch_choke_count": (eng.get("fine_pitch_bot_choke") or {}).get("choke_count", 0),
+        "th_backside_overlap_count": (eng.get("th_backside_clearance") or {}).get("overlap_count", 0),
+        "isolation_moat_high_count": (eng.get("galvanic_isolation_moat") or {}).get("high_count", 0),
+        "isolation_moat_medium_count": (eng.get("galvanic_isolation_moat") or {}).get("medium_count", 0),
     }
     if report["vs_reference"] is not None:
         summary["vs_reference"] = {
@@ -1480,6 +1500,83 @@ def _cmd_place_render(args: argparse.Namespace) -> int:
         out["heatmap"] = res["heatmap"]
     print(json.dumps(out, ensure_ascii=False))
     return 0
+
+
+def _cmd_route_render(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import render_route_layers
+
+    if not args.out_dir and not args.out:
+        raise SystemExit("route-render requires either --out-dir <dir> or --out <file.png>")
+
+    board = _load_json(args.board)
+    route = None
+    placements = None
+    if args.scenario:
+        route, placements, _ = _unwrap_scenario(_load_json(args.scenario))
+
+    compare_board = _load_json(args.compare) if args.compare else None
+    compare_route = None
+    compare_placements = None
+    if args.compare_scenario:
+        compare_route, compare_placements, _ = _unwrap_scenario(_load_json(args.compare_scenario))
+
+    if args.titles:
+        parts = [t.strip() for t in str(args.titles).split(",")]
+        left_t = parts[0] if parts and parts[0] else Path(args.board).stem
+        right_t = (
+            parts[1]
+            if len(parts) >= 2 and parts[1]
+            else (Path(args.compare).stem if args.compare else "")
+        )
+        titles: tuple[str, str] = (left_t, right_t)
+    elif compare_board is not None:
+        titles = (Path(args.board).stem, Path(args.compare).stem)
+    else:
+        titles = (Path(args.board).stem, "")
+
+    report = render_route_layers(
+        board,
+        out_dir=args.out_dir or None,
+        out_file=args.out or None,
+        layers=args.layers or None,
+        layer=args.layer or None,
+        route=route,
+        placements=placements,
+        compare_board=compare_board,
+        compare_route=compare_route,
+        compare_placements=compare_placements,
+        titles=titles,
+        dpi=args.dpi,
+        zoom=args.zoom,
+    )
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
+def _cmd_verify_freeze(args: argparse.Namespace) -> int:
+    from pcbtwin.checks import verify_placement_freeze
+
+    placed = _load_json(args.placed)
+    routed = _load_json(args.routed)
+    locked_refs: list[str] = []
+    for raw in args.locked_refs or []:
+        for tok in str(raw).split(","):
+            tok_s = tok.strip()
+            if tok_s:
+                locked_refs.append(tok_s)
+    report = verify_placement_freeze(
+        placed,
+        routed,
+        locked_refs=locked_refs or None,
+        tol=args.tol,
+    )
+    if args.output:
+        _save_json(args.output, report)
+    summary = {k: v for k, v in report.items() if k != "violations"}
+    summary["violations"] = report["violations"][:20]
+    summary["violations_omitted_count"] = max(0, len(report["violations"]) - 20)
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0 if report["ok"] else 2
 
 
 def _cmd_init_orca_bot(args: argparse.Namespace) -> int:
@@ -1731,6 +1828,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dif.add_argument("--max-median-gap", type=float, default=0.80, help="Max allowed sustained median edge gap in mm before decoupling flag (default: 0.80; 0 to disable)")
     p_dif.add_argument("--gap-ratio", type=float, default=2.5, help="Max-to-median edge gap ratio for decoupling flag (default: 2.5)")
     p_dif.add_argument("--coupling-window", type=float, default=2.5, help="Search window in mm for co-layer partner coupling (default: 2.5)")
+    p_dif.add_argument("--return-via-max-mm", type=float, default=1.50, help="Max allowed distance in mm from multilayer diff-pair transition via to nearest ground-domain via (default: 1.50; <= 0 disables)")
     p_dif.add_argument("-o", "--output", default="")
     p_dif.set_defaults(func=_cmd_diff_check)
 
@@ -2104,6 +2202,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_plr.add_argument("--px-per-mm", type=float, default=24.0, help="Target rendering resolution in px/mm (auto-capped for huge boards; default: 24)")
     p_plr.add_argument("--no-ratsnest", action="store_true", help="Hide MST ratsnest lines")
     p_plr.set_defaults(func=_cmd_place_render)
+
+    # route-render
+    p_rr = sub.add_parser(
+        "route-render",
+        help="Render headless dark-background per-layer copper and composite PCB PNGs (supports --zoom and --compare)",
+    )
+    p_rr.add_argument("board", help="board.json path")
+    p_rr.add_argument("--out-dir", default="", help="Output directory for <layer>.png and composite.png")
+    p_rr.add_argument("-o", "--out", default="", help="Single output PNG path (paired with --layer)")
+    p_rr.add_argument("--layers", default="", help="Comma-separated layer list (e.g. TOP,L2,L3,BOT,composite)")
+    p_rr.add_argument("--layer", default="", help="Single layer name or 'composite' when using --out")
+    p_rr.add_argument("--scenario", default="", help="Optional scenario.json overlay for board")
+    p_rr.add_argument("--compare", default="", help="Optional second board.json for unified-scale Left|Right comparison")
+    p_rr.add_argument("--compare-scenario", default="", help="Optional scenario.json overlay for --compare board")
+    p_rr.add_argument("--titles", default="", help="Optional comma-separated panel titles 'Left,Right'")
+    p_rr.add_argument("--dpi", type=int, default=180, help="Output DPI (default: 180)")
+    p_rr.add_argument("--zoom", type=_parse_bbox, default=None, help="Optional ROI zoom box 'x0,y0,x1,y1' in mm")
+    p_rr.set_defaults(func=_cmd_route_render)
+
+    # verify-freeze
+    p_vf = sub.add_parser(
+        "verify-freeze",
+        help="Read-only verification of exact pose, aoutline, pad, outline, stackup, and NPTH invariance between Phase 1 placed and Phase 2 routed boards",
+    )
+    p_vf.add_argument("placed", help="Frozen Phase 1 placed board.json path")
+    p_vf.add_argument("routed", help="Phase 2 routed board.json path")
+    p_vf.add_argument(
+        "--locked-refs",
+        nargs="+",
+        action="extend",
+        default=[],
+        help="Optional explicit locked designators (comma- or space-separated, e.g. U1,U7,_FREE_PADS)",
+    )
+    p_vf.add_argument("--tol", type=float, default=1e-6, help="Numeric drift tolerance in mm/deg (default: 1e-6)")
+    p_vf.add_argument("-o", "--output", default="", help="Optional full JSON report path")
+    p_vf.set_defaults(func=_cmd_verify_freeze)
 
     # init-orca-bot
     p_ob = sub.add_parser(

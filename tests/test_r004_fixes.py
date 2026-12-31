@@ -301,20 +301,23 @@ def _make_numeric_typec_board(*, secondary_asym: bool = True, cross_face: bool =
             ["TOP", "USB_DM", 0.75, 14.0, 0.75, 15.0, 0.15],
         ]
     else:
-        # Symmetric balanced dual-face bridge (both faces identical length)
+        # Symmetric balanced non-shorting dual-face bridge (both faces identical length, zero copper overlap)
         board["tracks"] = [
             ["TOP", "USB_DP", -0.25, 0.0, -0.25, 13.5, 0.15],
             ["TOP", "USB_DP", -0.25, 13.5, -0.75, 14.0, 0.15],
             ["TOP", "USB_DP", -0.75, 14.0, -0.75, 15.0, 0.15],
-            ["TOP", "USB_DP", -0.75, 15.0, -0.75, 16.0, 0.15],
-            ["TOP", "USB_DP", -0.75, 16.0, 0.25, 16.0, 0.15],
-            ["TOP", "USB_DP", 0.25, 16.0, 0.25, 15.0, 0.15],
+            ["TOP", "USB_DP", -0.75, 15.0, -0.75, 15.4, 0.15],
+            ["TOP", "USB_DP", -0.75, 15.4, 0.25, 15.4, 0.15],
+            ["TOP", "USB_DP", 0.25, 15.4, 0.25, 15.0, 0.15],
             ["TOP", "USB_DM", 0.25, 0.0, 0.25, 13.5, 0.15],
             ["TOP", "USB_DM", 0.25, 13.5, -0.25, 14.0, 0.15],
             ["TOP", "USB_DM", -0.25, 14.0, -0.25, 15.0, 0.15],
-            ["TOP", "USB_DM", -0.25, 15.0, -0.25, 16.0, 0.15],
-            ["TOP", "USB_DM", -0.25, 16.0, 0.75, 16.0, 0.15],
-            ["TOP", "USB_DM", 0.75, 16.0, 0.75, 15.0, 0.15],
+            ["TOP", "USB_DM", -0.25, 14.5, 0.25, 14.5, 0.15],
+            ["TOP", "USB_DM", 0.25, 14.5, 0.25, 14.1, 0.15],
+            ["TOP", "USB_DM", 0.25, 14.1, 0.50, 14.1, 0.15],
+            ["TOP", "USB_DM", 0.50, 14.1, 0.50, 14.5, 0.15],
+            ["TOP", "USB_DM", 0.50, 14.5, 0.75, 14.5, 0.15],
+            ["TOP", "USB_DM", 0.75, 14.5, 0.75, 15.0, 0.15],
         ]
     return board
 

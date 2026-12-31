@@ -667,8 +667,184 @@ def _dedupe_outline_and_cutouts(
     return kept
 
 
+def _count_dangling_endpoints(
+    segs_mm: list[tuple[bool, tuple[float, float], tuple[float, float]]],
+    *,
+    tol_mm: float = 0.05,
+) -> int:
+    """Count degree-1 endpoints (open gaps) after merging vertices within ``tol_mm``."""
+    if not segs_mm:
+        return 0
+    nodes: list[tuple[float, float]] = []
+
+    def _node_id(pt: tuple[float, float]) -> int:
+        px, py = pt
+        best_i = -1
+        best_d = tol_mm
+        for idx, (nx, ny) in enumerate(nodes):
+            d = math.hypot(px - nx, py - ny)
+            if d <= best_d:
+                best_d = d
+                best_i = idx
+        if best_i >= 0:
+            return best_i
+        nodes.append((px, py))
+        return len(nodes) - 1
+
+    deg: dict[int, int] = collections.Counter()
+    seen_undir: set[tuple[int, int]] = set()
+    for _, p1, p2 in segs_mm:
+        u = _node_id(p1)
+        v = _node_id(p2)
+        if u == v:
+            continue
+        key = (u, v) if u < v else (v, u)
+        if key in seen_undir:
+            continue
+        seen_undir.add(key)
+        deg[u] += 1
+        deg[v] += 1
+    return sum(1 for d in deg.values() if d == 1)
+
+
+def _filter_strictly_contained_cutouts(
+    outer: list[tuple[float, float]],
+    candidates: list[tuple[bool, list[tuple[float, float]]]],
+) -> list[tuple[bool, list[tuple[float, float]]]]:
+    """Keep only closed footprint polygons strictly contained inside ``outer``."""
+    if not candidates:
+        return []
+    from shapely.geometry import Polygon
+
+    def _to_poly(ring: list[tuple[float, float]]) -> Any:
+        try:
+            g = Polygon(ring)
+            if not g.is_valid:
+                g = g.buffer(0)
+            parts = _iter_polygons(g)
+            return max(parts, key=lambda p: p.area) if parts else None
+        except Exception:
+            return None
+
+    outer_g = _to_poly(outer)
+    if outer_g is None or outer_g.area <= 1e-4:
+        return []
+    outer_buf = outer_g.buffer(1e-3)
+    kept: list[tuple[bool, list[tuple[float, float]]]] = []
+    for is_bo, ring in candidates:
+        if len(ring) < 3 or _poly_area_abs(ring) <= 1e-4:
+            continue
+        cg = _to_poly(ring)
+        if cg is None or cg.area >= outer_g.area * 0.99:
+            continue
+        if outer_buf.contains(cg):
+            kept.append((is_bo, ring))
+    return kept
+
+
+def _resolve_footprint_doc(
+    ca: dict[str, str],
+    footprints: dict[str, dict],
+    devices: dict[str, dict] | None,
+    fps_by_title: dict[str, dict],
+) -> tuple[dict | None, str]:
+    """Resolve a placed component's footprint document and footprint UUID consistently."""
+    fpu = (ca.get("Footprint") or "").strip()
+    dev_id = (ca.get("Device") or "").strip()
+    fp_doc = footprints.get(fpu) if fpu else None
+    if fp_doc is None and dev_id and devices and dev_id in devices:
+        dev_info = devices[dev_id]
+        dev_fp = str(dev_info.get("footprint") or "").strip()
+        dev_title = str(dev_info.get("title") or "").strip()
+        if dev_fp:
+            fp_doc = footprints.get(dev_fp)
+            if fp_doc is not None:
+                fpu = dev_fp
+            elif not fpu:
+                fpu = dev_fp
+        if fp_doc is None and dev_title:
+            fp_doc = footprints.get(dev_title) or fps_by_title.get(dev_title)
+    return fp_doc, fpu
+
+
+def _collect_placed_footprint_outline_prims(
+    raw_comps: list[tuple[str, dict]],
+    attrs_by_comp: dict[str, dict[str, str]],
+    footprints: dict[str, dict],
+    devices: dict[str, dict] | None,
+    fps_by_title: dict[str, dict],
+) -> tuple[
+    list[tuple[bool, list[tuple[float, float]]]],
+    list[tuple[bool, tuple[float, float], tuple[float, float]]],
+]:
+    """Extract transformed layer-11 ``POLY(polyType='BOARD_OUTLINE')`` primitives from placed footprints.
+
+    Only placed components with ``footprintPrimitives is True`` are included; unplaced library
+    footprints and non-``BOARD_OUTLINE`` primitives (e.g. ``polyType='NORMAL'``) are ignored.
+    Because local ``ARC``/``CARC`` paths are sampled before applying the isometric component
+    transform (``CANVAS`` origin, rotation, and bottom-side Y mirror), mirrored arc sweep signs
+    flip accurately to board coordinates.
+    """
+    fp_closed: list[tuple[bool, list[tuple[float, float]]]] = []
+    fp_open_segs: list[tuple[bool, tuple[float, float], tuple[float, float]]] = []
+    for cid, cb in raw_comps:
+        if cb.get("footprintPrimitives") is not True:
+            continue
+        ca = attrs_by_comp.get(cid, {})
+        fp_doc, _ = _resolve_footprint_doc(ca, footprints, devices, fps_by_title)
+        if fp_doc is None:
+            continue
+        fp_ox_mil = 0.0
+        fp_oy_mil = 0.0
+        for fh, fb in fp_doc["records"]:
+            if fh.get("type") == "CANVAS":
+                fp_ox_mil = float(fb.get("originX", 0.0) or 0.0)
+                fp_oy_mil = float(fb.get("originY", 0.0) or 0.0)
+                break
+        fp_ox_mm = fp_ox_mil * MIL
+        fp_oy_mm = fp_oy_mil * MIL
+        mir = int(cb.get("layerId", LAYER_TOP)) == LAYER_BOT
+        ang = float(cb.get("angle", 0.0)) % 360.0
+        cx_mm = float(cb.get("x", 0.0)) * MIL
+        cy_mm = float(cb.get("y", 0.0)) * MIL
+        rad_e = math.radians(ang)
+        ce, se = math.cos(rad_e), math.sin(rad_e)
+        sy = -1.0 if mir else 1.0
+
+        for fh, fb in fp_doc["records"]:
+            if fh.get("type") != "POLY":
+                continue
+            if int(fb.get("layerId", 0) or 0) != LAYER_OUTLINE:
+                continue
+            if str(fb.get("polyType", "")).upper() != "BOARD_OUTLINE":
+                continue
+            path = fb.get("path")
+            if not path:
+                continue
+            is_closed, pts_mm = _decode_poly_open_closed_mm(path, closed_tol_mm=0.005)
+            if not pts_mm:
+                continue
+            pts_abs = [
+                (
+                    cx_mm + (px - fp_ox_mm) * ce - (sy * (py - fp_oy_mm)) * se,
+                    cy_mm + (px - fp_ox_mm) * se + (sy * (py - fp_oy_mm)) * ce,
+                )
+                for px, py in pts_mm
+            ]
+            if is_closed and len(pts_abs) >= 3 and _poly_area_abs(pts_abs) > 1e-4:
+                fp_closed.append((True, pts_abs))
+            elif len(pts_abs) >= 2:
+                for p1, p2 in zip(pts_abs, pts_abs[1:]):
+                    if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 1e-5:
+                        fp_open_segs.append((True, p1, p2))
+    return fp_closed, fp_open_segs
+
+
 def _extract_outline_and_cutouts(
-    records: list[tuple[dict, dict]]
+    records: list[tuple[dict, dict]],
+    *,
+    fp_closed_polys: list[tuple[bool, list[tuple[float, float]]]] | None = None,
+    fp_open_segs: list[tuple[bool, tuple[float, float], tuple[float, float]]] | None = None,
 ) -> tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]:
     """Extract board outline (mm) and interior milled slots/cutouts (mm) from layer 11."""
     closed_polys: list[tuple[bool, list[tuple[float, float]]]] = []
@@ -707,8 +883,57 @@ def _extract_outline_and_cutouts(
                     open_segs.append((False, prev, cur))
                 prev = cur
 
-    if open_segs:
-        closed_polys.extend(_stitch_segments_to_rings(open_segs, tol_mm=0.05))
+    board_stitched = _stitch_segments_to_rings(open_segs, tol_mm=0.05) if open_segs else []
+    board_closed = list(closed_polys) + board_stitched
+
+    fp_closed = list(fp_closed_polys or [])
+    fp_segs = list(fp_open_segs or [])
+    if fp_closed or fp_segs:
+        if not board_closed:
+            combined_segs = list(open_segs) + fp_segs
+            combined_stitched = _stitch_segments_to_rings(combined_segs, tol_mm=0.05) if combined_segs else []
+            combined_closed = list(closed_polys) + fp_closed + combined_stitched
+            if combined_closed:
+                closed_polys = combined_closed
+            else:
+                closed_polys = []
+                for _, ring in fp_closed:
+                    fallback_pts.extend(ring)
+                for _, p1, p2 in fp_segs:
+                    fallback_pts.extend([p1, p2])
+        else:
+            stitched_use = board_stitched
+            spliced = False
+            if open_segs and fp_segs and (
+                not board_stitched or _count_dangling_endpoints(open_segs, tol_mm=0.05) > 0
+            ):
+                combined_segs = list(open_segs) + fp_segs
+                combined_stitched = _stitch_segments_to_rings(combined_segs, tol_mm=0.05)
+                board_max = max((_poly_area_abs(p) for _, p in board_stitched), default=0.0)
+                comb_max = max((_poly_area_abs(p) for _, p in combined_stitched), default=0.0)
+                board_dang = _count_dangling_endpoints(open_segs, tol_mm=0.05)
+                comb_dang = _count_dangling_endpoints(combined_segs, tol_mm=0.05)
+                if combined_stitched and (
+                    not board_stitched
+                    or comb_max > board_max + 1e-3
+                    or (len(combined_stitched) > len(board_stitched) and comb_dang <= board_dang)
+                    or (comb_dang < board_dang and comb_max >= board_max - 1e-3)
+                ):
+                    stitched_use = combined_stitched
+                    spliced = True
+            closed_polys = list(closed_polys) + stitched_use
+            if not any(is_bo for is_bo, _ in closed_polys) and any(is_bo for is_bo, _ in fp_closed):
+                closed_polys.extend(fp_closed)
+            else:
+                bo_polys = [p for is_bo, p in closed_polys if is_bo]
+                pool = bo_polys if bo_polys else [p for _, p in closed_polys]
+                outer_cand = max(pool, key=_poly_area_abs)
+                fp_cutout_cands = list(fp_closed)
+                if not spliced and fp_segs:
+                    fp_cutout_cands.extend(_stitch_segments_to_rings(fp_segs, tol_mm=0.05))
+                closed_polys.extend(_filter_strictly_contained_cutouts(outer_cand, fp_cutout_cands))
+    else:
+        closed_polys = board_closed
 
     if closed_polys:
         bo_polys = [p for is_bo, p in closed_polys if is_bo]
@@ -960,8 +1185,6 @@ def build_from_records(
     cu_map = {lid: tname for lid, _, tname in stack}
     layers = [tname for _, _, tname in stack]
 
-    outline_abs, cutouts_abs = _extract_outline_and_cutouts(pcb_records)
-
     # Index footprints by title for fallback resolution via DEVICE.META.title
     fps_by_title: dict[str, dict] = {}
     for fp_val in footprints.values():
@@ -1005,6 +1228,15 @@ def build_from_records(
         elif t == "POURED":
             poured_records.append((str(h.get("id", "")), b))
 
+    fp_outline_closed, fp_outline_open_segs = _collect_placed_footprint_outline_prims(
+        raw_comps, attrs_by_comp, footprints, devices, fps_by_title
+    )
+    outline_abs, cutouts_abs = _extract_outline_and_cutouts(
+        pcb_records,
+        fp_closed_polys=fp_outline_closed,
+        fp_open_segs=fp_outline_open_segs,
+    )
+
     # Determine origin (board outline bbox center; fallback to component bbox center)
     if outline_abs:
         xs = [p[0] for p in outline_abs]
@@ -1046,21 +1278,8 @@ def build_from_records(
 
         # Map EasyEDA rotation into pcbtwin canonical (rot, vrot, mirror)
         vrot = (-ang if mir else ang) % 360.0
-        fpu = (ca.get("Footprint") or "").strip()
         dev_id = (ca.get("Device") or "").strip()
-        fp_doc = footprints.get(fpu) if fpu else None
-        if fp_doc is None and dev_id and devices and dev_id in devices:
-            dev_info = devices[dev_id]
-            dev_fp = str(dev_info.get("footprint") or "").strip()
-            dev_title = str(dev_info.get("title") or "").strip()
-            if dev_fp:
-                fp_doc = footprints.get(dev_fp)
-                if fp_doc is not None:
-                    fpu = dev_fp
-                elif not fpu:
-                    fpu = dev_fp
-            if fp_doc is None and dev_title:
-                fp_doc = footprints.get(dev_title) or fps_by_title.get(dev_title)
+        fp_doc, fpu = _resolve_footprint_doc(ca, footprints, devices, fps_by_title)
         pkg = ca.get("FootprintName") or (fp_doc.get("title") if fp_doc else fpu) or ""
         sa = (sch_attrs_by_ref or {}).get(ref, {})
         dev_meta_obj = (devices or {}).get(dev_id, {}) if dev_id else {}

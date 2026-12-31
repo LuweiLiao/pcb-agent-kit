@@ -93,6 +93,12 @@
    - `FIXED_TP_STUB`：固定测试点到最近同网活跃焊盘距离满足高速/差分 `≤ 3.0 mm`、常规信号/电源 `≤ 8.0 mm`（[PL-30](../playbook/patterns/布局模式.md)）；
    - `BOARD_BALANCE`：无 `≥ 35%` 连续空置条带伴随无谓双面叠压（[PL-31](../playbook/patterns/布局模式.md)）；
    - `FASTENER_ENVELOPE`：按真实螺纹规格（`M1.2`..`M6` 或显式 `head_dia_mm`）核验同面紧固件头径零互侵、零出板、邻接插件留足净空（[PL-33](../playbook/patterns/布局模式.md)）；
+   - `DOMAIN_BRIDGE_STRANDED`：区分直流模拟滤波电感/磁珠与开关电感（`SW`/`LX`/`PH`），并核验滤波电感与 `0 Ω` 星型地桥位于数模交界 `≤ 15 mm`（推荐 `≤ 5–10 mm`）（[PL-36](../playbook/patterns/布局模式.md)）；
+   - `DISPLAY_ENVELOPE_OCCLUSION`：FPC 裸玻璃显示屏至少存在一个折弯方向满足 `0 mm` 越界且零压覆按键、编码器、TH 连接器及高体器件（[PL-37](../playbook/patterns/布局模式.md)）；
+   - `ROTARY_KNOB_COLLISION` / `ROTARY_KNOB_PITCH_TIGHT` / `ENCODER_RC_FAR` / `RF_CONNECTOR_*`：旋钮中心距满足 `≥ 24 mm`（`< 20 mm` 高危碰撞）、编码器 RC 阻容 `≤ 12 mm`（推荐 `≤ 5–8 mm`），边沿射频/同轴座外向朝板且同边节距 `≥ 10 mm`（[PL-38](../playbook/patterns/布局模式.md)）；
+   - `XTAL_PAIR_CROSSING` / `XTAL_LOAD_CAP_FAR` / `LOCAL_BYPASS_CAP_FAR` / `IC_POWER_PIN_DECAP_FAR`：提交前用脚本核验主控出脚真实象限、晶振两臂零 X 交叉且负载电容 `≤ 3.0 mm`、内部稳压/基准降噪局部电容 `≤ 3.0 mm` 及逐颗 IC 电源脚同轨去耦覆盖（[PL-39](../playbook/patterns/布局模式.md)）；
+   - **冻结前 DFM、外向朝向与可布线门禁（`PL-40`）**：必须**同时**运行 `pcbtwin place-check` 与未布线态 `pcbtwin fab-check`，确认 `PAD_EDGE_CLEARANCE_TIGHT == 0`（含圆形/曲面多边形板边焊盘退距 `≥ 0.25 mm`）、`MOUNTING_PAD_MASK_OVERLAP == 0`（含安装孔焊盘+阻焊外环）、`RF_CONNECTOR_INWARD == 0` / `CONNECTOR_MISORIENTED == 0`（`outward_dot ≥ 0.7`，无 `90°` 侧摆；`CONNECTOR_ORIENTATION_UNKNOWN` 仅为零扣分 `info` 诊断，须人工核实封装朝向）、`IC_ESCAPE_CONGESTED == 0`（建议单面密度 `≤ 55–58%`）；进入布线后须用 `pcbtwin verify-freeze` 核实阶段冻结零漂移（[PL-40](../playbook/patterns/布局模式.md)）；
+   - **电隔离带、细间距 IC 背面拥塞与全通孔背面焊点门禁（`PL-41`）**：跨变压器/光耦电隔离带保持初级/PHY 侧与次级/线缆侧严格分侧且同层焊盘净距 `≥ 1.50–2.00 mm`（`GALVANIC_ISOLATION_MOAT_TIGHT == 0`）；平衡细间距 IC（`≤ 0.50 mm` 节距）`TOP`/`BOT` 去耦避免背面堵死逃线光环与 EP 热过孔窗口（`FINE_PITCH_IC_BOT_CHOKE == 0`）；全部电镀通孔焊盘（接插件、`HC-49S` 晶振、TH 排针，钻径 `≥ 0.60 mm`）背面保留 `≥ 0.25 mm` 贴片焊点净空（`TH_BACKSIDE_PAD_OVERLAP == 0`）（[PL-41](../playbook/patterns/布局模式.md)）；
    - 同口径对照（含 `--ref` 时）：核对 `vs_reference.matched_active` 与 `vs_reference.all_components` 双口径比率，避免 DNP 数量差异扭曲 HPWL/交叉对比。
 2. **并排俯视图与拥塞热力图肉眼红笔审图（`pcbtwin place-render`）**：
    ```bash

@@ -17,6 +17,10 @@ For each pair it computes:
 3. Co-layer edge-to-edge coupling gap distribution (``min`` / ``median`` / ``max`` / ``p95``),
    flagging ``DIFF_DECOUPLED`` when a localized excursion or bulge breaks coupling.
 4. Layer-transition via symmetry (``DIFF_VIA_ASYMMETRY`` when ``via_count_p != via_count_n``).
+5. Multilayer differential-pair layer-transition return-via proximity
+   (``DIFF_RETURN_VIA_MISSING`` when a transition via on a ``>= 4``-layer board with
+   ground-domain vias sits farther than ``return_via_max_mm`` from the nearest
+   ground-domain via).
 """
 from __future__ import annotations
 
@@ -219,9 +223,16 @@ _XTAL_EXCLUDE_RE = re.compile(r"(?:^|_)(?:XTAL|XOSC|OSC\d*)(?:_|$)", re.IGNORECA
 _PASSIVE_REF_RE = re.compile(r"^([CR])\d+[A-Z]?$", re.IGNORECASE)
 _NON_SIGNAL_NET_RE = re.compile(
     r"^(?:A|D|P|S)?GND\d*$|^CHASSIS$|^EARTH$|^NC$|^DNP$|^OPEN$|"
-    r"^(?:[A-Z]*V(?:DD|CC|SS|BUS|BAT|IN|OUT|SYS|REF|CORE|CAP)[A-Z0-9_]*[+-]?)$|"
+    r"^(?:(?:[A-Z0-9_-]*[_-])?[A-Z]*V(?:DD|CC|SS|BUS|BAT|IN|OUT|SYS|REF|CORE|CAP|LED)[A-Z0-9_]*[+-]?(?:_[A-Z0-9]+)?)$|"
     r"^\+?\d+(?:[._V]\d+)?V?\d*$|^PWR(?:[+-]|_|$)|"
     r"(?:^|_)(?:GND|AGND|DGND|PGND|VSS|VDD|VCC|AVDD|DVDD|PVDD|VBUS|VBAT|VREF|NC|3V3|5V|1V8|1V2|1V0|0V9|12V|24V)(?:_|$)",
+    re.IGNORECASE,
+)
+_RETURN_GND_NET_RE = re.compile(
+    r"^(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
+    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
+    r"(?:[A-Z0-9]+[_-])*(?:GND[AD]?|PGND|AGND|DGND|EGND|FGND|HGND|HVGND|MGND|SGND|CGND|"
+    r"VSS[AD]?|AVSS|DVSS|PVSS)(?:[_-][A-Z0-9]+|\d+)*$",
     re.IGNORECASE,
 )
 
@@ -904,6 +915,70 @@ def _segment_records_for_net(
     return by_layer
 
 
+def _detect_same_layer_diff_shorts(
+    segs_p: dict[str, list[dict[str, Any]]],
+    segs_n: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Detect same-layer geometric intersection or copper overlap (edge gap <= 0) between pair legs."""
+    from shapely.ops import nearest_points
+
+    shared_layers = sorted(set(segs_p.keys()) & set(segs_n.keys()))
+    hits_by_layer: list[dict[str, Any]] = []
+    for lay in shared_layers:
+        lp = segs_p[lay]
+        ln = segs_n[lay]
+        if not lp or not ln:
+            continue
+        geoms_n = [s["ls"] for s in ln]
+        max_half_wn = max(max(0.0, 0.5 * float(s["w"])) for s in ln)
+        tree = STRtree(geoms_n)
+        hit_count = 0
+        worst: tuple[float, float, float, float] | None = None
+        for rp in lp:
+            half_wp = max(0.0, 0.5 * float(rp["w"]))
+            ls_p = rp["ls"]
+            for ni in tree.query(ls_p.buffer(half_wp + max_half_wn + 1e-6)):
+                rn = ln[int(ni)]
+                ls_n = rn["ls"]
+                half_wn = max(0.0, 0.5 * float(rn["w"]))
+                d_ctr = float(ls_p.distance(ls_n))
+                edge_gap = d_ctr - (half_wp + half_wn)
+                if edge_gap > 0.0:
+                    continue
+                hit_count += 1
+                ix: float
+                iy: float
+                if d_ctr <= 1e-6:
+                    inter = ls_p.intersection(ls_n)
+                    if not inter.is_empty:
+                        c = inter.centroid
+                        ix, iy = float(c.x), float(c.y)
+                    else:
+                        pt_p, pt_n = nearest_points(ls_p, ls_n)
+                        ix = 0.5 * (float(pt_p.x) + float(pt_n.x))
+                        iy = 0.5 * (float(pt_p.y) + float(pt_n.y))
+                else:
+                    pt_p, pt_n = nearest_points(ls_p, ls_n)
+                    ix = 0.5 * (float(pt_p.x) + float(pt_n.x))
+                    iy = 0.5 * (float(pt_p.y) + float(pt_n.y))
+                cand = (edge_gap, d_ctr, ix, iy)
+                if worst is None or cand < worst:
+                    worst = cand
+        if worst is not None and hit_count > 0:
+            worst_gap, worst_ctr, wx, wy = worst
+            hits_by_layer.append(
+                {
+                    "layer": lay,
+                    "min_gap_mm": round(worst_gap, 4),
+                    "min_center_mm": round(worst_ctr, 4),
+                    "hit_count": hit_count,
+                    "x": round(wx, 4),
+                    "y": round(wy, 4),
+                }
+            )
+    return hits_by_layer
+
+
 def _sample_coupling_gaps(
     segs_p: dict[str, list[dict[str, Any]]],
     segs_n: dict[str, list[dict[str, Any]]],
@@ -1557,6 +1632,53 @@ def typec_ab_bridge_stats(
     }
 
 
+def _is_layer_transition_via(
+    via: dict[str, Any],
+    segs_by_layer: dict[str, list[dict[str, Any]]],
+    net_pads: list[dict[str, Any]],
+    net_region_polys: list[tuple[str, Any]],
+    ordered_layers: list[str],
+    *,
+    snap_tol: float = 0.05,
+) -> bool:
+    """Return True if ``via`` connects copper on at least two distinct layers in its span."""
+    span = set(_via_layer_span(via, ordered_layers))
+    if len(span) < 2:
+        return False
+    vx, vy = float(via["x"]), float(via["y"])
+    vr = float(via.get("d") or 0.0) / 2.0
+    pt = Point(vx, vy)
+    tol = vr + snap_tol
+    touched: set[str] = set()
+    for lay, recs in segs_by_layer.items():
+        if lay not in span or lay in touched:
+            continue
+        for rec in recs:
+            if pt.distance(rec["ls"]) <= tol + rec["w"] / 2.0:
+                touched.add(lay)
+                if len(touched) >= 2:
+                    return True
+                break
+    for pad in net_pads:
+        if pad.get("th"):
+            continue
+        pad_layers = span.intersection(pad.get("layers") or ())
+        if not pad_layers or pad_layers <= touched:
+            continue
+        if pt.distance(pad["g"]) <= tol:
+            touched.update(pad_layers)
+            if len(touched) >= 2:
+                return True
+    for lay, poly in net_region_polys:
+        if lay not in span or lay in touched:
+            continue
+        if pt.distance(poly) <= tol:
+            touched.add(lay)
+            if len(touched) >= 2:
+                return True
+    return len(touched) >= 2
+
+
 def check_diff_pairs(
     board: dict[str, Any],
     route: dict[str, Any] | None = None,
@@ -1571,9 +1693,11 @@ def check_diff_pairs(
     gap_ratio: float = 2.5,
     coupling_window_mm: float = 2.5,
     sample_step_mm: float = 0.20,
+    return_via_max_mm: float = 1.50,
 ) -> dict[str, Any]:
-    """Audit differential pairs for end-to-end/same-face skew, decoupling, and via symmetry."""
+    """Audit differential pairs for shorts/overlaps, end-to-end/same-face skew, decoupling, and via symmetry."""
     ordered_layers = board_layers(board)
+    has_multilayer_stack = len(board.get("layers") or []) >= 4
     comp_pkgs = {
         str(ref): str(comp.get("pkg") or "")
         for ref, comp in board.get("comps", {}).items()
@@ -1607,6 +1731,17 @@ def check_diff_pairs(
     for reg in regions:
         if reg["net"]:
             net_regions[reg["net"]].append(reg)
+
+    gnd_via_pts: list[tuple[float, float, str]] = [
+        (float(v["x"]), float(v["y"]), str(v["net"]))
+        for v in vias
+        if v.get("net") and _RETURN_GND_NET_RE.match(str(v["net"]).strip())
+    ]
+    check_return_vias = (
+        float(return_via_max_mm) > 0.0
+        and has_multilayer_stack
+        and len(gnd_via_pts) > 0
+    )
 
     active_nets = set(net_tracks.keys()) | set(net_arcs.keys()) | set(net_vias.keys())
     all_net_names = set(net_pads.keys()) | active_nets
@@ -1988,6 +2123,47 @@ def check_diff_pairs(
                     metrics={"skew_mm": round(skew, 4), "len_p_mm": round(len_p, 4), "len_n_mm": round(len_n, 4), "method": method},
                 )
 
+        # Same-layer differential copper short / overlap check (must never pass with 0 HIGH)
+        short_hits = _detect_same_layer_diff_shorts(segs_p, segs_n)
+        min_g = coupling.get("min_gap_mm")
+        if not short_hits and min_g is not None and float(min_g) <= 0.0:
+            loc = coupling.get("min_gap_location") or {}
+            short_hits = [
+                {
+                    "layer": str(loc.get("layer", "")),
+                    "min_gap_mm": round(float(min_g), 4),
+                    "min_center_mm": round(
+                        float(loc.get("center_mm", coupling.get("min_center_mm") or 0.0)),
+                        4,
+                    ),
+                    "hit_count": 1,
+                    "x": round(float(loc["x"]), 4) if loc.get("x") is not None else 0.0,
+                    "y": round(float(loc["y"]), 4) if loc.get("y") is not None else 0.0,
+                }
+            ]
+        if short_hits:
+            report["short_detected"] = True
+            report["short_count"] = sum(int(sh["hit_count"]) for sh in short_hits)
+            coupling["short_detected"] = True
+            coupling["coupling_valid"] = False
+            for sh in short_hits:
+                _add_finding(
+                    pair_label,
+                    net_p,
+                    net_n,
+                    "DIFF_SHORT",
+                    "HIGH",
+                    (
+                        f"same-layer copper short/overlap between {net_p} and {net_n} on {sh['layer']}: "
+                        f"min edge gap {sh['min_gap_mm']:.4f}mm (center {sh['min_center_mm']:.4f}mm, "
+                        f"contacts={sh['hit_count']})"
+                    ),
+                    layer=str(sh["layer"]),
+                    x=sh["x"],
+                    y=sh["y"],
+                    metrics=sh,
+                )
+
         # Coupling gap check (localized excursion or sustained loose coupling)
         mg = coupling.get("max_gap_mm")
         med = coupling.get("median_gap_mm")
@@ -2062,6 +2238,65 @@ def check_diff_pairs(
                 metrics={"via_count_p": len(vp), "via_count_n": len(vn)},
             )
 
+        # Multilayer layer-transition ground return-via proximity check
+        if check_return_vias:
+            max_ret_dist: float | None = None
+            ret_missing_cnt = 0
+            for net_name, net_vs, net_segs, net_pd, net_regs in (
+                (net_p, vp, segs_p, pp, rp),
+                (net_n, vn, segs_n, pn, rn),
+            ):
+                if not net_vs:
+                    continue
+                reg_polys: list[tuple[str, Any]] = []
+                for reg in net_regs:
+                    poly = region_polygon(reg)
+                    if not poly.is_empty:
+                        reg_polys.append((str(reg["layer"]), poly))
+                for v in net_vs:
+                    if not _is_layer_transition_via(
+                        v, net_segs, net_pd, reg_polys, ordered_layers
+                    ):
+                        continue
+                    vx, vy = float(v["x"]), float(v["y"])
+                    best_d = math.inf
+                    best_gnd_net = ""
+                    for gx, gy, gnet in gnd_via_pts:
+                        d = math.hypot(vx - gx, vy - gy)
+                        if d < best_d:
+                            best_d = d
+                            best_gnd_net = gnet
+                    if max_ret_dist is None or best_d > max_ret_dist:
+                        max_ret_dist = best_d
+                    if best_d > return_via_max_mm:
+                        ret_missing_cnt += 1
+                        sev = "HIGH" if best_d > 3.00 else "MEDIUM"
+                        _add_finding(
+                            pair_label,
+                            net_p,
+                            net_n,
+                            "DIFF_RETURN_VIA_MISSING",
+                            sev,
+                            (
+                                f"layer-transition via on {net_name} at ({vx:.4f}, {vy:.4f}) "
+                                f"lacks nearby ground return via: nearest_gnd_via_mm={best_d:.4f} "
+                                f"({best_gnd_net}) > threshold_mm={float(return_via_max_mm):.2f}"
+                            ),
+                            layer="MULTI",
+                            x=round(vx, 4),
+                            y=round(vy, 4),
+                            metrics={
+                                "net": net_name,
+                                "nearest_gnd_via_mm": round(best_d, 4),
+                                "nearest_gnd_net": best_gnd_net,
+                                "threshold_mm": float(return_via_max_mm),
+                            },
+                        )
+            report["return_via_max_dist_mm"] = (
+                round(max_ret_dist, 4) if max_ret_dist is not None else None
+            )
+            report["return_via_missing_count"] = ret_missing_cnt
+
         # Split-layer decoupled routing check (tighter coupled-pair window than outlier sampling)
         split_runs = _detect_split_layer_runs(
             segs_p,
@@ -2116,6 +2351,7 @@ def check_diff_pairs(
             "max_median_gap_mm": float(max_median_gap_mm),
             "gap_ratio": float(gap_ratio),
             "coupling_window_mm": float(coupling_window_mm),
+            "return_via_max_mm": float(return_via_max_mm),
         },
         "pairs": pair_reports,
         "findings": findings,
