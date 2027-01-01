@@ -12,8 +12,8 @@ import sys
 import time
 
 _POWER_CTRL_EXCLUDE_SRC = (
-    r"(?!.*[_-](?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|SNS|FAULT|FLAG|"
-    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT)(?:$|[_-]))"
+    r"(?!.*(?:^|[_-])(?:EN|DIS|DET|MON|SEL|RST|CTRL|CTL|SENSE|VSENSE|SNS|FAULT|FLAG|"
+    r"PG|OK|STAT|SW|FB|GATE|DRV|SHDN|ON|OFF|INT|NINT|IRQ|RDY|ALERT|LED)(?:$|[_-]))"
 )
 _POWER_ADC_EXCLUDE_SRC = r"(?!.*(?:^|[_-])ADC(?:$|[_-]))"
 _GND_NET_BODY_SRC = (
@@ -24,13 +24,15 @@ _GND_NET_BODY_SRC = (
     r"|(?:[A-Z0-9]+[_-])*SHIELD(?:[_-][A-Z0-9]+)*"
 )
 _POWER_RAIL_BODY_SRC = (
-    r"(?:[A-Z0-9]+[_-])*(?:VCC|VDD|VDDA|VBAT|VIN|VOUT|VBUS|VM|VMOT|VPWR|VSYS|VCORE|VCAP|"
-    r"AVCC|AVDD|DVDD|PVDD|PVCC|DVCC|VREF|VDDIO|VCCA|VCCD|"
-    r"VANA|VDIG|VIO|VAUX|VDRV|VREG|VSUP|DCBUS|PWR|POWER)"
-    r"(?:\d+V\d*|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+)*"
+    r"(?:[A-Z0-9]+[_-])*(?:VCC(?:IN|IO\d*)?|VDD(?:A|Q|D|H|L|IO|CR|\d+A?|\d+TXRX\d*)?|"
+    r"VBAT\d*|VBATT|VIN|VOUT|VBUSC?|VM|VMOT|VPWR|VSYS|VCORE|VCAP|"
+    r"AVCC|AVDD|DVDD|PVDD|PVCC|DVCC|IOVDD|VREF|VDDIO|VCCA|VCCD|"
+    r"VANA|VDIG|VIO|VAUX|VDRV|VREG|VSUP|DCBUS|DC[_-]?IN|LDO\d*|PWR|POWER)"
+    r"(?:\d+V\d*[A-Z]?|\d+(?:\.\d+)?V|\d+P\d+|\d+|[_-][A-Z0-9]+(?:\.[0-9]+)?)*"
     r"|(?:[A-Z0-9]+[_-])*(?:[ADPM+-]?\d+(?:\.\d+)?V\d*|V\d+P\d+)(?:[_-][A-Z0-9]+)*"
     r"|[ADPM]\d+\.\d+(?:[_-][A-Z0-9]+)*"
-    r"|(?:(?:[A-Z0-9]+[_-])*(?:V?BAT\d*|VIN|VOUT|VBUS|VCC|VDD|AVDD|DVDD|VREF|VLED[_-]?P|AVDD[_-]?P|PWR|VSYS|SYS|LIPO|CELL|VBATT)|B)\+"
+    r"|(?:V[_-])?BAT\d*"
+    r"|(?:(?:[A-Z0-9]+[_-])*(?:V?BAT\d*|VBATT|VIN|VOUT|VBUS|VCC|VDD|AVDD|DVDD|VREF|VLED[_-]?P|AVDD[_-]?P|PWR|VSYS|SYS|LIPO|CELL)|B)\+"
 )
 
 GND_PLANE_NET_RE = re.compile(

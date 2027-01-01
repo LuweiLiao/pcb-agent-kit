@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
+from shapely.affinity import rotate
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
@@ -156,7 +157,7 @@ _POWER_RAIL_INPUT_NET_RE = re.compile(
     re.IGNORECASE,
 )
 _POWER_IC_META_RE = re.compile(
-    r"(?:BUCK|BOOST|SMPS|PMIC|DCDC|DC.?DC|SWITCHER|TPS5\d|TPS6\d|TPS8\d{4}|LTM\d{4}|"
+    r"(?:BUCK|BOOST|SMPS|PMIC|DCDC|DC.?DC|SWITCHER|TPS5\d|TPS6\d|TPS8\d{4}|TLV6[12]\d|LTM\d{4}|"
     r"(?<![A-Za-z0-9])USIP[-_ ]?8(?![A-Za-z0-9])|LM25|LM26|MP15|MP23|"
     r"SY8\d|XL4\d|MT36|RT8\d|SCT2\d|IP23|IP53|BQ2\d|DRV8\d|MOSFET|IRF\d|AO34|SI23|"
     r"GATE.?DRV|HALF.?BRIDGE|H.?BRIDGE|RECTIF)",
@@ -316,17 +317,28 @@ _COIN_BATTERY_PKG_META_RE = re.compile(
 )
 
 _ANALOG_META_RE = re.compile(
-    r"(?:INA\d|OPA\d|ADS\d|AMC\d|AD\d{3,4}|LM358|LM324|MCP60|TLV\d{3}|OP.?AMP|"
+    r"(?:INA\d|OPA\d|ADS\d|AMC\d|AD\d{3,4}|LM358|LM324|MCP60|TLV(?!6[12]\d|7\d\d|1117)\d{3}|OP.?AMP|"
     r"VREF|REF\d{2,4}|\bADC\b|\bDAC\b|HALL|IMU|GYRO|ACCEL|BMP\d|BME\d|SHT\d|"
     r"TMP\d|MIC|MEMS.?MIC|AUDIO|CODEC|PCM\d|WM89|ES83|TAS5|CURRENT.?SENSE|"
     r"IST83\d\d|QMC5883|HMC5883|MMC5983|MMC56\d\d|AK0991\d|RM3100|LIS3MDL|BMM150|BMM350|"
-    r"ICM-?\d{4,5}|BMI\d{3}|MPU-?\d{4}|LSM\d[A-Z0-9]{2,}|KX\d{3}|ADX[LR]\d)",
+    r"ICM-?\d{4,5}|BMI\d{3}|MPU-?\d{4}|LSM\d[A-Z0-9]{2,}|KX\d{3}|ADX[LR]\d|"
+    r"(?<![A-Za-z0-9])(?:GS8\d{3}|SGM8\d{3}|LTC22\d{2}|ADA4\d{3}))",
     re.IGNORECASE,
 )
 _ANALOG_NET_RE = re.compile(
-    r"(?:^|[_-])(?:ADC|AIN|DAC|AOUT|VREF|AGND|AVSS|AVDD|MIC|AUDIO|SENSE|SNS|ISNS|VSNS|CSA|NTC)(?:$|[-_\d])",
+    r"(?:^|[_-])(?:(?:HS|LP|SAR)?ADC|AIN|DAC|AOUT|VREF|AGND|AVSS|AVDD|MIC|AUDIO|SENSE|SNS|ISNS|VSNS|CSA|NTC)(?:$|[-_\d])",
     re.IGNORECASE,
 )
+_DIGITAL_IC_EXCLUDE_META_RE = re.compile(
+    r"(?:MCU|STM32|ESP32|ESP8266|RP2040|GD32|CH32|NRF5|ATMEGA|ATTINY|PIC1|FPGA|CPLD|XC7|ICE40|EP4CE|XC6S|"
+    r"FLASH|EEPROM|W25Q|GD25|24C\d|SRAM|SDRAM|DDR|PSRAM|EMMC|NAND|"
+    r"CH34\d|CP210|FT232|FT2232|USB\d|TUSB|VL8|SL2\.1|FE1\.1|GL8|"
+    r"ETH|PHY|LAN87|RTL8|W5500|KSZ|YT85|DP83|AX88|TJA10|SN65HVD|MAX485|SP3485|SIT10|"
+    r"RTC|DS13|PCF85|RX80|BQ2\d|BQ3\d|BQ4\d|TP405|LP59|AP21|AMS11|LM11|ME62|XC62|RT90|TPS7|"
+    r"SWITCH|MUX|TS3USB|TMUX|PCA95|TCA95|MCP23|74HC|74LVC|SN74|TXB0|TXS0)",
+    re.IGNORECASE,
+)
+_TWO_PIN_RC_REF_RE = re.compile(r"^(?:R|C)(?:\d|_|$)", re.IGNORECASE)
 _NC_NET_RE = re.compile(r"^(?:NC|NO_?CONNECT|UNCONNECTED|UNUSED)$", re.IGNORECASE)
 _PWR_INPUT_HIGH_RE = re.compile(
     r"(?:^|[_+-])(?:VIN|VBUS|VBAT|VPWR|DCBUS|AC|HV|V_IN|PWR|12V|24V|19V|15V|9V|5V|48V|36V)(?:$|[-_\d])",
@@ -492,7 +504,7 @@ def _collect_switching_topology_ex(
         if not _IC_REF_RE.match(ref_s):
             continue
         meta = _comp_meta_text(comp)
-        if _LDO_META_RE.search(meta) or _ANALOG_META_RE.search(meta):
+        if _LDO_META_RE.search(meta) or (_ANALOG_META_RE.search(meta) and not _POWER_IC_META_RE.search(meta)):
             continue
         if _is_small_signal_u_fet(comp, nets):
             continue
@@ -547,9 +559,12 @@ def _collect_switching_topology_ex(
             if _CONNECTOR_REF_RE.match(oref) or _CONNECTOR_PKG_RE.search(opkg):
                 continue
             ometa = _comp_meta_text(oc)
-            if _LDO_META_RE.search(ometa) or _ANALOG_META_RE.search(ometa):
-                continue
             opads = oc.get("pads") or []
+            sw_pin_count = sum(1 for p in opads if str(p.get("net") or "").strip() == sw_net)
+            if _LDO_META_RE.search(ometa) or (
+                _ANALOG_META_RE.search(ometa) and not _POWER_IC_META_RE.search(ometa) and sw_pin_count < 2
+            ):
+                continue
             if not (3 <= len(opads) <= 28):
                 continue
             onets = {str(p.get("net") or "").strip() for p in opads if str(p.get("net") or "").strip()}
@@ -615,6 +630,84 @@ def _collect_switching_nets(comps_raw: dict[str, dict[str, Any]]) -> set[str]:
     return sw_nets
 
 
+def _collect_one_hop_analog_refs(
+    comps_raw: dict[str, dict[str, Any]],
+    switching_nets: set[str] | None = None,
+) -> set[str]:
+    """Infer small analog front-end ICs (<20 pads) bridged via 1-hop 2-pin R/C passives to analog nets.
+
+    Excludes digital MCUs, FPGAs, memories, clock/RF parts, connectors, transceivers,
+    and switching/LDO power devices so anonymous intermediate op-amp/ADC-driver nodes
+    are classified as ``ANALOG_SENS`` without perturbing digital or power ICs.
+    """
+    net_to_passives: dict[str, list[str]] = collections.defaultdict(list)
+    for ref, comp in comps_raw.items():
+        if not isinstance(comp, dict) or is_component_dnp(comp):
+            continue
+        sref = str(ref or "").strip()
+        if not sref or sref.startswith("_") or not _TWO_PIN_RC_REF_RE.match(sref):
+            continue
+        pads = comp.get("pads") or []
+        if len(pads) != 2:
+            continue
+        if _RES_ARRAY_RE.search(_comp_meta_text(comp)):
+            continue
+        n0 = str(pads[0].get("net") or "").strip()
+        n1 = str(pads[1].get("net") or "").strip()
+        if not n0 or not n1 or n0 == n1:
+            continue
+        net_to_passives[n0].append(n1)
+        net_to_passives[n1].append(n0)
+
+    sw_set = switching_nets or set()
+    matched: set[str] = set()
+    for ref, comp in comps_raw.items():
+        if not isinstance(comp, dict) or is_component_dnp(comp):
+            continue
+        sref = str(ref or "").strip()
+        if not sref or sref.startswith("_") or not _IC_REF_RE.match(sref):
+            continue
+        pads = comp.get("pads") or []
+        n_pads = len(pads)
+        if not (3 <= n_pads < 20):
+            continue
+        pkg = str(comp.get("pkg") or "")
+        if _CONNECTOR_REF_RE.match(sref) or _CONNECTOR_PKG_RE.search(pkg):
+            continue
+        if _CLOCK_REF_RE.match(sref) or _RF_REF_RE.match(sref):
+            continue
+        meta = _comp_meta_text(comp)
+        if (
+            _LDO_META_RE.search(meta)
+            or _POWER_IC_META_RE.search(meta)
+            or _SMPS_META_RE.search(meta)
+            or _CLOCK_META_RE.search(meta)
+            or _RF_META_RE.search(meta)
+            or _DIGITAL_IC_EXCLUDE_META_RE.search(meta)
+        ):
+            continue
+        nets = {str(p.get("net") or "").strip() for p in pads if str(p.get("net") or "").strip()}
+        if any((n in sw_set) or (_POWER_SW_NET_RE.search(n) and not _CTRL_SUFFIX_RE.search(n)) for n in nets):
+            continue
+        found = False
+        for n in nets:
+            if _NC_NET_RE.match(n) or is_gnd_plane_net(n) or is_power_or_gnd_net(n) or _CTRL_SUFFIX_RE.search(n):
+                continue
+            for other_n in net_to_passives.get(n, ()):
+                if _NC_NET_RE.match(other_n) or is_gnd_plane_net(other_n) or is_power_or_gnd_net(other_n):
+                    continue
+                if _CTRL_SUFFIX_RE.search(other_n):
+                    continue
+                if _ANALOG_NET_RE.search(other_n):
+                    found = True
+                    break
+            if found:
+                break
+        if found:
+            matched.add(sref)
+    return matched
+
+
 def _is_smd_diode_pkg(pkg: str, n_pads: int) -> bool:
     """Return True for 2-pad SMD diode/TVS packages (SMA/SMAF/SMB/SMC/DO-214/SOD)."""
     return n_pads <= 2 and not _RF_COAX_PKG_RE.search(pkg) and bool(_DIODE_PKG_RE.search(pkg))
@@ -625,6 +718,7 @@ def classify_component_zone(
     comp: dict[str, Any],
     net_roles: dict[str, str] | None = None,
     switching_nets: set[str] | None = None,
+    one_hop_analog_refs: set[str] | None = None,
 ) -> str:
     """Classify a component into one of the canonical functional placement zones.
 
@@ -785,7 +879,13 @@ def classify_component_zone(
             return "POWER_SW"
         if has_sw_net and n_pads < 32:
             return "POWER_SW"
-        if has_pwr_in_net and n_pads <= 16 and not _ANALOG_META_RE.search(meta) and not _LDO_META_RE.search(meta):
+        if (
+            has_pwr_in_net
+            and n_pads <= 16
+            and not _ANALOG_META_RE.search(meta)
+            and not _LDO_META_RE.search(meta)
+            and not (one_hop_analog_refs and sref in one_hop_analog_refs)
+        ):
             return "POWER_SW"
     if _DIODE_REF_RE.match(sref) and not _LED_REF_RE.match(sref):
         if _POWER_DIODE_META_RE.search(meta) or has_sw_net:
@@ -809,6 +909,8 @@ def classify_component_zone(
             _ANALOG_NET_RE.search(n) and not _CTRL_SUFFIX_RE.search(n) for n in net_set
         )
         if has_analog_net and n_pads < 32 and not _LDO_META_RE.search(meta):
+            return "ANALOG_SENS"
+        if one_hop_analog_refs and sref in one_hop_analog_refs and n_pads < 20 and not _LDO_META_RE.search(meta):
             return "ANALOG_SENS"
     elif re.match(r"^(?:MIC|SEN|SNS|OPA|INA|ADS|AMC)(?:\d|_|$)", sref, re.IGNORECASE):
         return "ANALOG_SENS"
@@ -3426,14 +3528,32 @@ def _compute_escape_congestion(
             continue
 
         body = info["poly"]
-        bx0, by0, bx1, by1 = body.bounds
         side = info["side"]
-        probes = {
-            "W": box(bx0 - probe_depth_mm, by0, bx0, by1),
-            "E": box(bx1, by0, bx1 + probe_depth_mm, by1),
-            "S": box(bx0, by0 - probe_depth_mm, bx1, by0),
-            "N": box(bx0, by1, bx1, by1 + probe_depth_mm),
-        }
+        if "vrot" in info:
+            vrot = float(info["vrot"]) % 360.0
+            rot_deg = float(info.get("rot", vrot)) % 360.0
+        else:
+            _cx_p, _cy_p, rot_deg, _mir_p, vrot = resolve_comp_pose(info["comp"])
+        rot_mod = vrot % 90.0
+        is_rotated = (rot_mod > 1e-3) and (rot_mod < 90.0 - 1e-3)
+        if is_rotated:
+            origin = (float(info["cx"]), float(info["cy"]))
+            local_body = rotate(body, -vrot, origin=origin, use_radians=False)
+            lx0, ly0, lx1, ly1 = local_body.bounds
+            probes = {
+                "W": rotate(box(lx0 - probe_depth_mm, ly0, lx0, ly1), vrot, origin=origin, use_radians=False),
+                "E": rotate(box(lx1, ly0, lx1 + probe_depth_mm, ly1), vrot, origin=origin, use_radians=False),
+                "S": rotate(box(lx0, ly0 - probe_depth_mm, lx1, ly0), vrot, origin=origin, use_radians=False),
+                "N": rotate(box(lx0, ly1, lx1, ly1 + probe_depth_mm), vrot, origin=origin, use_radians=False),
+            }
+        else:
+            bx0, by0, bx1, by1 = body.bounds
+            probes = {
+                "W": box(bx0 - probe_depth_mm, by0, bx0, by1),
+                "E": box(bx1, by0, bx1 + probe_depth_mm, by1),
+                "S": box(bx0, by0 - probe_depth_mm, bx1, by0),
+                "N": box(bx0, by1, bx1, by1 + probe_depth_mm),
+            }
         side_min_gap: dict[str, float] = {k: float(probe_depth_mm) for k in ("N", "S", "E", "W")}
         for oref, other in comps_info.items():
             if oref == ref or other["side"] != side or other["zone"] == "MOUNTING":
@@ -3493,6 +3613,8 @@ def _compute_escape_congestion(
             "local_nets_count": len(local_nets),
             "local_crossing_density": _r4(cross_density),
             "congested": congested,
+            "probe_frame": "rotated" if is_rotated else "axis_aligned",
+            "rot_deg": _r4(rot_deg),
             "x": _r4(info["cx"]),
             "y": _r4(info["cy"]),
         }
@@ -4582,6 +4704,7 @@ def _audit_placement_core(
     switching_nets, _topo_sw_ics, sw_ic_ind_pwr_nets, async_boost_rectifiers = _collect_switching_topology_ex(
         comps_raw
     )
+    one_hop_analog_refs = _collect_one_hop_analog_refs(comps_raw, switching_nets=switching_nets)
 
     for ref, comp in comps_raw.items():
         sref = str(ref)
@@ -4593,7 +4716,13 @@ def _audit_placement_core(
         ov = pl.get(sref)
         cpads = pads_by_ref.get(sref, [])
         body_poly, (cx, cy), side = _compute_comp_body_poly(comp, ov, cpads)
-        zone = classify_component_zone(sref, comp, switching_nets=switching_nets)
+        _px, _py, rot_deg, mir_flag, vrot_deg = resolve_comp_pose(comp, ov)
+        zone = classify_component_zone(
+            sref,
+            comp,
+            switching_nets=switching_nets,
+            one_hop_analog_refs=one_hop_analog_refs,
+        )
         zones[sref] = zone
         comps_info[sref] = {
             "ref": sref,
@@ -4601,6 +4730,9 @@ def _audit_placement_core(
             "poly": body_poly,
             "cx": cx,
             "cy": cy,
+            "rot": rot_deg,
+            "vrot": vrot_deg,
+            "mir": mir_flag,
             "side": side,
             "zone": zone,
         }
